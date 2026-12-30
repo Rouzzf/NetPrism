@@ -145,6 +145,27 @@ pub fn render_capture(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .flex_row()
                         .items_center()
                         .gap_1p5()
+                        .child(if app.config.mitm.capture_all_http {
+                            button_primary(
+                                "btn-cap-global-http",
+                                "✓ 全局解密 HTTP/S",
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_capture_all_http();
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            button_subtle(
+                                "btn-cap-global-http",
+                                "全局解密 HTTP/S",
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_capture_all_http();
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        })
                         .child(button_primary(
                             "btn-cap-mitm-toggle",
                             if mitm_on { "停止抓包" } else { "启动抓包" },
@@ -180,6 +201,34 @@ pub fn render_capture(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         )),
                 ),
         )
+        .children((!app.ca_trusted).then(|| {
+            div()
+                .px_3p5()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::tint_amber())
+                .border_1()
+                .border_color(theme::sys_amber())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::sys_amber())
+                        .child("尚未信任 NetPrism Root CA 证书：HTTPS 解密抓包需先安装并信任根证书，否则浏览器/App 会拒绝握手。"),
+                )
+                .child(button_primary(
+                    "btn-cap-trust-ca",
+                    "一键安装信任 CA",
+                    cx.listener(|this, _, _, cx| {
+                        this.install_ca_cert();
+                        cx.notify();
+                    }),
+                ))
+        }))
         .child(match sub_tab {
             CaptureSubTab::Packets => render_packets_wireshark_pane(app, cx).into_any_element(),
             CaptureSubTab::Flows => render_flows_pane(app, cx).into_any_element(),
@@ -1697,9 +1746,15 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                 }
                                             }
                                             CaptureInspectorTab::Hex => {
-                                                let hex = format_hex_dump(
-                                                    item.resp_body_preview.as_bytes(),
-                                                );
+                                                let is_req = app.capture_body_mode
+                                                    == CaptureBodyMode::Request;
+                                                let src_bytes = if is_req {
+                                                    item.req_body_preview.as_bytes()
+                                                } else {
+                                                    item.resp_body_preview.as_bytes()
+                                                };
+                                                let hex = format_wireshark_hex_dump(src_bytes, 1024);
+                                                let hex_copy = hex.clone();
                                                 div()
                                                     .p_3p5()
                                                     .flex()
@@ -1707,9 +1762,55 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                     .gap_2()
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(theme::text_secondary())
-                                                            .child("Hex 视图 (前 256 字节)"),
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(seg_btn(
+                                                                        "hex-mode-resp",
+                                                                        "响应字节",
+                                                                        !is_req,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Response;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(seg_btn(
+                                                                        "hex-mode-req",
+                                                                        "请求字节",
+                                                                        is_req,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Request;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(theme::text_tertiary())
+                                                                            .child(format!("{} B (前 1024 B)", src_bytes.len())),
+                                                                    ),
+                                                            )
+                                                            .child(button_subtle(
+                                                                "btn-flow-copy-hex",
+                                                                "复制 Hex",
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.copy_text(
+                                                                        hex_copy.clone(),
+                                                                        "Hex 字节流",
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                }),
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -1805,6 +1906,42 @@ fn render_breakpoints_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                                             .text_color(theme::text_tertiary())
                                             .child(format!("命中: {}", p.rule_name)),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("bp-preview-{}", p.id)))
+                                    .max_h(px(140.0))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(theme::text_tertiary())
+                                            .child(
+                                                p.headers
+                                                    .iter()
+                                                    .take(8)
+                                                    .map(|(k, v)| format!("{}: {}", k, v))
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n"),
+                                            ),
+                                    )
+                                    .children((!p.body_preview.trim().is_empty()).then(|| {
+                                        div()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_color(theme::text_primary())
+                                            .child(p.body_preview.clone())
+                                    })),
                             )
                             .child(if is_req_phase {
                                 div()
@@ -2593,28 +2730,6 @@ fn push_json_value_token(tokens: &mut Vec<(String, gpui::Rgba)>, val: &str) {
     if comma {
         tokens.push((",".to_string(), theme::text_tertiary()));
     }
-}
-
-fn format_hex_dump(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return "(空数据)".into();
-    }
-    let mut lines = Vec::new();
-    for (i, chunk) in bytes[..bytes.len().min(256)].chunks(16).enumerate() {
-        let hex: Vec<String> = chunk.iter().map(|b| format!("{:02x}", b)).collect();
-        let ascii: String = chunk
-            .iter()
-            .map(|&b| {
-                if (0x20..=0x7e).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        lines.push(format!("{:04x}  {:<47}  {}", i * 16, hex.join(" "), ascii));
-    }
-    lines.join("\n")
 }
 
 fn render_headers_list(

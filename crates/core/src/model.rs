@@ -133,6 +133,8 @@ pub struct ProxyNode {
     pub obfs_password: Option<String>,
     #[serde(default)]
     pub alter_id: u16,
+    #[serde(default)]
+    pub source_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -164,6 +166,7 @@ impl ProxyNode {
             obfs: None,
             obfs_password: None,
             alter_id: 0,
+            source_id: None,
         }
     }
 
@@ -191,6 +194,7 @@ impl ProxyNode {
             obfs: None,
             obfs_password: None,
             alter_id: 0,
+            source_id: None,
         }
     }
 }
@@ -684,6 +688,8 @@ pub struct MitmConfig {
     #[serde(default = "default_dns_capture_port")]
     pub dns_capture_port: u16,
     pub quic_downgrade: bool,
+    #[serde(default)]
+    pub capture_all_http: bool,
     pub body_spill_bytes: usize,
     #[serde(default = "default_mitm_hostnames")]
     pub hostnames: Vec<String>,
@@ -710,6 +716,7 @@ impl Default for MitmConfig {
             egress_socks_port: 18889,
             dns_capture_port: default_dns_capture_port(),
             quic_downgrade: true,
+            capture_all_http: false,
             body_spill_bytes: 65_536,
             hostnames: default_mitm_hostnames(),
         }
@@ -1225,6 +1232,7 @@ impl AppConfig {
                 obfs: None,
                 obfs_password: None,
                 alter_id: 0,
+                source_id: None,
             },
             ProxyNode {
                 id: "node-sg-vless".into(),
@@ -1249,6 +1257,7 @@ impl AppConfig {
                 obfs: None,
                 obfs_password: None,
                 alter_id: 0,
+                source_id: None,
             },
             ProxyNode {
                 id: "node-us-trojan".into(),
@@ -1273,6 +1282,7 @@ impl AppConfig {
                 obfs: None,
                 obfs_password: None,
                 alter_id: 0,
+                source_id: None,
             },
             ProxyNode::direct(),
             ProxyNode::block(),
@@ -1687,7 +1697,7 @@ impl AppConfig {
         Self {
             proxy_enabled: false,
             mode: ProxyMode::Rule,
-            inbound_mode: InboundMode::Tun,
+            inbound_mode: InboundMode::SystemProxy,
             mixed_port: 7890,
             default_outbound: "Proxy".into(),
             nodes: vec![ProxyNode::direct(), ProxyNode::block()],

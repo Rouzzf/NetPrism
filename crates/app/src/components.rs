@@ -18,13 +18,16 @@ pub fn mono_font() -> &'static str {
 
 type SubmitHandler = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 
-/// UTF-8 / UTF-16 safe editable text buffer with full selection semantics.
+/// UTF-8 / UTF-16 safe editable text buffer with full selection & undo semantics.
 #[derive(Debug, Clone)]
 pub(crate) struct TextBuffer {
     pub value: String,
     pub cursor_byte: usize,
     pub selection_anchor: Option<usize>,
+    undo_stack: Vec<(String, usize)>,
 }
+
+const MAX_UNDO_STEPS: usize = 32;
 
 impl TextBuffer {
     pub fn new(initial: String) -> Self {
@@ -33,6 +36,31 @@ impl TextBuffer {
             value: initial,
             cursor_byte: len,
             selection_anchor: None,
+            undo_stack: Vec::new(),
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if let Some((last_val, _)) = self.undo_stack.last() {
+            if *last_val == self.value {
+                return;
+            }
+        }
+        self.undo_stack.push((self.value.clone(), self.cursor_byte));
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some((prev_val, prev_cursor)) = self.undo_stack.pop() {
+            self.value = prev_val;
+            self.cursor_byte = prev_cursor;
+            self.selection_anchor = None;
+            self.clamp_cursor();
+            true
+        } else {
+            false
         }
     }
 
@@ -78,6 +106,9 @@ impl TextBuffer {
     }
 
     pub fn clear(&mut self) {
+        if !self.value.is_empty() {
+            self.push_undo();
+        }
         self.value.clear();
         self.cursor_byte = 0;
         self.selection_anchor = None;
@@ -87,11 +118,13 @@ impl TextBuffer {
         self.value = value;
         self.cursor_byte = self.value.len();
         self.selection_anchor = None;
+        self.undo_stack.clear();
     }
 
     pub fn delete_selection(&mut self) -> bool {
         self.clamp_cursor();
         if let Some(range) = self.selection_range() {
+            self.push_undo();
             self.value.replace_range(range.clone(), "");
             self.cursor_byte = range.start;
             self.selection_anchor = None;
@@ -102,7 +135,12 @@ impl TextBuffer {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        self.delete_selection();
+        self.push_undo();
+        if let Some(range) = self.selection_range() {
+            self.value.replace_range(range.clone(), "");
+            self.cursor_byte = range.start;
+            self.selection_anchor = None;
+        }
         self.clamp_cursor();
         let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
         self.value.insert_str(self.cursor_byte, &clean);
@@ -115,6 +153,7 @@ impl TextBuffer {
             return true;
         }
         if self.cursor_byte > 0 {
+            self.push_undo();
             let prev = prev_char_boundary(&self.value, self.cursor_byte);
             self.value.replace_range(prev..self.cursor_byte, "");
             self.cursor_byte = prev;
@@ -128,6 +167,7 @@ impl TextBuffer {
             return true;
         }
         if self.cursor_byte < self.value.len() {
+            self.push_undo();
             let next = next_char_boundary(&self.value, self.cursor_byte);
             self.value.replace_range(self.cursor_byte..next, "");
             return true;
@@ -140,9 +180,48 @@ impl TextBuffer {
             return;
         }
         if self.cursor_byte > 0 {
+            self.push_undo();
             self.value.replace_range(0..self.cursor_byte, "");
             self.cursor_byte = 0;
         }
+    }
+
+    pub fn delete_word_back(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor_byte == 0 {
+            return false;
+        }
+        self.push_undo();
+        let target = prev_word_boundary(&self.value, self.cursor_byte);
+        self.value.replace_range(target..self.cursor_byte, "");
+        self.cursor_byte = target;
+        true
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor_byte = prev_word_boundary(&self.value, self.cursor_byte);
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor_byte = next_word_boundary(&self.value, self.cursor_byte);
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -213,6 +292,7 @@ impl TextBuffer {
 
     pub fn cut_selected_or_all(&mut self) -> String {
         if let Some(r) = self.selection_range() {
+            self.push_undo();
             let text = self.value[r.clone()].to_string();
             self.value.replace_range(r.clone(), "");
             self.cursor_byte = r.start;
@@ -323,6 +403,14 @@ impl TextField {
                     cx.notify();
                     return;
                 }
+                "z" => {
+                    if self.buf.undo() {
+                        self.marked_range = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 "backspace" => {
                     self.buf.delete_to_start();
                     self.marked_range = None;
@@ -344,6 +432,32 @@ impl TextField {
                 }
                 // Let app-level Cmd+K / Cmd+F propagate to main window listener.
                 _ => return,
+            }
+        }
+
+        if mods.alt {
+            match key {
+                "left" => {
+                    self.buf.move_word_left(mods.shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    self.buf.move_word_right(mods.shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    if self.buf.delete_word_back() {
+                        self.marked_range = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -612,6 +726,53 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut chars: Vec<(usize, char)> = s[..idx.min(s.len())].char_indices().collect();
+    while let Some(&(_, c)) = chars.last() {
+        if !is_word_char(c) {
+            chars.pop();
+        } else {
+            break;
+        }
+    }
+    while let Some(&(bi, c)) = chars.last() {
+        if is_word_char(c) {
+            chars.pop();
+            if chars.is_empty() {
+                return 0;
+            }
+            if !chars.last().map(|&(_, pc)| is_word_char(pc)).unwrap_or(false) {
+                return bi;
+            }
+        } else {
+            return bi;
+        }
+    }
+    0
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let start = idx.min(s.len());
+    let mut iter = s[start..].char_indices().peekable();
+    while let Some(&(_, c)) = iter.peek() {
+        if !is_word_char(c) {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    while let Some((rel, c)) = iter.next() {
+        if !is_word_char(c) {
+            return start + rel;
+        }
+    }
+    s.len()
+}
+
 impl Focusable for TextField {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -684,7 +845,7 @@ impl Render for TextField {
                 let before = self.buf.value[..self.buf.cursor_byte].to_string();
                 let after = self.buf.value[self.buf.cursor_byte..].to_string();
                 let has_mark = self.marked_range.is_some();
-                let tail_align = after.is_empty() && before.len() > 72;
+                let tail_align = after.is_empty() && before.chars().count() > 38;
                 div()
                     .w_full()
                     .flex()
@@ -1212,5 +1373,24 @@ mod tests {
         assert_eq!(buf.selected_or_all_text(), "你好");
         buf.insert_text("订阅");
         assert_eq!(buf.value, "订阅");
+    }
+
+    #[test]
+    fn word_navigation_word_delete_and_undo() {
+        let mut buf = TextBuffer::new("https://sub.example.com/api/v1".into());
+        buf.move_word_left(false);
+        assert_eq!(buf.cursor_byte, buf.value.len() - 2); // before "v1"
+        buf.move_word_left(true);
+        assert_eq!(buf.selected_or_all_text(), "api/");
+        buf.clear_selection();
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor_byte, buf.value.len() - 3); // after "api"
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor_byte, buf.value.len());
+
+        assert!(buf.delete_word_back());
+        assert_eq!(buf.value, "https://sub.example.com/api/");
+        assert!(buf.undo());
+        assert_eq!(buf.value, "https://sub.example.com/api/v1");
     }
 }

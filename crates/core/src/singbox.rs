@@ -3,6 +3,7 @@ use crate::model::{
     ProxyProtocol, RuleKind,
 };
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 
 pub struct SingBoxCompiler;
 
@@ -229,7 +230,11 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
         let mut tun = Map::new();
         tun.insert("type".into(), json!("tun"));
         tun.insert("tag".into(), json!("tun-in"));
-        tun.insert("interface_name".into(), json!("utun-netprism"));
+        if cfg!(target_os = "windows") {
+            tun.insert("interface_name".into(), json!("NetPrism"));
+        } else if !cfg!(target_os = "macos") {
+            tun.insert("interface_name".into(), json!("tun0"));
+        }
         tun.insert("address".into(), json!(["172.19.0.1/30"]));
         tun.insert("mtu".into(), json!(config.tun.mtu.clamp(1280, 9000)));
         tun.insert("auto_route".into(), json!(true));
@@ -296,8 +301,13 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         "server_port": config.mitm.listen_port
     })];
 
+    let safe_members = break_policy_group_cycles(&config.policy_groups, valid_outbounds);
     for group in &config.policy_groups {
-        outbounds.push(compile_policy_group(group, valid_outbounds));
+        let members = safe_members
+            .get(&group.tag)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        outbounds.push(compile_policy_group(group, members));
     }
 
     for node in &config.nodes {
@@ -314,17 +324,70 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
     outbounds
 }
 
-fn compile_policy_group(group: &PolicyGroup, valid_outbounds: &[String]) -> Value {
-    let members: Vec<String> = group
-        .members
-        .iter()
-        .filter(|m| *m != "BLOCK" && **m != group.tag && valid_outbounds.contains(m))
-        .cloned()
-        .collect();
-    let members = if members.is_empty() {
+/// Strips any inter-group edges that would form a dependency cycle so `sing-box`
+/// never rejects or deadlocks on cyclic subscription `proxy-groups`.
+fn break_policy_group_cycles(
+    groups: &[PolicyGroup],
+    valid_outbounds: &[String],
+) -> HashMap<String, Vec<String>> {
+    let group_tags: HashSet<&str> = groups.iter().map(|g| g.tag.as_str()).collect();
+    let valid_set: HashSet<&str> = valid_outbounds.iter().map(String::as_str).collect();
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for g in groups {
+        let mut seen = HashSet::new();
+        let members: Vec<String> = g
+            .members
+            .iter()
+            .filter(|m| {
+                *m != "BLOCK"
+                    && **m != g.tag
+                    && valid_set.contains(m.as_str())
+                    && seen.insert((*m).clone())
+            })
+            .cloned()
+            .collect();
+        adj.insert(g.tag.clone(), members);
+    }
+
+    fn dfs(
+        u: &str,
+        adj: &mut HashMap<String, Vec<String>>,
+        group_tags: &HashSet<&str>,
+        color: &mut HashMap<String, u8>,
+    ) {
+        color.insert(u.to_string(), 1); // gray (visiting)
+        let children = adj.get(u).cloned().unwrap_or_default();
+        let mut kept = Vec::with_capacity(children.len());
+        for v in children {
+            if group_tags.contains(v.as_str()) {
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => continue, // back-edge creates a cycle -> drop
+                    0 => {
+                        dfs(&v, adj, group_tags, color);
+                    }
+                    _ => {}
+                }
+            }
+            kept.push(v);
+        }
+        adj.insert(u.to_string(), kept);
+        color.insert(u.to_string(), 2); // black (done)
+    }
+
+    let mut color: HashMap<String, u8> = HashMap::new();
+    for g in groups {
+        if color.get(&g.tag).copied().unwrap_or(0) == 0 {
+            dfs(&g.tag, &mut adj, &group_tags, &mut color);
+        }
+    }
+    adj
+}
+
+fn compile_policy_group(group: &PolicyGroup, safe_members: &[String]) -> Value {
+    let members = if safe_members.is_empty() {
         vec!["DIRECT".to_string()]
     } else {
-        members
+        safe_members.to_vec()
     };
     let default_sel = if members.contains(&group.selected) {
         group.selected.clone()
@@ -451,19 +514,38 @@ fn compile_node(node: &ProxyNode) -> Value {
             "password": node.method_or_flow,
             "tls": build_tls_object(node)
         }),
-        ProxyProtocol::Socks5 => json!({
-            "type": "socks",
-            "tag": node.tag,
-            "server": node.server,
-            "server_port": node.port,
-            "version": "5"
-        }),
-        ProxyProtocol::Http => json!({
-            "type": "http",
-            "tag": node.tag,
-            "server": node.server,
-            "server_port": node.port
-        }),
+        ProxyProtocol::Socks5 => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("socks"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("version".into(), json!("5"));
+            if !node.method_or_flow.trim().is_empty() {
+                obj.insert("username".into(), json!(node.method_or_flow.trim()));
+            }
+            if !node.password_or_uuid.is_empty() {
+                obj.insert("password".into(), json!(node.password_or_uuid));
+            }
+            Value::Object(obj)
+        }
+        ProxyProtocol::Http => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("http"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            if !node.method_or_flow.trim().is_empty() {
+                obj.insert("username".into(), json!(node.method_or_flow.trim()));
+            }
+            if !node.password_or_uuid.is_empty() {
+                obj.insert("password".into(), json!(node.password_or_uuid));
+            }
+            if node.tls {
+                obj.insert("tls".into(), build_tls_object(node));
+            }
+            Value::Object(obj)
+        }
     }
 }
 
@@ -486,6 +568,28 @@ fn build_transport_object(node: &ProxyNode) -> Option<Value> {
             tr.insert("type".into(), json!("grpc"));
             if let Some(svc) = node.grpc_service_name.as_deref().filter(|s| !s.is_empty()) {
                 tr.insert("service_name".into(), json!(svc));
+            }
+            Some(Value::Object(tr))
+        }
+        "httpupgrade" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("httpupgrade"));
+            if let Some(path) = node.ws_path.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("path".into(), json!(path));
+            }
+            if let Some(host) = node.ws_host.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("host".into(), json!(host));
+            }
+            Some(Value::Object(tr))
+        }
+        "http" | "h2" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("http"));
+            if let Some(path) = node.ws_path.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("path".into(), json!(path));
+            }
+            if let Some(host) = node.ws_host.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("host".into(), json!([host]));
             }
             Some(Value::Object(tr))
         }
@@ -598,55 +702,114 @@ fn build_route_rules(
         }));
     }
 
-    if config.mode == ProxyMode::Rule {
+    let active_user_inbounds: Vec<&str> = match config.inbound_mode {
+        InboundMode::Tun => vec!["tun-in"],
+        InboundMode::SystemProxy => vec!["mixed-in"],
+        InboundMode::Mixed => vec!["tun-in", "mixed-in"],
+    };
+
+    if matches!(config.mode, ProxyMode::Rule | ProxyMode::Global) {
         // 4. Per-app and multi-process rules (highest priority after DNS/egress).
-        for app_rule in config.app_rules.iter().filter(|r| r.enabled) {
-            let mut all_matchers = vec![&app_rule.matcher];
-            all_matchers.extend(app_rule.extra_matchers.iter());
+        if config.mode == ProxyMode::Rule {
+            for app_rule in config.app_rules.iter().filter(|r| r.enabled) {
+                let mut all_matchers = vec![&app_rule.matcher];
+                all_matchers.extend(app_rule.extra_matchers.iter());
 
-            for matcher in all_matchers {
-                let (match_key, match_val) = matcher_to_singbox_field(matcher);
+                for matcher in all_matchers {
+                    let (match_key, match_val) = matcher_to_singbox_field(matcher);
 
-                if app_rule.target_outbound == "BLOCK" {
-                    let mut reject_rule = Map::new();
-                    reject_rule.insert(match_key.into(), match_val);
-                    reject_rule.insert("action".into(), json!("reject"));
-                    rules.push(Value::Object(reject_rule));
-                    continue;
-                }
-
-                if config.mitm.enabled && app_rule.mitm_enabled {
-                    if config.mitm.quic_downgrade {
-                        let mut quic_rule = Map::new();
-                        quic_rule.insert(match_key.into(), match_val.clone());
-                        quic_rule.insert("network".into(), json!("udp"));
-                        quic_rule.insert("port".into(), json!([443]));
-                        quic_rule.insert("action".into(), json!("reject"));
-                        rules.push(Value::Object(quic_rule));
+                    if app_rule.target_outbound == "BLOCK" {
+                        let mut reject_rule = Map::new();
+                        reject_rule.insert(match_key.into(), match_val);
+                        reject_rule.insert("action".into(), json!("reject"));
+                        rules.push(Value::Object(reject_rule));
+                        continue;
                     }
 
-                    let mut tcp_mitm_rule = Map::new();
-                    tcp_mitm_rule.insert(match_key.into(), match_val.clone());
-                    tcp_mitm_rule.insert("network".into(), json!("tcp"));
-                    tcp_mitm_rule.insert("outbound".into(), json!("mitm-in"));
-                    rules.push(Value::Object(tcp_mitm_rule));
-                }
+                    if config.mitm.enabled && app_rule.mitm_enabled {
+                        if config.mitm.quic_downgrade {
+                            let mut quic_rule = Map::new();
+                            quic_rule.insert(match_key.into(), match_val.clone());
+                            quic_rule.insert("network".into(), json!("udp"));
+                            quic_rule.insert("port".into(), json!([443]));
+                            quic_rule.insert("action".into(), json!("reject"));
+                            rules.push(Value::Object(quic_rule));
+                        }
 
-                let resolved_target = if valid_outbounds.contains(&app_rule.target_outbound) {
-                    app_rule.target_outbound.as_str()
-                } else {
-                    final_outbound
-                };
-                let mut direct_outbound_rule = Map::new();
-                direct_outbound_rule.insert(match_key.into(), match_val);
-                direct_outbound_rule.insert("outbound".into(), json!(resolved_target));
-                rules.push(Value::Object(direct_outbound_rule));
+                        let mut tcp_mitm_rule = Map::new();
+                        tcp_mitm_rule.insert(match_key.into(), match_val.clone());
+                        tcp_mitm_rule.insert("network".into(), json!("tcp"));
+                        tcp_mitm_rule.insert("outbound".into(), json!("mitm-in"));
+                        rules.push(Value::Object(tcp_mitm_rule));
+                    }
+
+                    let resolved_target = if valid_outbounds.contains(&app_rule.target_outbound) {
+                        app_rule.target_outbound.as_str()
+                    } else {
+                        final_outbound
+                    };
+                    let mut direct_outbound_rule = Map::new();
+                    direct_outbound_rule.insert(match_key.into(), match_val);
+                    direct_outbound_rule.insert("outbound".into(), json!(resolved_target));
+                    rules.push(Value::Object(direct_outbound_rule));
+                }
             }
         }
 
-        // 5. Rules contributed by enabled Surge Modules.
-        for module in config.modules.iter().filter(|m| m.enabled) {
-            for rr in module.rules.iter().filter(|r| r.enabled) {
+        // 4b. Global HTTP/HTTPS MITM capture (after per-app rules so games with mitm=false bypass).
+        if config.mitm.enabled && config.mitm.capture_all_http && !active_user_inbounds.is_empty() {
+            let excluded_procs = [
+                "netprism-app",
+                "netprism-app.exe",
+                "sing-box",
+                "sing-box.exe",
+            ];
+            if config.mitm.quic_downgrade {
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        { "inbound": active_user_inbounds },
+                        { "process_name": excluded_procs, "invert": true },
+                        { "network": "udp" },
+                        { "port": [443] }
+                    ],
+                    "action": "reject"
+                }));
+            }
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "inbound": active_user_inbounds },
+                    { "process_name": excluded_procs, "invert": true },
+                    { "network": "tcp" },
+                    { "port": [80, 443, 8080, 8443] }
+                ],
+                "outbound": "mitm-in"
+            }));
+        }
+
+        if config.mode == ProxyMode::Rule {
+            // 5. Rules contributed by enabled Surge Modules.
+            for module in config.modules.iter().filter(|m| m.enabled) {
+                for rr in module.rules.iter().filter(|r| r.enabled) {
+                    if let Some(val) = compile_route_rule(
+                        rr.kind,
+                        &rr.pattern,
+                        &rr.target_outbound,
+                        valid_outbounds,
+                        final_outbound,
+                        &mut rule_sets,
+                        &mut seen_rule_sets,
+                    ) {
+                        rules.push(val);
+                    }
+                }
+            }
+
+            // 6. Domain / IP / Geo rules in user-defined priority order.
+            for rr in config.route_rules.iter().filter(|r| r.enabled) {
                 if let Some(val) = compile_route_rule(
                     rr.kind,
                     &rr.pattern,
@@ -658,21 +821,6 @@ fn build_route_rules(
                 ) {
                     rules.push(val);
                 }
-            }
-        }
-
-        // 6. Domain / IP / Geo rules in user-defined priority order.
-        for rr in config.route_rules.iter().filter(|r| r.enabled) {
-            if let Some(val) = compile_route_rule(
-                rr.kind,
-                &rr.pattern,
-                &rr.target_outbound,
-                valid_outbounds,
-                final_outbound,
-                &mut rule_sets,
-                &mut seen_rule_sets,
-            ) {
-                rules.push(val);
             }
         }
     }
@@ -1214,5 +1362,150 @@ mod tests {
         let ev = crate::evaluate_route(&clean, "192.168.1.1");
         assert_eq!(ev.matched_kind, "GEOIP");
         assert_eq!(ev.outbound, "DIRECT");
+    }
+
+    fn find_singbox_bin() -> Option<std::path::PathBuf> {
+        let manifest_assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/sing-box");
+        let candidates = [
+            manifest_assets,
+            std::path::PathBuf::from("/opt/homebrew/bin/sing-box"),
+            std::path::PathBuf::from("/usr/local/bin/sing-box"),
+        ];
+        candidates.into_iter().find(|p| p.exists())
+    }
+
+    #[test]
+    fn fixes_macos_tun_name_breaks_group_cycles_and_validates_capture_all_http() {
+        let mut cfg = AppConfig::sample_default();
+        // 1. Add cyclic policy groups A -> B -> A
+        cfg.policy_groups.push(PolicyGroup {
+            id: "cyc-a".into(),
+            tag: "Cycle-A".into(),
+            kind: PolicyGroupKind::Select,
+            members: vec!["Cycle-B".into(), "JP-Game-HY2".into()],
+            selected: "Cycle-B".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+        });
+        cfg.policy_groups.push(PolicyGroup {
+            id: "cyc-b".into(),
+            tag: "Cycle-B".into(),
+            kind: PolicyGroupKind::Select,
+            members: vec!["Cycle-A".into(), "DIRECT".into()],
+            selected: "Cycle-A".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+        });
+        // 2. Add authenticated SOCKS5, TLS HTTP, and httpupgrade VLESS
+        cfg.nodes.push(ProxyNode {
+            id: "auth-s5".into(),
+            tag: "Auth-SOCKS5".into(),
+            protocol: ProxyProtocol::Socks5,
+            server: "s5.example.net".into(),
+            port: 1080,
+            password_or_uuid: "secret".into(),
+            method_or_flow: "alice".into(),
+            tls: false,
+            sni: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: true,
+            latency_ms: None,
+            skip_cert_verify: false,
+            network: None,
+            ws_path: None,
+            ws_host: None,
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
+            source_id: None,
+        });
+        cfg.nodes.push(ProxyNode {
+            id: "hu-vless".into(),
+            tag: "HU-VLESS".into(),
+            protocol: ProxyProtocol::Vless,
+            server: "hu.example.net".into(),
+            port: 443,
+            password_or_uuid: "11111111-2222-3333-4444-555555555555".into(),
+            method_or_flow: String::new(),
+            tls: true,
+            sni: Some("hu.example.net".into()),
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: true,
+            latency_ms: None,
+            skip_cert_verify: false,
+            network: Some("httpupgrade".into()),
+            ws_path: Some("/up".into()),
+            ws_host: Some("hu.example.net".into()),
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
+            source_id: None,
+        });
+        cfg.mitm.enabled = true;
+        cfg.mitm.capture_all_http = true;
+
+        let compiled_rule = SingBoxCompiler::compile(&cfg);
+        if cfg!(target_os = "macos") {
+            let tun = compiled_rule["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["type"] == "tun")
+                .unwrap();
+            assert!(
+                tun.get("interface_name").is_none(),
+                "macOS must omit interface_name so Darwin assigns utunN automatically"
+            );
+        }
+
+        let obs = compiled_rule["outbounds"].as_array().unwrap();
+        let cyc_b = obs.iter().find(|o| o["tag"] == "Cycle-B").unwrap();
+        assert!(
+            !cyc_b["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m == "Cycle-A"),
+            "Cycle-B must drop back-edge to Cycle-A"
+        );
+        let s5 = obs.iter().find(|o| o["tag"] == "Auth-SOCKS5").unwrap();
+        assert_eq!(s5["username"], "alice");
+        assert_eq!(s5["password"], "secret");
+        let hu = obs.iter().find(|o| o["tag"] == "HU-VLESS").unwrap();
+        assert_eq!(hu["transport"]["type"], "httpupgrade");
+
+        let mut cfg_global = cfg.clone();
+        cfg_global.mode = ProxyMode::Global;
+        cfg_global.inbound_mode = InboundMode::Mixed;
+        let compiled_global = SingBoxCompiler::compile(&cfg_global);
+        assert!(compiled_global["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["outbound"] == "mitm-in"));
+
+        if let Some(bin) = find_singbox_bin() {
+            for (tag, val) in [("cycle-cap-rule", compiled_rule), ("cycle-cap-global", compiled_global)] {
+                let path = std::env::temp_dir().join(format!("netprism-check-{}.json", tag));
+                std::fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+                let out = std::process::Command::new(&bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&path);
+                assert!(
+                    out.status.success(),
+                    "sing-box check failed for {}: {}",
+                    tag,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
 }

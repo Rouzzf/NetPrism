@@ -103,7 +103,6 @@ impl SingBoxSupervisor {
                     let lower = captured.to_ascii_lowercase();
                     let msg = if lower.contains("operation not permitted")
                         || lower.contains("permission denied")
-                        || lower.contains("utun")
                     {
                         "TUN 虚拟网卡需要管理员权限：请在「DNS 与系统」一键安装 Helper，或先切换为「系统代理」模式".to_string()
                     } else if !captured.is_empty() {

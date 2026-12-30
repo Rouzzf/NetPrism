@@ -81,6 +81,9 @@ impl UtunSniffer {
         self.stop().await;
 
         let iface = detect_tun_interface(preferred_iface);
+        if iface.is_empty() {
+            anyhow::bail!("未检测到活跃的 NetPrism utun 网卡 (172.19.0.1)");
+        }
         let mut child = tokio::process::Command::new("/usr/sbin/tcpdump")
             .args(["-i", &iface, "-U", "-n", "-w", "-", "-s", "2048"])
             .stdout(Stdio::piped())

@@ -215,10 +215,18 @@ impl Render for NetPrismApp {
                     cx.notify();
                 } else if cmd && key == "f" {
                     let fh = match this.active_tab {
+                        ActiveTab::Nodes => this.node_search_input.read(cx).focus_handle(cx),
+                        ActiveTab::Logs => this.log_search_input.read(cx).focus_handle(cx),
                         ActiveTab::Apps => this.app_search_input.read(cx).focus_handle(cx),
                         ActiveTab::Rules => this.rule_search_input.read(cx).focus_handle(cx),
                         ActiveTab::Activity => this.activity_filter_input.read(cx).focus_handle(cx),
-                        ActiveTab::Capture => this.capture_filter_input.read(cx).focus_handle(cx),
+                        ActiveTab::Capture => {
+                            if this.capture_sub_tab == state::CaptureSubTab::Packets {
+                                this.wireshark_filter_input.read(cx).focus_handle(cx)
+                            } else {
+                                this.capture_filter_input.read(cx).focus_handle(cx)
+                            }
+                        }
                         _ => this.picker_search_input.read(cx).focus_handle(cx),
                     };
                     window.focus(&fh, cx);

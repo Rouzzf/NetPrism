@@ -40,6 +40,9 @@ pub struct MitmServerConfig {
     /// When set alongside `route_config`, each request dynamically evaluates its
     /// target outbound and authenticates with `auth_user = outbound_tag`.
     pub egress_socks_addr: Option<SocketAddr>,
+    /// Optional runtime flag dynamically toggling whether `egress_socks_addr` is active.
+    /// `None` preserves legacy behavior (active whenever `egress_socks_addr` is `Some`).
+    pub egress_socks_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub route_config: Option<Arc<RwLock<AppConfig>>>,
     pub events_tx: Option<broadcast::Sender<CapturedExchange>>,
     pub log_hub: Option<Arc<LogHub>>,
@@ -75,6 +78,7 @@ struct ProxyCtx {
     breakpoints: Arc<RwLock<Vec<BreakpointRule>>>,
     breakpoint_hub: Arc<BreakpointHub>,
     egress_socks_addr: Option<SocketAddr>,
+    egress_socks_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     route_config: Option<Arc<RwLock<AppConfig>>>,
     events_tx: Option<broadcast::Sender<CapturedExchange>>,
     log_hub: Option<Arc<LogHub>>,
@@ -87,6 +91,27 @@ impl ProxyCtx {
         if let Some(hub) = &self.log_hub {
             hub.push("MITM", level, msg);
         }
+    }
+
+    fn resolve_egress(&self, host: &str, process_name: Option<&str>) -> Option<(SocketAddr, String)> {
+        if let Some(flag) = &self.egress_socks_enabled {
+            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+        }
+        let addr = self.egress_socks_addr?;
+        let raw_tag = self
+            .route_config
+            .as_ref()
+            .and_then(|rc| rc.read().ok())
+            .map(|cfg| evaluate_route_with_process(&cfg, host, process_name).outbound)
+            .unwrap_or_else(|| "DIRECT".into());
+        let tag = if raw_tag == "BLOCK" {
+            "DIRECT".into()
+        } else {
+            raw_tag
+        };
+        Some((addr, tag))
     }
 }
 
@@ -106,6 +131,7 @@ pub async fn start_mitm_server(config: MitmServerConfig) -> Result<MitmServerHan
         breakpoints: config.breakpoints,
         breakpoint_hub: config.breakpoint_hub,
         egress_socks_addr: config.egress_socks_addr,
+        egress_socks_enabled: config.egress_socks_enabled,
         route_config: config.route_config,
         events_tx: config.events_tx,
         log_hub: config.log_hub,
@@ -407,15 +433,7 @@ async fn handle_connect_tunnel(
             LogLevel::Debug,
             format!("TLS 透传 (Hostname 排除 + TCP 抓包): {}:{}", host, port),
         );
-        let dynamic_egress = ctx.egress_socks_addr.map(|addr| {
-            let tag = ctx
-                .route_config
-                .as_ref()
-                .and_then(|rc| rc.read().ok())
-                .map(|cfg| evaluate_route_with_process(&cfg, &host, process_name.as_deref()).outbound)
-                .unwrap_or_else(|| "DIRECT".into());
-            (addr, tag)
-        });
+        let dynamic_egress = ctx.resolve_egress(&host, process_name.as_deref());
         let upstream = match dynamic_egress {
             Some((socks_addr, auth_user)) => {
                 connect_via_socks5(socks_addr, &auth_user, "np", &host, port).await?
@@ -451,7 +469,13 @@ async fn handle_connect_tunnel(
             LogLevel::Debug,
             format!("非 TLS 隧道，自动切为原始 TCP 抓包: {}:{}", host, port),
         );
-        let upstream = TcpStream::connect((host.as_str(), port)).await?;
+        let dynamic_egress = ctx.resolve_egress(&host, process_name.as_deref());
+        let upstream = match dynamic_egress {
+            Some((socks_addr, auth_user)) => {
+                connect_via_socks5(socks_addr, &auth_user, "np", &host, port).await?
+            }
+            None => TcpStream::connect((host.as_str(), port)).await?,
+        };
         crate::tcp_capture::relay_and_capture_tcp(
             client_io,
             upstream,
@@ -518,15 +542,7 @@ async fn handle_websocket_upgrade(
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
 
-    let dynamic_egress = ctx.egress_socks_addr.map(|addr| {
-        let tag = ctx
-            .route_config
-            .as_ref()
-            .and_then(|rc| rc.read().ok())
-            .map(|cfg| evaluate_route_with_process(&cfg, host, process_name).outbound)
-            .unwrap_or_else(|| "DIRECT".into());
-        (addr, tag)
-    });
+    let dynamic_egress = ctx.resolve_egress(host, process_name);
 
     let tcp_res = match dynamic_egress {
         Some((socks_addr, auth_user)) => {
@@ -1186,15 +1202,7 @@ async fn forward_and_capture(
         };
 
     // 4. Dynamically evaluate target outbound (including OS process attribution!) for SOCKS5 `auth_user` egress.
-    let dynamic_egress = ctx.egress_socks_addr.map(|addr| {
-        let tag = ctx
-            .route_config
-            .as_ref()
-            .and_then(|rc| rc.read().ok())
-            .map(|cfg| evaluate_route_with_process(&cfg, host, process_name).outbound)
-            .unwrap_or_else(|| "DIRECT".into());
-        (addr, tag)
-    });
+    let dynamic_egress = ctx.resolve_egress(host, process_name);
 
     let upstream_result = send_upstream_request(
         &ctx.tls_connector,
@@ -1956,6 +1964,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2025,6 +2034,7 @@ mod tests {
             breakpoints: bp_rules,
             breakpoint_hub: Arc::clone(&hub),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2110,6 +2120,7 @@ mod tests {
             breakpoints: bp_rules,
             breakpoint_hub: Arc::clone(&hub),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2199,6 +2210,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2346,6 +2358,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: Some(socks_addr),
+            egress_socks_enabled: None,
             route_config: Some(route_cfg),
             events_tx: None,
             log_hub: None,
@@ -2412,6 +2425,7 @@ mod tests {
             breakpoints: bp_rules,
             breakpoint_hub: Arc::clone(&hub),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2521,6 +2535,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: Some(Arc::clone(&log_hub)),
@@ -2591,6 +2606,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2716,6 +2732,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2788,6 +2805,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -2925,6 +2943,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: Some(Arc::clone(&log_hub)),
@@ -2982,6 +3001,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: Some(route_cfg),
             events_tx: None,
             log_hub: None,
@@ -3022,6 +3042,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -3073,6 +3094,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -3146,6 +3168,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: None,
             events_tx: None,
             log_hub: None,
@@ -3286,6 +3309,7 @@ mod tests {
             breakpoints: Arc::new(RwLock::new(Vec::new())),
             breakpoint_hub: Arc::new(BreakpointHub::new()),
             egress_socks_addr: None,
+            egress_socks_enabled: None,
             route_config: Some(Arc::clone(&shared_cfg)),
             events_tx: None,
             log_hub: None,
@@ -3306,5 +3330,117 @@ mod tests {
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_dynamic_egress_flag_and_non_tls_connect_via_socks() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"direct":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "netprism-dynegress-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ca = Arc::new(CaAuthority::load_or_create(&tmp_dir).unwrap());
+        let store = Arc::new(RwLock::new(CaptureStore::new(16, 4096, tmp_dir.join("spill"))));
+        let egress_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = start_mitm_server(MitmServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ca,
+            store,
+            rules: Arc::new(RwLock::new(Vec::new())),
+            breakpoints: Arc::new(RwLock::new(Vec::new())),
+            breakpoint_hub: Arc::new(BreakpointHub::new()),
+            // Point to an unreachable port; when egress_flag=false it must bypass directly to upstream.
+            egress_socks_addr: Some("127.0.0.1:1".parse().unwrap()),
+            egress_socks_enabled: Some(Arc::clone(&egress_flag)),
+            route_config: None,
+            events_tx: None,
+            log_hub: None,
+            kv_path: None,
+        })
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(handle.local_addr()).await.unwrap();
+        let req = format!(
+            "GET http://{}/check HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            upstream_addr, upstream_addr
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("\"direct\":true"));
+
+        // Now verify non-TLS CONNECT attempts the SOCKS5 egress when enabled.
+        egress_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let saw_socks = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_socks_task = Arc::clone(&saw_socks);
+        let socks_task = tokio::spawn(async move {
+            let (mut s, _) = socks_listener.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            let _ = s.read_exact(&mut g).await;
+            if g[0] == 0x05 {
+                saw_socks_task.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = s.write_all(&[0x05, 0xff]).await;
+        });
+
+        let tmp_dir2 = std::env::temp_dir().join(format!(
+            "netprism-nontls-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ca2 = Arc::new(CaAuthority::load_or_create(&tmp_dir2).unwrap());
+        let handle2 = start_mitm_server(MitmServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ca: ca2,
+            store: Arc::new(RwLock::new(CaptureStore::new(8, 4096, tmp_dir2.join("spill")))),
+            rules: Arc::new(RwLock::new(Vec::new())),
+            breakpoints: Arc::new(RwLock::new(Vec::new())),
+            breakpoint_hub: Arc::new(BreakpointHub::new()),
+            egress_socks_addr: Some(socks_addr),
+            egress_socks_enabled: Some(Arc::clone(&egress_flag)),
+            route_config: None,
+            events_tx: None,
+            log_hub: None,
+            kv_path: None,
+        })
+        .await
+        .unwrap();
+
+        let mut c2 = TcpStream::connect(handle2.local_addr()).await.unwrap();
+        c2.write_all(b"CONNECT plain.example:22 HTTP/1.1\r\nHost: plain.example:22\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 128];
+        let _ = c2.read(&mut head).await;
+        // Non-TLS banner triggers raw TCP capture path which must dial SOCKS5 egress.
+        c2.write_all(b"SSH-2.0-TestClient\r\n").await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), socks_task).await;
+        assert!(
+            saw_socks.load(std::sync::atomic::Ordering::Relaxed),
+            "non-TLS CONNECT tunnel must route through SOCKS5 egress when enabled"
+        );
+
+        handle.stop();
+        handle2.stop();
+        let _ = upstream_task.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir2);
     }
 }

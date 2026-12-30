@@ -5,7 +5,7 @@ use crate::state::{CLASH_CONTROLLER_ADDR, ContextMenuTarget, NetPrismApp};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
@@ -137,10 +137,14 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .into_any_element()
                 } else {
                     div()
+                        .id("activity-conns-scroll")
+                        .max_h(px(460.0))
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .children(conns.into_iter().enumerate().map(|(i, c)| {
                             let kill_id = c.id.clone();
+                            let row_id = SharedString::from(format!("act-conn-{}-{}", c.id, i));
                             let c_ctx = c.clone();
                             let chain = if c.chains.is_empty() {
                                 "-".into()
@@ -148,6 +152,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 c.chains.join(" → ")
                             };
                             div()
+                                .id(row_id)
                                 .px_3p5()
                                 .py_2()
                                 .border_t_1()
@@ -175,6 +180,8 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(
                                     div()
                                         .w(px(120.0))
+                                        .flex_shrink_0()
+                                        .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_primary())
                                         .child(c.process),
@@ -182,11 +189,12 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(
                                     div()
                                         .flex_1()
+                                        .truncate()
                                         .font_family(mono_font())
                                         .text_color(theme::text_primary())
                                         .child(format!("{}:{}", c.host, c.port)),
                                 )
-                                .child(div().w(px(54.0)).child(pill_badge(
+                                .child(div().w(px(54.0)).flex_shrink_0().child(pill_badge(
                                     c.network.clone(),
                                     if c.network == "UDP" {
                                         theme::sys_green()
@@ -202,12 +210,16 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(
                                     div()
                                         .w(px(130.0))
+                                        .flex_shrink_0()
+                                        .truncate()
                                         .text_color(theme::text_secondary())
                                         .child(c.rule),
                                 )
                                 .child(
                                     div()
                                         .w(px(155.0))
+                                        .flex_shrink_0()
+                                        .truncate()
                                         .font_family(mono_font())
                                         .text_color(theme::sys_teal())
                                         .child(chain),
@@ -215,6 +227,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(
                                     div()
                                         .w(px(110.0))
+                                        .flex_shrink_0()
                                         .font_family(mono_font())
                                         .text_color(theme::text_secondary())
                                         .child(format!(
@@ -223,7 +236,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                             format_bytes(c.download_bytes)
                                         )),
                                 )
-                                .child(div().w(px(48.0)).child(button_danger_ghost(
+                                .child(div().w(px(48.0)).flex_shrink_0().child(button_danger_ghost(
                                     SharedString::from(format!("kill-{}", c.id)),
                                     "断开",
                                     cx.listener(move |this, _, _, cx| {

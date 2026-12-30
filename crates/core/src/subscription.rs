@@ -232,6 +232,7 @@ fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -
         obfs: None,
         obfs_password: None,
         alter_id: 0,
+        source_id: None,
     }
 }
 
@@ -299,8 +300,13 @@ fn parse_surge_conf(input: &str) -> Vec<ProxyNode> {
                 let k = k.trim().to_ascii_lowercase();
                 let v = v.trim();
                 match k.as_str() {
-                    "password" | "uuid" | "username" => {
-                        if node.password_or_uuid.is_empty() || k == "password" || k == "uuid" {
+                    "password" | "uuid" => {
+                        node.password_or_uuid = v.to_string();
+                    }
+                    "username" => {
+                        if matches!(proto, ProxyProtocol::Socks5 | ProxyProtocol::Http) {
+                            node.method_or_flow = v.to_string();
+                        } else if node.password_or_uuid.is_empty() {
                             node.password_or_uuid = v.to_string();
                         }
                     }
@@ -377,6 +383,13 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
         if protocol == ProxyProtocol::Tuic {
             node.password_or_uuid = json_str(ob.get("uuid")).unwrap_or_default();
             node.method_or_flow = json_str(ob.get("password")).unwrap_or_default();
+        } else if matches!(protocol, ProxyProtocol::Socks5 | ProxyProtocol::Http) {
+            if let Some(u) = json_str(ob.get("username")) {
+                node.method_or_flow = u;
+            }
+            if let Some(p) = json_str(ob.get("password")) {
+                node.password_or_uuid = p;
+            }
         }
         node.alter_id = ob
             .get("alter_id")
@@ -402,7 +415,8 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
                 node.ws_path = json_str(tr.get("path"));
                 node.ws_host = tr
                     .get("headers")
-                    .and_then(|h| json_str(h.get("Host")).or_else(|| json_str(h.get("host"))));
+                    .and_then(|h| json_str(h.get("Host")).or_else(|| json_str(h.get("host"))))
+                    .or_else(|| json_str(tr.get("host")));
                 node.grpc_service_name = json_str(tr.get("service_name"));
             }
         }
@@ -680,6 +694,13 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
         if let Some(pw) = yaml_str(map_get(map, "password")) {
             node.method_or_flow = pw;
         }
+    } else if matches!(protocol, ProxyProtocol::Socks5 | ProxyProtocol::Http) {
+        if let Some(u) = yaml_str(map_get(map, "username")) {
+            node.method_or_flow = u;
+        }
+        if let Some(p) = yaml_str(map_get(map, "password")) {
+            node.password_or_uuid = p;
+        }
     }
     node.alter_id = yaml_u16(map_get(map, "alterId")).unwrap_or(0);
     node.tls = yaml_bool(map_get(map, "tls")).unwrap_or(matches!(
@@ -733,6 +754,22 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
     if let Some(grpc) = map_get(map, "grpc-opts").and_then(|v| v.as_mapping()) {
         node.network = Some("grpc".into());
         node.grpc_service_name = yaml_str(map_get(grpc, "grpc-service-name"));
+    }
+    if let Some(h2_opts) = map_get(map, "h2-opts").and_then(|v| v.as_mapping()) {
+        node.network = Some("h2".into());
+        node.ws_path = yaml_str(map_get(h2_opts, "path"));
+        if let Some(hosts) = map_get(h2_opts, "host").and_then(|v| v.as_sequence()) {
+            node.ws_host = hosts.iter().find_map(|x| yaml_str(Some(x)));
+        }
+    }
+    if let Some(hu_opts) = map_get(map, "httpupgrade-opts").and_then(|v| v.as_mapping()) {
+        node.network = Some("httpupgrade".into());
+        node.ws_path = yaml_str(map_get(hu_opts, "path"));
+        node.ws_host = yaml_str(map_get(hu_opts, "host")).or_else(|| {
+            map_get(hu_opts, "headers")
+                .and_then(|v| v.as_mapping())
+                .and_then(|h| yaml_str(map_get(h, "Host")).or_else(|| yaml_str(map_get(h, "host"))))
+        });
     }
 
     Some(node)
@@ -834,6 +871,13 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
         if let Some(pw) = url.password() {
             node.method_or_flow = percent_decode_lossy(pw);
         }
+    } else if matches!(protocol, ProxyProtocol::Socks5 | ProxyProtocol::Http) {
+        if !url.username().is_empty() {
+            node.method_or_flow = percent_decode_lossy(url.username());
+            node.password_or_uuid = url.password().map(percent_decode_lossy).unwrap_or_default();
+        } else {
+            node.password_or_uuid.clear();
+        }
     }
 
     let mut security = String::new();
@@ -850,7 +894,7 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
             "sid" => node.reality_short_id = (!v.is_empty()).then(|| v.to_string()),
             "type" => {
                 let t = v.to_ascii_lowercase();
-                if matches!(t.as_str(), "ws" | "grpc" | "http") {
+                if matches!(t.as_str(), "ws" | "grpc" | "http" | "h2" | "httpupgrade") {
                     node.network = Some(t);
                 }
             }

@@ -253,6 +253,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .children(groups.into_iter().map(|grp| {
                     let gid = grp.id.clone();
                     let sel = grp.selected.clone();
+                    let total_members = grp.members.len();
+                    let overflow = total_members.saturating_sub(8);
                     div()
                         .flex()
                         .flex_row()
@@ -319,6 +321,27 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                             cx.notify();
                                         }))
                                         .child(label)
+                                }))
+                                .children((overflow > 0).then(|| {
+                                    div()
+                                        .id(SharedString::from(format!("ov-grp-more-{}", gid)))
+                                        .h(px(28.0))
+                                        .px_2p5()
+                                        .rounded_lg()
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .hover(|s| s.bg(theme::bg_row_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(theme::sys_blue())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ActiveTab::Nodes;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("+{} 更多", overflow))
                                 })),
                         )
                 }))

@@ -284,6 +284,9 @@ pub struct NetPrismApp {
     pub ca_trusted: bool,
     pub daemon_installed: bool,
     pub system_proxy_applied: bool,
+    pub egress_socks_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pub has_conn_baseline: bool,
+    pub pending_sub_refresh_ids: std::collections::VecDeque<String>,
     pub menubar: Option<MenuBarController>,
     pub diag_host_input: Entity<TextField>,
     pub diag_output: String,
@@ -499,7 +502,15 @@ impl NetPrismApp {
             .unwrap_or_else(|| "Proxy".into());
         let selected_app_rule_id = config.app_rules.first().map(|r| r.id.clone());
 
-        let new_profile_input = cx.new(|cx| TextField::new("新配置名称（如 游戏专线）", "", cx));
+        let w_prof = cx.entity().downgrade();
+        let new_profile_input = cx.new(|cx| {
+            TextField::new("新配置名称（如 游戏专线）", "", cx).with_submit(move |_, _, cx| {
+                let _ = w_prof.update(cx, |app, cx| {
+                    app.create_new_profile(cx);
+                    cx.notify();
+                });
+            })
+        });
         let picker_search_input = cx.new(|cx| TextField::new("搜索策略组或节点...", "", cx));
         let activity_filter_input =
             cx.new(|cx| TextField::new("筛选进程 / 域名 / 规则 / 节点...", "", cx));
@@ -523,11 +534,15 @@ impl NetPrismApp {
                 });
             })
         });
+        let w_rule_test = cx.entity().downgrade();
         let rule_test_input = cx.new(|cx| {
-            TextField::new(
-                "输入域名、IPv4 或进程名进行实时匹配测试",
-                "",
-                cx,
+            TextField::new("输入域名、IPv4 或进程名进行实时匹配测试", "", cx).with_submit(
+                move |_, _, cx| {
+                    let _ = w_rule_test.update(cx, |app, cx| {
+                        app.run_rule_test(cx);
+                        cx.notify();
+                    });
+                },
             )
         });
         let rule_pattern_input = cx.new(|cx| {
@@ -574,11 +589,50 @@ impl NetPrismApp {
         let cmd_palette_input = cx.new(|cx| {
             TextField::new("输入命令、页面、节点或工具名 (如: dns / ssh / 抓包 / 弱网 / kill)...", "", cx)
         });
-        let dns_lab_domain_input = cx.new(|cx| TextField::new("输入域名，例如 github.com", "github.com", cx));
-        let tls_host_input = cx.new(|cx| TextField::new("输入域名或 host:port，例如 github.com:443", "github.com:443", cx));
-        let scan_host_input = cx.new(|cx| TextField::new("目标 IP 或域名，例如 127.0.0.1", "127.0.0.1", cx));
+        let w_dns_lab = cx.entity().downgrade();
+        let dns_lab_domain_input = cx.new(|cx| {
+            TextField::new("输入域名，例如 github.com", "github.com", cx).with_submit(
+                move |_, _, cx| {
+                    let _ = w_dns_lab.update(cx, |app, cx| {
+                        app.run_dns_lab_now(cx);
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let w_tls = cx.entity().downgrade();
+        let tls_host_input = cx.new(|cx| {
+            TextField::new("输入域名或 host:port，例如 github.com:443", "github.com:443", cx)
+                .with_submit(move |_, _, cx| {
+                    let _ = w_tls.update(cx, |app, cx| {
+                        app.run_tls_inspect_now(cx);
+                        cx.notify();
+                    });
+                })
+        });
+        let w_scan = cx.entity().downgrade();
+        let scan_host_input = cx.new(|cx| {
+            TextField::new("目标 IP 或域名，例如 127.0.0.1", "127.0.0.1", cx).with_submit(
+                move |_, _, cx| {
+                    let _ = w_scan.update(cx, |app, cx| {
+                        app.run_port_scan_now(cx);
+                        cx.notify();
+                    });
+                },
+            )
+        });
         let scan_ports_input = cx.new(|cx| TextField::new("端口列表，如 22,80,443,3306,5432,6379,7890,8080", "22,80,443,3000,3306,5432,6379,7890,8080,8443,9090,18888", cx));
-        let trace_host_input = cx.new(|cx| TextField::new("路由追踪目标，例如 1.1.1.1", "1.1.1.1", cx));
+        let w_trace = cx.entity().downgrade();
+        let trace_host_input = cx.new(|cx| {
+            TextField::new("路由追踪目标，例如 1.1.1.1", "1.1.1.1", cx).with_submit(
+                move |_, _, cx| {
+                    let _ = w_trace.update(cx, |app, cx| {
+                        app.run_traceroute_now(cx);
+                        cx.notify();
+                    });
+                },
+            )
+        });
         let sock_host_input = cx.new(|cx| TextField::new("主机", "127.0.0.1", cx));
         let sock_port_input = cx.new(|cx| TextField::new("端口", "6379", cx));
         let sock_payload_input = cx.new(|cx| TextField::new("发送内容 (Text 或 Hex 如 50 49 4e 47)", "PING\\r\\n", cx));
@@ -587,7 +641,20 @@ impl NetPrismApp {
         let decoder_input = cx.new(|cx| TextField::new("粘贴 Base64 / URL / Hex / JWT / JSON 文本...", "", cx));
         let diff_left_input = cx.new(|cx| TextField::new("左侧对比文本 (用 \\n 分行)", "", cx));
         let diff_right_input = cx.new(|cx| TextField::new("右侧对比文本 (用 \\n 分行)", "", cx));
-        let rep_url_input = cx.new(|cx| TextField::new("完整 URL (https://api.example.com/v1/test)", "https://httpbin.org/get", cx));
+        let w_rep = cx.entity().downgrade();
+        let rep_url_input = cx.new(|cx| {
+            TextField::new(
+                "完整 URL (https://api.example.com/v1/test)",
+                "https://httpbin.org/get",
+                cx,
+            )
+            .with_submit(move |_, _, cx| {
+                let _ = w_rep.update(cx, |app, cx| {
+                    app.send_repeater_now(cx);
+                    cx.notify();
+                });
+            })
+        });
         let rep_headers_input = cx.new(|cx| TextField::new("Headers (格式 Key: Value; Key2: Value2)", "User-Agent: NetPrism-Repeater/1.0", cx));
         let rep_body_input = cx.new(|cx| TextField::new("请求 Body (JSON / Form / 文本)", "", cx));
         let tun_exclude_input = cx.new(|cx| {
@@ -667,12 +734,26 @@ impl NetPrismApp {
         });
         let host_domain_input = cx.new(|cx| TextField::new("域名，例如 api.dev.local", "", cx));
         let host_ip_input = cx.new(|cx| TextField::new("IP，例如 127.0.0.1", "", cx));
-        let diag_host_input =
-            cx.new(|cx| TextField::new("输入域名或 IP，例如 www.google.com 或 1.1.1.1", "www.apple.com", cx));
+        let w_diag = cx.entity().downgrade();
+        let diag_host_input = cx.new(|cx| {
+            TextField::new(
+                "输入域名或 IP，例如 www.google.com 或 1.1.1.1",
+                "www.apple.com",
+                cx,
+            )
+            .with_submit(move |_, _, cx| {
+                let _ = w_diag.update(cx, |app, cx| {
+                    app.run_diagnostics(cx);
+                    cx.notify();
+                });
+            })
+        });
 
         let initial_eval = None;
 
         let system_proxy_applied = is_system_proxy_enabled_for("127.0.0.1", config.mixed_port);
+        let egress_socks_enabled =
+            Arc::new(std::sync::atomic::AtomicBool::new(config.proxy_enabled));
         let mut app = Self {
             active_tab: ActiveTab::Overview,
             toolkit_sub_tab: ToolkitSubTab::Radar,
@@ -776,6 +857,9 @@ impl NetPrismApp {
             ca_trusted,
             daemon_installed,
             system_proxy_applied,
+            egress_socks_enabled,
+            has_conn_baseline: false,
+            pending_sub_refresh_ids: std::collections::VecDeque::new(),
             menubar,
             diag_host_input,
             diag_output: String::new(),
@@ -1066,7 +1150,7 @@ impl NetPrismApp {
                         app.tokio_rt.spawn(async move {
                             if need_start {
                                 let _ = DaemonClient::send(&DaemonRequest::StartSniff {
-                                    interface: "utun-netprism".into(),
+                                    interface: String::new(),
                                 })
                                 .await;
                             }
@@ -1115,9 +1199,19 @@ impl NetPrismApp {
                     {
                         if failed {
                             app.config.proxy_enabled = false;
+                            app.egress_socks_enabled
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            app.has_conn_baseline = false;
                             app.utun_sniffer_active = false;
                             app.utun_sniffer_iface.clear();
                             app.last_reloaded_json.clear();
+                            if app.system_proxy_applied {
+                                app.system_proxy_applied = false;
+                                let port = app.config.mixed_port;
+                                app.tokio_rt.spawn_blocking(move || {
+                                    let _ = apply_system_proxy("127.0.0.1", port, false);
+                                });
+                            }
                             app.log_hub.push("System", LogLevel::Error, msg.clone());
                         } else {
                             app.log_hub.push("System", LogLevel::Info, msg.clone());
@@ -1384,6 +1478,9 @@ impl NetPrismApp {
                                 app.status_banner = msg;
                             }
                         }
+                        if let Some(next_id) = app.pending_sub_refresh_ids.pop_front() {
+                            app.refresh_subscription_inner(&next_id, false);
+                        }
                         changed = true;
                     }
 
@@ -1463,8 +1560,15 @@ impl NetPrismApp {
                         .ok()
                         .and_then(|mut slot| slot.take())
                     {
-                        app.up_speed_bps = s.upload_total.saturating_sub(app.total_up_bytes);
-                        app.down_speed_bps = s.download_total.saturating_sub(app.total_down_bytes);
+                        if app.has_conn_baseline {
+                            app.up_speed_bps = s.upload_total.saturating_sub(app.total_up_bytes);
+                            app.down_speed_bps =
+                                s.download_total.saturating_sub(app.total_down_bytes);
+                        } else {
+                            app.up_speed_bps = 0;
+                            app.down_speed_bps = 0;
+                            app.has_conn_baseline = true;
+                        }
                         app.total_up_bytes = s.upload_total;
                         app.total_down_bytes = s.download_total;
                         // Mirror live non-HTTP/TUN TCP & UDP connections into CaptureStore & Wireshark PacketStore.
@@ -1641,6 +1745,10 @@ impl NetPrismApp {
     }
 
     pub fn recompile(&mut self) {
+        self.recompile_inner(true);
+    }
+
+    fn recompile_inner(&mut self, allow_hot_reload: bool) {
         let val = SingBoxCompiler::compile(&self.config);
         self.compiled_json = serde_json::to_string_pretty(&val).unwrap_or_default();
 
@@ -1665,7 +1773,11 @@ impl NetPrismApp {
         let _ = self
             .profile_store
             .save_profile(&self.data_dir, &self.profile_store.active_id, &self.config);
-        self.hot_reload_proxy_if_running(&val);
+        if allow_hot_reload {
+            self.hot_reload_proxy_if_running(&val);
+        } else {
+            self.last_reloaded_json = self.compiled_json.clone();
+        }
     }
 
     /// Hot-reloads `sing-box` whenever compiled routing/TUN/DNS config changes while running.
@@ -1695,7 +1807,7 @@ impl NetPrismApp {
                     if !failed {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         let _ = DaemonClient::send(&DaemonRequest::StartSniff {
-                            interface: "utun-netprism".into(),
+                            interface: String::new(),
                         })
                         .await;
                     }
@@ -2940,14 +3052,54 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn toggle_proxy(&mut self) {
+        self.toggle_proxy_inner(true);
+    }
+
+    fn toggle_proxy_inner(&mut self, sync_system_proxy: bool) {
         self.config.proxy_enabled = !self.config.proxy_enabled;
         let enable = self.config.proxy_enabled;
+        self.egress_socks_enabled
+            .store(enable, std::sync::atomic::Ordering::Relaxed);
         let compiled_val = SingBoxCompiler::compile(&self.config);
         if enable {
+            self.has_conn_baseline = false;
             self.last_reloaded_json = serde_json::to_string_pretty(&compiled_val).unwrap_or_default();
         } else {
+            self.has_conn_baseline = false;
             self.last_reloaded_json.clear();
         }
+
+        if sync_system_proxy {
+            let port = self.config.mixed_port;
+            if enable
+                && matches!(
+                    self.config.inbound_mode,
+                    InboundMode::SystemProxy | InboundMode::Mixed
+                )
+                && !self.system_proxy_applied
+            {
+                self.system_proxy_applied = true;
+                let os_slot = Arc::clone(&self.os_action_result);
+                self.tokio_rt.spawn_blocking(move || {
+                    if let Ok(ok) = apply_system_proxy("127.0.0.1", port, true) {
+                        if let Ok(mut g) = os_slot.write() {
+                            *g = Some((ok, false));
+                        }
+                    }
+                });
+            } else if !enable && self.system_proxy_applied {
+                self.system_proxy_applied = false;
+                let os_slot = Arc::clone(&self.os_action_result);
+                self.tokio_rt.spawn_blocking(move || {
+                    if let Ok(ok) = apply_system_proxy("127.0.0.1", port, false) {
+                        if let Ok(mut g) = os_slot.write() {
+                            *g = Some((ok, false));
+                        }
+                    }
+                });
+            }
+        }
+
         let sup = Arc::clone(&self.supervisor);
         let msg_slot = Arc::clone(&self.proxy_runtime_msg);
 
@@ -2972,7 +3124,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         // Automatically attach root tcpdump sniffer to the active utun interface.
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         let _ = DaemonClient::send(&DaemonRequest::StartSniff {
-                            interface: "utun-netprism".into(),
+                            interface: String::new(),
                         })
                         .await;
                     }
@@ -3019,6 +3171,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.config.inbound_mode = InboundMode::Mixed;
             self.recompile();
         }
+        if next && !self.config.proxy_enabled {
+            self.toggle_proxy_inner(false);
+        }
         let port = self.config.mixed_port;
         let slot = Arc::clone(&self.os_action_result);
         self.tokio_rt.spawn_blocking(move || {
@@ -3031,7 +3186,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
         });
         self.status_banner = if next {
-            "正在写入系统代理...".into()
+            "正在启动核心并写入系统代理...".into()
         } else {
             "正在清除系统代理...".into()
         };
@@ -3201,6 +3356,16 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.recompile();
     }
 
+    pub fn toggle_capture_all_http(&mut self) {
+        self.config.mitm.capture_all_http = !self.config.mitm.capture_all_http;
+        self.status_banner = if self.config.mitm.capture_all_http {
+            "已开启全局 HTTP/HTTPS 解密抓包（已自动排除游戏直通规则与自身进程）".into()
+        } else {
+            "已切换为仅对勾选「抓包 ON」的应用解密".into()
+        };
+        self.recompile();
+    }
+
     pub fn toggle_mitm(&mut self) {
         if self.mitm_handle.is_some() {
             if let Some(handle) = self.mitm_handle.take() {
@@ -3238,15 +3403,11 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let breakpoints = Arc::clone(&self.breakpoint_rules);
         let breakpoint_hub = Arc::clone(&self.breakpoint_hub);
 
-        let egress_socks_addr = if self.config.proxy_enabled && self.singbox_path.is_some() {
-            Some(
-                format!("127.0.0.1:{}", self.config.mitm.egress_socks_port)
-                    .parse()
-                    .unwrap(),
-            )
-        } else {
-            None
-        };
+        let egress_socks_addr = self.singbox_path.as_ref().map(|_| {
+            format!("127.0.0.1:{}", self.config.mitm.egress_socks_port)
+                .parse()
+                .unwrap()
+        });
 
         let res = self.tokio_rt.block_on(start_mitm_server(MitmServerConfig {
             bind_addr,
@@ -3256,6 +3417,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             breakpoints,
             breakpoint_hub,
             egress_socks_addr,
+            egress_socks_enabled: Some(Arc::clone(&self.egress_socks_enabled)),
             route_config: Some(Arc::clone(&self.shared_route_config)),
             events_tx: None,
             log_hub: Some(Arc::clone(&self.log_hub)),
@@ -3287,9 +3449,19 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     self.dns_capture_handle = Some(dh);
                 }
                 self.config.mitm.enabled = true;
+                let has_app_mitm = self
+                    .config
+                    .app_rules
+                    .iter()
+                    .any(|r| r.enabled && r.mitm_enabled);
+                let mut auto_global_note = "";
+                if !has_app_mitm && !self.config.mitm.capture_all_http {
+                    self.config.mitm.capture_all_http = true;
+                    auto_global_note = "（已自动启用全局 HTTP/S 解密）";
+                }
                 self.status_banner = format!(
-                    "全协议抓包运行中: HTTP/SOCKS5 {} · DNS :{}",
-                    addr, self.config.mitm.dns_capture_port
+                    "全协议抓包运行中: HTTP/SOCKS5 {} · DNS :{}{}",
+                    addr, self.config.mitm.dns_capture_port, auto_global_note
                 );
                 self.recompile();
             }
@@ -3474,12 +3646,24 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if self.config.proxy_enabled {
             if let Some(tag) = group_tag {
                 let m = member.to_string();
+                let log_hub = Arc::clone(&self.log_hub);
                 self.tokio_rt.spawn(async move {
-                    let _ = select_proxy_group_member(CLASH_CONTROLLER_ADDR, &tag, &m).await;
+                    if let Err(err) =
+                        select_proxy_group_member(CLASH_CONTROLLER_ADDR, &tag, &m).await
+                    {
+                        log_hub.push(
+                            "System",
+                            LogLevel::Warn,
+                            format!("Clash API 切换策略组 [{} -> {}] 失败: {}", tag, m, err),
+                        );
+                    }
                 });
             }
+            // Zero-drop switch: persist config & sync `last_reloaded_json` without restarting sing-box.
+            self.recompile_inner(false);
+        } else {
+            self.recompile();
         }
-        self.recompile();
     }
 
     pub fn set_default_outbound(&mut self, tag: &str) {
@@ -3604,9 +3788,78 @@ hostname = %APPEND% api.example.com, -*.apple.com
         });
     }
 
+    pub fn refresh_all_subscriptions(&mut self) {
+        let ids: Vec<String> = self.config.subscriptions.iter().map(|s| s.id.clone()).collect();
+        if ids.is_empty() {
+            self.status_banner = "当前没有可更新的订阅源".into();
+            return;
+        }
+        if self.fetching_sub {
+            for id in ids {
+                if !self.pending_sub_refresh_ids.contains(&id) {
+                    self.pending_sub_refresh_ids.push_back(id);
+                }
+            }
+            self.status_banner = "已将全部订阅加入更新队列".into();
+            return;
+        }
+        let mut queue: std::collections::VecDeque<String> = ids.into_iter().collect();
+        if let Some(first) = queue.pop_front() {
+            self.pending_sub_refresh_ids = queue;
+            self.refresh_subscription_inner(&first, false);
+        }
+    }
+
     pub fn delete_subscription(&mut self, sub_id: &str) {
+        let removed_tags: std::collections::HashSet<String> = self
+            .config
+            .nodes
+            .iter()
+            .filter(|n| n.source_id.as_deref() == Some(sub_id))
+            .map(|n| n.tag.clone())
+            .collect();
         self.config.subscriptions.retain(|s| s.id != sub_id);
-        self.status_banner = "已移除订阅记录".into();
+        self.config
+            .nodes
+            .retain(|n| n.source_id.as_deref() != Some(sub_id));
+        if !removed_tags.is_empty() {
+            for grp in &mut self.config.policy_groups {
+                grp.members.retain(|m| !removed_tags.contains(m));
+                if grp.members.is_empty() {
+                    grp.members.push("DIRECT".into());
+                }
+                if removed_tags.contains(&grp.selected) {
+                    grp.selected = grp.members[0].clone();
+                }
+            }
+            if removed_tags.contains(&self.config.default_outbound) {
+                self.config.default_outbound = if self
+                    .config
+                    .policy_groups
+                    .iter()
+                    .any(|g| g.tag == "Proxy")
+                {
+                    "Proxy".into()
+                } else {
+                    "DIRECT".into()
+                };
+            }
+            let fallback = self.config.default_outbound.clone();
+            for ar in &mut self.config.app_rules {
+                if removed_tags.contains(&ar.target_outbound) {
+                    ar.target_outbound = fallback.clone();
+                }
+            }
+            for rr in &mut self.config.route_rules {
+                if removed_tags.contains(&rr.target_outbound) {
+                    rr.target_outbound = fallback.clone();
+                }
+            }
+        }
+        self.status_banner = format!(
+            "已移除订阅源并清理 {} 个关联节点",
+            removed_tags.len()
+        );
         self.recompile();
     }
 
@@ -3778,27 +4031,81 @@ hostname = %APPEND% api.example.com, -*.apple.com
         match parse_subscription_bundle(payload) {
             Ok(bundle) if !bundle.nodes.is_empty() => {
                 let total_parsed = bundle.nodes.len();
+                let source_id_opt = source_meta.as_ref().map(|(url, _)| {
+                    self.config
+                        .subscriptions
+                        .iter()
+                        .find(|s| s.url == *url)
+                        .map(|s| s.id.clone())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                });
+
+                // When refreshing an existing remote subscription, replace its previous nodes
+                // in-place (preserving cached latency by tag) so stale/changed nodes sync cleanly.
+                let mut old_latency: HashMap<String, Option<u32>> = HashMap::new();
+                let mut old_sub_tags: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                if let Some(ref sid) = source_id_opt {
+                    for n in self
+                        .config
+                        .nodes
+                        .iter()
+                        .filter(|n| n.source_id.as_deref() == Some(sid.as_str()))
+                    {
+                        old_latency.insert(n.tag.clone(), n.latency_ms);
+                        old_sub_tags.insert(n.tag.clone());
+                    }
+                    if !old_sub_tags.is_empty() {
+                        self.config
+                            .nodes
+                            .retain(|n| n.source_id.as_deref() != Some(sid.as_str()));
+                    }
+                }
+
                 let mut added = 0;
+                let mut new_tags: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 let mut first_new_tag: Option<String> = None;
-                for node in bundle.nodes {
+                for mut node in bundle.nodes {
+                    if let Some(ref sid) = source_id_opt {
+                        node.source_id = Some(sid.clone());
+                    }
+                    if let Some(lat) = old_latency.get(&node.tag).copied().flatten() {
+                        node.latency_ms = Some(lat);
+                    }
                     if !self.config.nodes.iter().any(|n| n.tag == node.tag) {
+                        new_tags.insert(node.tag.clone());
                         if first_new_tag.is_none() {
                             first_new_tag = Some(node.tag.clone());
-                        }
-                        if let Some(grp) = self
-                            .config
-                            .policy_groups
-                            .iter_mut()
-                            .find(|g| g.tag == "Proxy")
-                        {
-                            if !grp.members.contains(&node.tag) {
-                                grp.members.push(node.tag.clone());
-                            }
                         }
                         self.config.nodes.push(node);
                         added += 1;
                     }
                 }
+
+                if let Some(grp) = self
+                    .config
+                    .policy_groups
+                    .iter_mut()
+                    .find(|g| g.tag == "Proxy")
+                {
+                    if !old_sub_tags.is_empty() {
+                        grp.members
+                            .retain(|m| !old_sub_tags.contains(m) || new_tags.contains(m));
+                    }
+                    for tag in &new_tags {
+                        if !grp.members.contains(tag) {
+                            grp.members.push(tag.clone());
+                        }
+                    }
+                    if grp.members.is_empty() {
+                        grp.members.push("DIRECT".into());
+                    }
+                    if !grp.members.contains(&grp.selected) {
+                        grp.selected = grp.members[0].clone();
+                    }
+                }
+
                 let mut added_groups = 0;
                 for grp in bundle.groups {
                     if let Some(existing) = self
@@ -3831,6 +4138,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     }
                 }
                 if let Some((url, meta)) = source_meta {
+                    let sid = source_id_opt.unwrap_or_else(|| Uuid::new_v4().to_string());
                     let now_ts = chrono::Local::now().format("%H:%M:%S").to_string();
                     let display_name = meta
                         .filename
@@ -3867,7 +4175,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         }
                     } else {
                         self.config.subscriptions.push(SubscriptionSource {
-                            id: Uuid::new_v4().to_string(),
+                            id: sid,
                             name: display_name,
                             url,
                             last_updated: now_ts,
@@ -3886,16 +4194,16 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 } else {
                     String::new()
                 };
+                let sync_note = if !old_sub_tags.is_empty() {
+                    format!("（已同步替换 {} 个旧节点）", old_sub_tags.len())
+                } else if total_parsed > added {
+                    format!("（{} 个重复已跳过）", total_parsed - added)
+                } else {
+                    String::new()
+                };
                 let msg = format!(
-                    "订阅导入成功：解析 {} 个节点，新增 {} 个{}{}",
-                    total_parsed,
-                    added,
-                    if total_parsed > added {
-                        format!("（{} 个重复已跳过）", total_parsed - added)
-                    } else {
-                        String::new()
-                    },
-                    grp_note
+                    "订阅导入成功：解析 {} 个节点，写入 {} 个{}{}",
+                    total_parsed, added, sync_note, grp_note
                 );
                 self.log_hub.push("System", LogLevel::Info, msg.clone());
                 self.sub_last_feedback = Some((msg.clone(), false));

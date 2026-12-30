@@ -126,12 +126,38 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .child(if subs.is_empty() {
             div().into_any_element()
         } else {
+            let show_refresh_all = subs.len() > 1;
             inset_group(
                 format!("已导入订阅源 ({})", subs.len()),
                 Some("自动解析 subscription-userinfo 流量配额、到期时间与机场文件名".into()),
                 div()
                     .flex()
                     .flex_col()
+                    .children(show_refresh_all.then(|| {
+                        div()
+                            .px_3p5()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_tertiary())
+                                    .child("更新订阅时自动同步替换旧节点并保留历史延迟"),
+                            )
+                            .child(button_subtle(
+                                "btn-sub-refresh-all",
+                                if app.fetching_sub { "队列更新中..." } else { "全部更新" },
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_all_subscriptions();
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
                     .children(subs.into_iter().enumerate().map(|(i, s)| {
                         let sub_id_ref = s.id.clone();
                         let sub_id_px = s.id.clone();
