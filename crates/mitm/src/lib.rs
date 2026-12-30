@@ -9,6 +9,7 @@ pub mod rewrite;
 pub mod server;
 pub mod socks_capture;
 pub mod store;
+pub mod sub_fetch;
 pub mod tcp_capture;
 pub mod toolkit;
 pub mod ws;
@@ -38,4 +39,5 @@ pub use server::{
     start_mitm_server,
 };
 pub use store::{CaptureProtocol, CaptureStore, CapturedExchange};
+pub use sub_fetch::fetch_subscription_url;
 pub use ws::{WsDirection, WsFrame, WsFrameDecoder, encode_ws_frame};

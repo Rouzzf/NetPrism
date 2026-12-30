@@ -115,6 +115,24 @@ pub struct ProxyNode {
     pub udp: bool,
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
+    #[serde(default)]
+    pub grpc_service_name: Option<String>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub obfs: Option<String>,
+    #[serde(default)]
+    pub obfs_password: Option<String>,
+    #[serde(default)]
+    pub alter_id: u16,
 }
 
 fn default_true() -> bool {
@@ -137,6 +155,15 @@ impl ProxyNode {
             reality_short_id: None,
             udp: true,
             latency_ms: Some(1),
+            skip_cert_verify: false,
+            network: None,
+            ws_path: None,
+            ws_host: None,
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
         }
     }
 
@@ -155,6 +182,15 @@ impl ProxyNode {
             reality_short_id: None,
             udp: false,
             latency_ms: None,
+            skip_cert_verify: false,
+            network: None,
+            ws_path: None,
+            ws_host: None,
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
         }
     }
 }
@@ -1168,6 +1204,15 @@ impl AppConfig {
                 reality_short_id: None,
                 udp: true,
                 latency_ms: Some(38),
+                skip_cert_verify: false,
+                network: None,
+                ws_path: None,
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: Vec::new(),
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
             },
             ProxyNode {
                 id: "node-sg-vless".into(),
@@ -1183,6 +1228,15 @@ impl AppConfig {
                 reality_short_id: Some("a1b2c3d4".into()),
                 udp: true,
                 latency_ms: Some(54),
+                skip_cert_verify: false,
+                network: None,
+                ws_path: None,
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: Vec::new(),
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
             },
             ProxyNode {
                 id: "node-us-trojan".into(),
@@ -1198,6 +1252,15 @@ impl AppConfig {
                 reality_short_id: None,
                 udp: true,
                 latency_ms: Some(142),
+                skip_cert_verify: false,
+                network: None,
+                ws_path: None,
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: Vec::new(),
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
             },
             ProxyNode::direct(),
             ProxyNode::block(),

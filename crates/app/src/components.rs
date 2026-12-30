@@ -18,13 +18,220 @@ pub fn mono_font() -> &'static str {
 
 type SubmitHandler = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 
-/// Native GPUI editable single-line text field with full **macOS / Windows CJK IME support**
-/// (`EntityInputHandler`), UTF-8/UTF-16 safe offsets, focus ring, clipboard copy/paste, and submit.
+/// UTF-8 / UTF-16 safe editable text buffer with full selection semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct TextBuffer {
+    pub value: String,
+    pub cursor_byte: usize,
+    pub selection_anchor: Option<usize>,
+}
+
+impl TextBuffer {
+    pub fn new(initial: String) -> Self {
+        let len = initial.len();
+        Self {
+            value: initial,
+            cursor_byte: len,
+            selection_anchor: None,
+        }
+    }
+
+    pub fn clamp_cursor(&mut self) {
+        if self.cursor_byte > self.value.len() {
+            self.cursor_byte = self.value.len();
+        }
+        while !self.value.is_char_boundary(self.cursor_byte) && self.cursor_byte > 0 {
+            self.cursor_byte -= 1;
+        }
+        if let Some(a) = self.selection_anchor {
+            let mut clamped = a.min(self.value.len());
+            while !self.value.is_char_boundary(clamped) && clamped > 0 {
+                clamped -= 1;
+            }
+            self.selection_anchor = Some(clamped);
+        }
+    }
+
+    pub fn selection_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor_byte {
+            None
+        } else {
+            let s = anchor.min(self.cursor_byte).min(self.value.len());
+            let e = anchor.max(self.cursor_byte).min(self.value.len());
+            Some(s..e)
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        if self.value.is_empty() {
+            self.selection_anchor = None;
+            self.cursor_byte = 0;
+        } else {
+            self.selection_anchor = Some(0);
+            self.cursor_byte = self.value.len();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.cursor_byte = 0;
+        self.selection_anchor = None;
+    }
+
+    pub fn set_value(&mut self, value: String) {
+        self.value = value;
+        self.cursor_byte = self.value.len();
+        self.selection_anchor = None;
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        self.clamp_cursor();
+        if let Some(range) = self.selection_range() {
+            self.value.replace_range(range.clone(), "");
+            self.cursor_byte = range.start;
+            self.selection_anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        self.delete_selection();
+        self.clamp_cursor();
+        let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        self.value.insert_str(self.cursor_byte, &clean);
+        self.cursor_byte += clean.len();
+        self.selection_anchor = None;
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor_byte > 0 {
+            let prev = prev_char_boundary(&self.value, self.cursor_byte);
+            self.value.replace_range(prev..self.cursor_byte, "");
+            self.cursor_byte = prev;
+            return true;
+        }
+        false
+    }
+
+    pub fn delete(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor_byte < self.value.len() {
+            let next = next_char_boundary(&self.value, self.cursor_byte);
+            self.value.replace_range(self.cursor_byte..next, "");
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_to_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor_byte > 0 {
+            self.value.replace_range(0..self.cursor_byte, "");
+            self.cursor_byte = 0;
+        }
+    }
+
+    pub fn move_left(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+            if self.cursor_byte > 0 {
+                self.cursor_byte = prev_char_boundary(&self.value, self.cursor_byte);
+            }
+        } else if let Some(range) = self.selection_range() {
+            self.cursor_byte = range.start;
+            self.selection_anchor = None;
+        } else if self.cursor_byte > 0 {
+            self.cursor_byte = prev_char_boundary(&self.value, self.cursor_byte);
+        }
+    }
+
+    pub fn move_right(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+            if self.cursor_byte < self.value.len() {
+                self.cursor_byte = next_char_boundary(&self.value, self.cursor_byte);
+            }
+        } else if let Some(range) = self.selection_range() {
+            self.cursor_byte = range.end;
+            self.selection_anchor = None;
+        } else if self.cursor_byte < self.value.len() {
+            self.cursor_byte = next_char_boundary(&self.value, self.cursor_byte);
+        }
+    }
+
+    pub fn move_home(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor_byte = 0;
+    }
+
+    pub fn move_end(&mut self, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor_byte = self.value.len();
+    }
+
+    pub fn selected_or_all_text(&self) -> String {
+        if let Some(r) = self.selection_range() {
+            self.value[r].to_string()
+        } else {
+            self.value.clone()
+        }
+    }
+
+    pub fn cut_selected_or_all(&mut self) -> String {
+        if let Some(r) = self.selection_range() {
+            let text = self.value[r.clone()].to_string();
+            self.value.replace_range(r.clone(), "");
+            self.cursor_byte = r.start;
+            self.selection_anchor = None;
+            text
+        } else {
+            let text = self.value.clone();
+            self.clear();
+            text
+        }
+    }
+}
+
+/// Native GPUI editable single-line text field with full **macOS / Windows CJK IME support**,
+/// real text selection (`Cmd+A`, `Shift+Arrows`, double-click), clipboard copy/cut/paste, and submit.
 pub struct TextField {
-    value: String,
+    buf: TextBuffer,
     placeholder: SharedString,
     focus_handle: FocusHandle,
-    cursor_byte: usize,
     marked_range: Option<Range<usize>>,
     on_submit: Option<SubmitHandler>,
 }
@@ -35,13 +242,10 @@ impl TextField {
         initial: impl Into<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let value = initial.into();
-        let cursor_byte = value.len();
         Self {
-            value,
+            buf: TextBuffer::new(initial.into()),
             placeholder: placeholder.into(),
             focus_handle: cx.focus_handle(),
-            cursor_byte,
             marked_range: None,
             on_submit: None,
         }
@@ -57,37 +261,19 @@ impl TextField {
     }
 
     pub fn value(&self) -> &str {
-        &self.value
+        &self.buf.value
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.value.clear();
-        self.cursor_byte = 0;
+        self.buf.clear();
         self.marked_range = None;
         cx.notify();
     }
 
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
-        self.value = value.into();
-        self.cursor_byte = self.value.len();
+        self.buf.set_value(value.into());
         self.marked_range = None;
         cx.notify();
-    }
-
-    fn clamp_cursor(&mut self) {
-        if self.cursor_byte > self.value.len() {
-            self.cursor_byte = self.value.len();
-        }
-        while !self.value.is_char_boundary(self.cursor_byte) && self.cursor_byte > 0 {
-            self.cursor_byte -= 1;
-        }
-    }
-
-    fn insert_text(&mut self, text: &str) {
-        self.clamp_cursor();
-        let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        self.value.insert_str(self.cursor_byte, &clean);
-        self.cursor_byte += clean.len();
     }
 
     fn handle_key_down(
@@ -99,46 +285,64 @@ impl TextField {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let cmd_or_ctrl = mods.platform || mods.control;
-        let key = ks.key.as_str();
+        let key_lower = ks.key.to_ascii_lowercase();
+        let key = key_lower.as_str();
 
-        self.clamp_cursor();
+        self.buf.clamp_cursor();
 
         if cmd_or_ctrl {
             match key {
+                "a" => {
+                    self.buf.select_all();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 "v" => {
                     if let Some(item) = cx.read_from_clipboard() {
                         if let Some(text) = item.text() {
-                            self.insert_text(&text);
+                            self.buf.insert_text(&text);
                             self.marked_range = None;
                             cx.notify();
                         }
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "c" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                    let copied = self.buf.selected_or_all_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                    cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
-                    self.value.clear();
-                    self.cursor_byte = 0;
+                    let cut = self.buf.cut_selected_or_all();
+                    cx.write_to_clipboard(ClipboardItem::new_string(cut));
                     self.marked_range = None;
-                    cx.notify();
-                    return;
-                }
-                "a" => {
-                    self.cursor_byte = self.value.len();
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "backspace" => {
-                    self.value.clear();
-                    self.cursor_byte = 0;
+                    self.buf.delete_to_start();
                     self.marked_range = None;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
+                "left" => {
+                    self.buf.move_home(mods.shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    self.buf.move_end(mods.shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // Let app-level Cmd+K / Cmd+F propagate to main window listener.
                 _ => return,
             }
         }
@@ -150,70 +354,72 @@ impl TextField {
 
         match key {
             "backspace" => {
-                if self.cursor_byte > 0 {
-                    let prev = prev_char_boundary(&self.value, self.cursor_byte);
-                    self.value.replace_range(prev..self.cursor_byte, "");
-                    self.cursor_byte = prev;
+                if self.buf.backspace() {
                     cx.notify();
                 }
+                cx.stop_propagation();
             }
             "delete" => {
-                if self.cursor_byte < self.value.len() {
-                    let next = next_char_boundary(&self.value, self.cursor_byte);
-                    self.value.replace_range(self.cursor_byte..next, "");
+                if self.buf.delete() {
                     cx.notify();
                 }
+                cx.stop_propagation();
             }
             "left" => {
-                if self.cursor_byte > 0 {
-                    self.cursor_byte = prev_char_boundary(&self.value, self.cursor_byte);
-                    cx.notify();
-                }
+                self.buf.move_left(mods.shift);
+                cx.stop_propagation();
+                cx.notify();
             }
             "right" => {
-                if self.cursor_byte < self.value.len() {
-                    self.cursor_byte = next_char_boundary(&self.value, self.cursor_byte);
-                    cx.notify();
-                }
+                self.buf.move_right(mods.shift);
+                cx.stop_propagation();
+                cx.notify();
             }
             "home" => {
-                self.cursor_byte = 0;
+                self.buf.move_home(mods.shift);
+                cx.stop_propagation();
                 cx.notify();
             }
             "end" => {
-                self.cursor_byte = self.value.len();
+                self.buf.move_end(mods.shift);
+                cx.stop_propagation();
                 cx.notify();
             }
             "enter" => {
                 self.marked_range = None;
                 if let Some(handler) = self.on_submit.take() {
-                    let val = self.value.clone();
+                    let val = self.buf.value.clone();
                     handler(&val, window, cx);
                     self.on_submit = Some(handler);
+                    cx.stop_propagation();
                 }
             }
             "escape" => {
                 self.marked_range = None;
+                self.buf.clear_selection();
                 window.blur(cx);
                 cx.notify();
             }
             "space" => {
-                self.insert_text(" ");
+                self.buf.insert_text(" ");
+                cx.stop_propagation();
                 cx.notify();
             }
             _ => {
                 if let Some(ch) = &ks.key_char {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                        self.insert_text(ch);
+                        self.buf.insert_text(ch);
+                        cx.stop_propagation();
                         cx.notify();
                     }
-                } else if key.chars().count() == 1 && key.chars().all(|c| !c.is_control()) {
+                } else if ks.key.chars().count() == 1 && ks.key.chars().all(|c| !c.is_control()) {
                     let ch = if mods.shift {
-                        key.to_uppercase()
+                        ks.key.to_uppercase()
                     } else {
-                        key.to_string()
+                        ks.key.to_string()
                     };
-                    self.insert_text(&ch);
+                    self.buf.insert_text(&ch);
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }
@@ -229,10 +435,12 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let start = utf16_to_utf8(&self.value, range_utf16.start);
-        let end = utf16_to_utf8(&self.value, range_utf16.end).max(start);
-        *adjusted_range = Some(utf8_to_utf16(&self.value, start)..utf8_to_utf16(&self.value, end));
-        Some(self.value[start..end].to_string())
+        let start = utf16_to_utf8(&self.buf.value, range_utf16.start);
+        let end = utf16_to_utf8(&self.buf.value, range_utf16.end).max(start);
+        *adjusted_range = Some(
+            utf8_to_utf16(&self.buf.value, start)..utf8_to_utf16(&self.buf.value, end),
+        );
+        Some(self.buf.value[start..end].to_string())
     }
 
     fn selected_text_range(
@@ -241,11 +449,25 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let pos = utf8_to_utf16(&self.value, self.cursor_byte);
-        Some(UTF16Selection {
-            range: pos..pos,
-            reversed: false,
-        })
+        if let Some(r) = self.buf.selection_range() {
+            let s = utf8_to_utf16(&self.buf.value, r.start);
+            let e = utf8_to_utf16(&self.buf.value, r.end);
+            let reversed = self
+                .buf
+                .selection_anchor
+                .map(|a| self.buf.cursor_byte < a)
+                .unwrap_or(false);
+            Some(UTF16Selection {
+                range: s..e,
+                reversed,
+            })
+        } else {
+            let pos = utf8_to_utf16(&self.buf.value, self.buf.cursor_byte);
+            Some(UTF16Selection {
+                range: pos..pos,
+                reversed: false,
+            })
+        }
     }
 
     fn marked_text_range(
@@ -255,7 +477,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<Range<usize>> {
         self.marked_range
             .as_ref()
-            .map(|r| utf8_to_utf16(&self.value, r.start)..utf8_to_utf16(&self.value, r.end))
+            .map(|r| utf8_to_utf16(&self.buf.value, r.start)..utf8_to_utf16(&self.buf.value, r.end))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -271,19 +493,22 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let replace_range = if let Some(r16) = range_utf16 {
-            let s = utf16_to_utf8(&self.value, r16.start);
-            let e = utf16_to_utf8(&self.value, r16.end).max(s);
+            let s = utf16_to_utf8(&self.buf.value, r16.start);
+            let e = utf16_to_utf8(&self.buf.value, r16.end).max(s);
             s..e
         } else if let Some(marked) = self.marked_range.take() {
             marked
+        } else if let Some(sel) = self.buf.selection_range() {
+            sel
         } else {
-            self.clamp_cursor();
-            self.cursor_byte..self.cursor_byte
+            self.buf.clamp_cursor();
+            self.buf.cursor_byte..self.buf.cursor_byte
         };
 
         let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        self.value.replace_range(replace_range.clone(), &clean);
-        self.cursor_byte = replace_range.start + clean.len();
+        self.buf.value.replace_range(replace_range.clone(), &clean);
+        self.buf.cursor_byte = replace_range.start + clean.len();
+        self.buf.selection_anchor = None;
         self.marked_range = None;
         cx.notify();
     }
@@ -297,21 +522,23 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let replace_range = if let Some(r16) = range_utf16 {
-            let s = utf16_to_utf8(&self.value, r16.start);
-            let e = utf16_to_utf8(&self.value, r16.end).max(s);
+            let s = utf16_to_utf8(&self.buf.value, r16.start);
+            let e = utf16_to_utf8(&self.buf.value, r16.end).max(s);
             s..e
         } else if let Some(marked) = self.marked_range.take() {
             marked
+        } else if let Some(sel) = self.buf.selection_range() {
+            sel
         } else {
-            self.clamp_cursor();
-            self.cursor_byte..self.cursor_byte
+            self.buf.clamp_cursor();
+            self.buf.cursor_byte..self.buf.cursor_byte
         };
 
         let clean: String = new_text
             .chars()
             .filter(|c| *c != '\n' && *c != '\r')
             .collect();
-        self.value.replace_range(replace_range.clone(), &clean);
+        self.buf.value.replace_range(replace_range.clone(), &clean);
         let mark_start = replace_range.start;
         let mark_end = mark_start + clean.len();
         self.marked_range = if clean.is_empty() {
@@ -320,10 +547,12 @@ impl EntityInputHandler for TextField {
             Some(mark_start..mark_end)
         };
         if let Some(sel) = new_selected_range_utf16 {
-            self.cursor_byte = utf16_to_utf8(&self.value[mark_start..], sel.end) + mark_start;
+            self.buf.cursor_byte =
+                utf16_to_utf8(&self.buf.value[mark_start..], sel.end) + mark_start;
         } else {
-            self.cursor_byte = mark_end;
+            self.buf.cursor_byte = mark_end;
         }
+        self.buf.selection_anchor = None;
         cx.notify();
     }
 
@@ -343,7 +572,7 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(utf8_to_utf16(&self.value, self.cursor_byte))
+        Some(utf8_to_utf16(&self.buf.value, self.buf.cursor_byte))
     }
 }
 
@@ -392,15 +621,17 @@ impl Focusable for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        self.clamp_cursor();
+        self.buf.clamp_cursor();
         let entity = cx.entity().clone();
+        let entity_id = cx.entity_id().as_u64();
         let focus_handle_for_input = self.focus_handle.clone();
 
-        let content = if self.value.is_empty() {
+        let content = if self.buf.value.is_empty() {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
+                .whitespace_nowrap()
                 .when_el(focused, |el| {
                     el.child(
                         div()
@@ -417,47 +648,88 @@ impl Render for TextField {
                         .child(self.placeholder.clone()),
                 )
         } else if focused {
-            let before = self.value[..self.cursor_byte].to_string();
-            let after = self.value[self.cursor_byte..].to_string();
-            let has_mark = self.marked_range.is_some();
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if has_mark {
-                            theme::sys_teal()
-                        } else {
-                            theme::text_primary()
-                        })
-                        .child(before),
-                )
-                .child(div().w(px(1.5)).h(px(14.0)).bg(theme::sys_blue()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_primary())
-                        .child(after),
-                )
+            if let Some(sel) = self.buf.selection_range() {
+                let pre = self.buf.value[..sel.start].to_string();
+                let mid = self.buf.value[sel.start..sel.end].to_string();
+                let post = self.buf.value[sel.end..].to_string();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .children((!pre.is_empty()).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(pre)
+                    }))
+                    .child(
+                        div()
+                            .px(px(1.0))
+                            .rounded_xs()
+                            .bg(theme::sys_blue())
+                            .text_xs()
+                            .text_color(theme::text_on_accent())
+                            .child(mid),
+                    )
+                    .children((!post.is_empty()).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(post)
+                    }))
+            } else {
+                let before = self.buf.value[..self.buf.cursor_byte].to_string();
+                let after = self.buf.value[self.buf.cursor_byte..].to_string();
+                let has_mark = self.marked_range.is_some();
+                let tail_align = after.is_empty() && before.len() > 72;
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .when_el(tail_align, |el| el.justify_end())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if has_mark {
+                                theme::sys_teal()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .child(before),
+                    )
+                    .child(div().w(px(1.5)).h(px(14.0)).flex_shrink_0().bg(theme::sys_blue()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(after),
+                    )
+            }
         } else {
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .child(
                     div()
                         .text_xs()
+                        .truncate()
                         .text_color(theme::text_primary())
-                        .child(self.value.clone()),
+                        .child(self.buf.value.clone()),
                 )
         };
 
         div()
-            .id(SharedString::from(format!("tf-{}", self.placeholder)))
+            .id(SharedString::from(format!("tf-{}", entity_id)))
             .relative()
             .track_focus(&self.focus_handle)
             .w_full()
@@ -475,8 +747,13 @@ impl Render for TextField {
             .flex_row()
             .items_center()
             .cursor_text()
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
+                if ev.click_count() >= 2 {
+                    this.buf.select_all();
+                } else {
+                    this.buf.clear_selection();
+                }
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -893,4 +1170,47 @@ pub fn button_danger_ghost(
         .flex_shrink_0()
         .on_click(on_click)
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextBuffer;
+
+    #[test]
+    fn select_all_replace_backspace_paste_and_cut() {
+        let mut buf = TextBuffer::new("https://old.example.com/sub".into());
+        buf.select_all();
+        assert_eq!(buf.selection_range(), Some(0..buf.value.len()));
+        assert_eq!(buf.selected_or_all_text(), "https://old.example.com/sub");
+
+        // Replace selection via typing / paste
+        buf.insert_text("https://new.example.com");
+        assert_eq!(buf.value, "https://new.example.com");
+        assert_eq!(buf.selection_range(), None);
+
+        // Select all + backspace clears everything
+        buf.select_all();
+        assert!(buf.backspace());
+        assert_eq!(buf.value, "");
+
+        // Cut with no explicit selection cuts all
+        buf.insert_text("abc");
+        assert_eq!(buf.cut_selected_or_all(), "abc");
+        assert_eq!(buf.value, "");
+    }
+
+    #[test]
+    fn shift_arrows_and_cjk_utf8_safety() {
+        let mut buf = TextBuffer::new("你好世界".into());
+        buf.move_left(true);
+        buf.move_left(true);
+        assert_eq!(buf.selected_or_all_text(), "世界");
+        assert_eq!(buf.cut_selected_or_all(), "世界");
+        assert_eq!(buf.value, "你好");
+
+        buf.move_home(true);
+        assert_eq!(buf.selected_or_all_text(), "你好");
+        buf.insert_text("订阅");
+        assert_eq!(buf.value, "订阅");
+    }
 }

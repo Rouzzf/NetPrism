@@ -1105,6 +1105,103 @@ pub fn detect_lan_ipv4() -> Option<String> {
     }
 }
 
+/// Detects an active OS or environment proxy URL (`http://host:port` or `socks5://host:port`)
+/// so subscription/module fetches can automatically fall back through an existing proxy.
+pub fn detect_active_system_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let t = val.trim();
+            if t.starts_with("http://")
+                || t.starts_with("https://")
+                || t.starts_with("socks5://")
+                || t.starts_with("socks5h://")
+            {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut map = HashMap::new();
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+            if map.get("HTTPSEnable").map(|s| s.as_str()) == Some("1") {
+                if let (Some(h), Some(p)) = (map.get("HTTPSProxy"), map.get("HTTPSPort")) {
+                    if !h.is_empty() && !p.is_empty() {
+                        return Some(format!("http://{}:{}", h, p));
+                    }
+                }
+            }
+            if map.get("HTTPEnable").map(|s| s.as_str()) == Some("1") {
+                if let (Some(h), Some(p)) = (map.get("HTTPProxy"), map.get("HTTPPort")) {
+                    if !h.is_empty() && !p.is_empty() {
+                        return Some(format!("http://{}:{}", h, p));
+                    }
+                }
+            }
+            if map.get("SOCKSEnable").map(|s| s.as_str()) == Some("1") {
+                if let (Some(h), Some(p)) = (map.get("SOCKSProxy"), map.get("SOCKSPort")) {
+                    if !h.is_empty() && !p.is_empty() {
+                        return Some(format!("socks5://{}:{}", h, p));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enabled = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyEnable"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+            .unwrap_or(false);
+        if enabled {
+            if let Ok(out) = std::process::Command::new("reg")
+                .args(["query", key, "/v", "ProxyServer"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("ProxyServer") {
+                        if let Some(val) = line.split_whitespace().last() {
+                            let clean = val.trim();
+                            if clean.contains("://") {
+                                return Some(clean.to_string());
+                            }
+                            if let Some((_, hp)) = clean.split_once("https=") {
+                                let target = hp.split(';').next().unwrap_or(hp);
+                                return Some(format!("http://{}", target));
+                            }
+                            let target = clean.split(';').next().unwrap_or(clean);
+                            if target.contains(':') {
+                                return Some(format!("http://{}", target));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListeningPort {
     pub pid: u32,

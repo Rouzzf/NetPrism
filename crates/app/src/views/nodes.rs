@@ -29,35 +29,59 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
             "订阅导入与测速",
             Some(
                 if app.fetching_sub {
-                    "正在拉取远程订阅..."
+                    "正在拉取远程订阅（支持 302 重定向 / gzip / br / HTTP2 / 代理回退）..."
                 } else {
-                    "支持 Surge [Proxy] / Clash YAML / https:// / 节点链接"
+                    "支持 Surge [Proxy] / Clash YAML / sing-box JSON / 订阅 URL / Deep Link / VMess·SS·VLESS·HY2"
                 }
                 .into(),
             ),
             div()
                 .p_3()
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
                 .gap_2()
-                .child(div().flex_1().child(app.sub_url_input.clone()))
-                .child(button_primary(
-                    "btn-sub-import",
-                    if app.fetching_sub { "拉取中..." } else { "导入" },
-                    cx.listener(|this, _, _, cx| {
-                        this.import_subscription_input(cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(button_subtle(
-                    "btn-latency-all",
-                    if app.testing_latency { "测速中..." } else { "全部测速" },
-                    cx.listener(|this, _, _, cx| {
-                        this.run_latency_test();
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.sub_url_input.clone()))
+                        .child(button_primary(
+                            "btn-sub-import",
+                            if app.fetching_sub { "拉取中..." } else { "导入" },
+                            cx.listener(|this, _, _, cx| {
+                                this.import_subscription_input(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-latency-all",
+                            if app.testing_latency { "测速中..." } else { "全部测速" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_latency_test();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(app.sub_last_feedback.as_ref().map(|(msg, is_err)| {
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(if *is_err {
+                            theme::tint_red()
+                        } else {
+                            theme::tint_green()
+                        })
+                        .text_xs()
+                        .text_color(if *is_err {
+                            theme::sys_red()
+                        } else {
+                            theme::sys_green()
+                        })
+                        .child(msg.clone())
+                })),
         ))
         // Clean empty state when user hasn't imported any nodes yet
         .child(if user_node_count == 0 {

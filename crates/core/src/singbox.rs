@@ -354,14 +354,21 @@ fn compile_node(node: &ProxyNode) -> Value {
     match node.protocol {
         ProxyProtocol::Direct => json!({ "type": "direct", "tag": node.tag }),
         ProxyProtocol::Block => json!({ "type": "direct", "tag": node.tag }),
-        ProxyProtocol::Shadowsocks => json!({
-            "type": "shadowsocks",
-            "tag": node.tag,
-            "server": node.server,
-            "server_port": node.port,
-            "method": node.method_or_flow,
-            "password": node.password_or_uuid
-        }),
+        ProxyProtocol::Shadowsocks => {
+            let method = if node.method_or_flow.trim().is_empty() {
+                "aes-256-gcm"
+            } else {
+                node.method_or_flow.trim()
+            };
+            json!({
+                "type": "shadowsocks",
+                "tag": node.tag,
+                "server": node.server,
+                "server_port": node.port,
+                "method": method,
+                "password": node.password_or_uuid
+            })
+        }
         ProxyProtocol::Trojan => {
             let mut obj = Map::new();
             obj.insert("type".into(), json!("trojan"));
@@ -371,6 +378,9 @@ fn compile_node(node: &ProxyNode) -> Value {
             obj.insert("password".into(), json!(node.password_or_uuid));
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node));
+            }
+            if let Some(tr) = build_transport_object(node) {
+                obj.insert("transport".into(), tr);
             }
             Value::Object(obj)
         }
@@ -387,6 +397,9 @@ fn compile_node(node: &ProxyNode) -> Value {
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node));
             }
+            if let Some(tr) = build_transport_object(node) {
+                obj.insert("transport".into(), tr);
+            }
             Value::Object(obj)
         }
         ProxyProtocol::Vmess => {
@@ -396,19 +409,39 @@ fn compile_node(node: &ProxyNode) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("uuid".into(), json!(node.password_or_uuid));
+            let security = if node.method_or_flow.trim().is_empty() {
+                "auto"
+            } else {
+                node.method_or_flow.trim()
+            };
+            obj.insert("security".into(), json!(security));
+            obj.insert("alter_id".into(), json!(node.alter_id));
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node));
             }
+            if let Some(tr) = build_transport_object(node) {
+                obj.insert("transport".into(), tr);
+            }
             Value::Object(obj)
         }
-        ProxyProtocol::Hysteria2 => json!({
-            "type": "hysteria2",
-            "tag": node.tag,
-            "server": node.server,
-            "server_port": node.port,
-            "password": node.password_or_uuid,
-            "tls": build_tls_object(node)
-        }),
+        ProxyProtocol::Hysteria2 => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("hysteria2"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("password".into(), json!(node.password_or_uuid));
+            if let Some(obfs_type) = node.obfs.as_deref().filter(|s| !s.trim().is_empty()) {
+                let mut obfs = Map::new();
+                obfs.insert("type".into(), json!(obfs_type));
+                if let Some(pw) = node.obfs_password.as_deref().filter(|s| !s.is_empty()) {
+                    obfs.insert("password".into(), json!(pw));
+                }
+                obj.insert("obfs".into(), Value::Object(obfs));
+            }
+            obj.insert("tls".into(), build_tls_object(node));
+            Value::Object(obj)
+        }
         ProxyProtocol::Tuic => json!({
             "type": "tuic",
             "tag": node.tag,
@@ -434,11 +467,43 @@ fn compile_node(node: &ProxyNode) -> Value {
     }
 }
 
+fn build_transport_object(node: &ProxyNode) -> Option<Value> {
+    let net = node.network.as_deref()?.trim().to_ascii_lowercase();
+    match net.as_str() {
+        "ws" | "websocket" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("ws"));
+            if let Some(path) = node.ws_path.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("path".into(), json!(path));
+            }
+            if let Some(host) = node.ws_host.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("headers".into(), json!({ "Host": host }));
+            }
+            Some(Value::Object(tr))
+        }
+        "grpc" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("grpc"));
+            if let Some(svc) = node.grpc_service_name.as_deref().filter(|s| !s.is_empty()) {
+                tr.insert("service_name".into(), json!(svc));
+            }
+            Some(Value::Object(tr))
+        }
+        _ => None,
+    }
+}
+
 fn build_tls_object(node: &ProxyNode) -> Value {
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
-    if let Some(sni) = &node.sni {
+    if let Some(sni) = node.sni.as_deref().filter(|s| !s.trim().is_empty()) {
         tls.insert("server_name".into(), json!(sni));
+    }
+    if node.skip_cert_verify {
+        tls.insert("insecure".into(), json!(true));
+    }
+    if !node.alpn.is_empty() {
+        tls.insert("alpn".into(), json!(node.alpn));
     }
     if let Some(pbk) = &node.reality_public_key {
         let mut reality = Map::new();

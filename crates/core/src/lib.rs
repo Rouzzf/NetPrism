@@ -12,4 +12,4 @@ pub use model::{
 };
 pub use sgmodule::parse_sgmodule;
 pub use singbox::SingBoxCompiler;
-pub use subscription::parse_subscription;
+pub use subscription::{normalize_subscription_input, parse_subscription};

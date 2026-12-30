@@ -6,17 +6,14 @@ use crate::clash_api::{
 use crate::components::TextField;
 use crate::menubar::{MenuBarAction, MenuBarController};
 use crate::theme;
-use anyhow::{Context as _, Result, bail};
-use bytes_helper::empty_full;
+use anyhow::Result;
 use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Window};
-use http::Request;
-use http_body_util::BodyExt;
-use hyper_util::rt::TokioIo;
 use netprism_core::{
     AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy, HostEntry, InboundMode,
     ProfileStore, ProxyMode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind,
     SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
-    default_sidebar_items, evaluate_route, parse_sgmodule, parse_subscription,
+    default_sidebar_items, evaluate_route, normalize_subscription_input, parse_sgmodule,
+    parse_subscription,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
@@ -27,22 +24,21 @@ use netprism_mitm::{
     PacketRecord, PacketStore, PendingBreakpoint, PonteConfig, PonteHandle, PortForwardManager,
     PortForwardStatus, PortScanResult, RawSocketResult, RepeaterRequest, RepeaterResponse,
     TlsInspectResult, build_synthetic_packet, compute_line_diff, decode_transform,
-    dissect_raw_packet, enrich_packet_attribution, export_har, format_curl, inspect_tls_endpoint,
-    raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron, scan_tcp_ports,
-    send_repeater_request, start_dns_capture_server, start_mitm_server, start_ponte_server,
+    dissect_raw_packet, enrich_packet_attribution, export_har, fetch_subscription_url, format_curl,
+    inspect_tls_endpoint, raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron,
+    scan_tcp_ports, send_repeater_request, start_dns_capture_server, start_mitm_server,
+    start_ponte_server,
 };
 use netprism_platform::{
     ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp, apply_system_proxy,
-    ca_install_command_preview, default_data_dir, detect_lan_ipv4, extract_app_icon_png,
-    get_routing_table_summary, install_ca_cert_interactive, install_daemon_interactive,
-    is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled, kill_process_by_pid,
-    list_lan_devices, list_listening_ports, list_network_interfaces, list_running_apps,
-    locate_sing_box, locate_wallpapers_dir, pick_directory_native, pick_image_file_native,
-    resolve_local_tcp_process, run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
-    set_gateway_mode_interactive,
+    ca_install_command_preview, default_data_dir, detect_active_system_proxy, detect_lan_ipv4,
+    extract_app_icon_png, get_routing_table_summary, install_ca_cert_interactive,
+    install_daemon_interactive, is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled,
+    kill_process_by_pid, list_lan_devices, list_listening_ports, list_network_interfaces,
+    list_running_apps, locate_sing_box, locate_wallpapers_dir, pick_directory_native,
+    pick_image_file_native, resolve_local_tcp_process, run_network_diagnostics, run_traceroute,
+    run_tun_conflict_audit, set_gateway_mode_interactive,
 };
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -50,16 +46,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use url::Url;
 use uuid::Uuid;
-
-mod bytes_helper {
-    use http_body_util::Full;
-    pub fn empty_full() -> Full<hyper::body::Bytes> {
-        Full::new(hyper::body::Bytes::new())
-    }
-}
 
 pub const CLASH_CONTROLLER_ADDR: &str = "127.0.0.1:9090";
 
@@ -303,6 +291,7 @@ pub struct NetPrismApp {
     pub latency_results: Arc<RwLock<HashMap<String, Option<u32>>>>,
     pub sub_fetch_result: Arc<RwLock<Option<(String, Result<String, String>)>>>,
     pub fetching_sub: bool,
+    pub sub_last_feedback: Option<(String, bool)>,
     pub last_capture_len: usize,
     pub last_mitm_bytes: u64,
     pub last_bp_count: usize,
@@ -489,12 +478,19 @@ impl NetPrismApp {
         let app_search_input = cx.new(|cx| TextField::new("搜索应用名称或路径...", "", cx));
         let app_extra_matcher_input =
             cx.new(|cx| TextField::new("附加子进程名或路径 (如 GameLauncher.exe)", "", cx));
+        let app_weak = cx.entity().downgrade();
         let sub_url_input = cx.new(|cx| {
             TextField::new(
-                "粘贴 Surge [Proxy] / Clash YAML / 订阅 URL / 节点链接...",
+                "粘贴 Surge [Proxy] / Clash YAML / 订阅 URL / 节点链接... (支持 Cmd+A / 双击全选)",
                 "",
                 cx,
             )
+            .with_submit(move |_, _, cx| {
+                let _ = app_weak.update(cx, |app, cx| {
+                    app.import_subscription_input(cx);
+                    cx.notify();
+                });
+            })
         });
         let rule_test_input = cx.new(|cx| {
             TextField::new(
@@ -780,6 +776,7 @@ impl NetPrismApp {
             latency_results: Arc::new(RwLock::new(HashMap::new())),
             sub_fetch_result: Arc::new(RwLock::new(None)),
             fetching_sub: false,
+            sub_last_feedback: None,
             last_capture_len: 0,
             last_mitm_bytes: 0,
             last_bp_count: 0,
@@ -1335,8 +1332,18 @@ impl NetPrismApp {
                     {
                         app.fetching_sub = false;
                         match outcome {
-                            Ok(body) => app.merge_subscription_payload(&body, Some(url)),
-                            Err(err) => app.status_banner = format!("订阅拉取失败: {}", err),
+                            Ok(body) => {
+                                let ok = app.merge_subscription_payload(&body, Some(url));
+                                if ok {
+                                    app.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("订阅拉取失败: {}", err);
+                                app.log_hub.push("System", LogLevel::Error, msg.clone());
+                                app.sub_last_feedback = Some((msg.clone(), true));
+                                app.status_banner = msg;
+                            }
                         }
                         changed = true;
                     }
@@ -2626,16 +2633,21 @@ impl NetPrismApp {
             }
             self.fetching_sgmodule = true;
             self.status_banner = "正在拉取远程 .sgmodule 与关联 JS 脚本...".into();
+            let proxy_candidates = self.subscription_proxy_candidates();
             let slot = Arc::clone(&self.sgmodule_fetch_result);
             self.tokio_rt.spawn(async move {
                 let res = async {
-                    let body = fetch_url_text(&raw).await.map_err(|e| e.to_string())?;
+                    let body = fetch_subscription_url(&raw, &proxy_candidates)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     let mut module = parse_sgmodule(&body);
                     // Automatically download any referenced remote `script-path=https://...` scripts!
                     for rw in &mut module.rewrite_rules {
                         if rw.script.is_none() {
                             if let Some(url) = rw.script_url.clone() {
-                                if let Ok(js) = fetch_url_text(&url).await {
+                                if let Ok(js) =
+                                    fetch_subscription_url(&url, &proxy_candidates).await
+                                {
                                     rw.script = Some(js);
                                 }
                             }
@@ -2644,7 +2656,9 @@ impl NetPrismApp {
                     for cs in &mut module.cron_scripts {
                         if cs.script.trim().is_empty() {
                             if let Some(url) = cs.script_url.clone() {
-                                if let Ok(js) = fetch_url_text(&url).await {
+                                if let Ok(js) =
+                                    fetch_subscription_url(&url, &proxy_candidates).await
+                                {
                                     cs.script = js;
                                 }
                             }
@@ -3486,6 +3500,31 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.recompile();
     }
 
+    fn subscription_proxy_candidates(&self) -> Vec<String> {
+        let mut cands = Vec::new();
+        let own_mixed = format!("127.0.0.1:{}", self.config.mixed_port);
+        let own_mitm = format!("127.0.0.1:{}", self.config.mitm.listen_port);
+        if self.config.proxy_enabled
+            && matches!(
+                self.config.inbound_mode,
+                InboundMode::SystemProxy | InboundMode::Mixed
+            )
+        {
+            cands.push(format!("http://{}", own_mixed));
+        }
+        if let Some(sys_proxy) = detect_active_system_proxy() {
+            let is_own_inactive_mixed = !self.config.proxy_enabled && sys_proxy.contains(&own_mixed);
+            let is_own_inactive_mitm = self.mitm_handle.is_none() && sys_proxy.contains(&own_mitm);
+            if !is_own_inactive_mixed
+                && !is_own_inactive_mitm
+                && !cands.iter().any(|c| c == &sys_proxy)
+            {
+                cands.push(sys_proxy);
+            }
+        }
+        cands
+    }
+
     pub fn refresh_subscription(&mut self, sub_id: &str) {
         if self.fetching_sub {
             self.status_banner = "正在拉取其他订阅，请稍候...".into();
@@ -3495,11 +3534,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         };
         let url_clone = sub.url.clone();
+        let proxy_candidates = self.subscription_proxy_candidates();
         self.fetching_sub = true;
+        self.sub_last_feedback = Some((format!("正在更新订阅 {} ...", sub.name), false));
         self.status_banner = format!("正在更新订阅: {}...", sub.name);
         let slot = Arc::clone(&self.sub_fetch_result);
         self.tokio_rt.spawn(async move {
-            let fetched = fetch_url_text(&url_clone).await.map_err(|e| e.to_string());
+            let fetched = fetch_subscription_url(&url_clone, &proxy_candidates)
+                .await
+                .map_err(|e| e.to_string());
             if let Ok(mut guard) = slot.write() {
                 *guard = Some((url_clone, fetched));
             }
@@ -3561,9 +3604,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn import_subscription_input(&mut self, cx: &mut Context<Self>) {
-        let raw = self.sub_url_input.read(cx).value().trim().to_string();
+        let raw_orig = self.sub_url_input.read(cx).value().to_string();
+        let raw = normalize_subscription_input(&raw_orig);
         if raw.is_empty() {
-            self.import_sample_subscription();
+            self.sub_last_feedback = Some((
+                "请先粘贴订阅链接（https://...）、Clash YAML、Surge [Proxy] 或节点链接".into(),
+                true,
+            ));
+            self.status_banner = "请输入或粘贴订阅链接 / 节点内容".into();
             return;
         }
 
@@ -3571,12 +3619,26 @@ hostname = %APPEND% api.example.com, -*.apple.com
             if self.fetching_sub {
                 return;
             }
+            let proxy_candidates = self.subscription_proxy_candidates();
+            let route_hint = if proxy_candidates.is_empty() {
+                "直连"
+            } else {
+                "直连 + 自动代理回退"
+            };
             self.fetching_sub = true;
-            self.status_banner = "正在拉取远程订阅...".into();
+            self.sub_last_feedback = Some((format!("正在拉取远程订阅（{}）...", route_hint), false));
+            self.status_banner = format!("正在拉取远程订阅（{}）...", route_hint);
+            self.log_hub.push(
+                "System",
+                LogLevel::Info,
+                format!("开始拉取订阅: {} (代理候选: {:?})", raw, proxy_candidates),
+            );
             let slot = Arc::clone(&self.sub_fetch_result);
             let url_clone = raw.clone();
             self.tokio_rt.spawn(async move {
-                let fetched = fetch_url_text(&url_clone).await.map_err(|e| e.to_string());
+                let fetched = fetch_subscription_url(&url_clone, &proxy_candidates)
+                    .await
+                    .map_err(|e| e.to_string());
                 if let Ok(mut guard) = slot.write() {
                     *guard = Some((url_clone, fetched));
                 }
@@ -3584,16 +3646,22 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         }
 
-        self.merge_subscription_payload(&raw, None);
-        self.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+        if self.merge_subscription_payload(&raw, None) {
+            self.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+        }
     }
 
-    fn merge_subscription_payload(&mut self, payload: &str, source_url: Option<String>) {
+    fn merge_subscription_payload(&mut self, payload: &str, source_url: Option<String>) -> bool {
         match parse_subscription(payload) {
             Ok(new_nodes) if !new_nodes.is_empty() => {
+                let total_parsed = new_nodes.len();
                 let mut added = 0;
+                let mut first_new_tag: Option<String> = None;
                 for node in new_nodes {
                     if !self.config.nodes.iter().any(|n| n.tag == node.tag) {
+                        if first_new_tag.is_none() {
+                            first_new_tag = Some(node.tag.clone());
+                        }
                         if let Some(grp) = self
                             .config
                             .policy_groups
@@ -3606,6 +3674,18 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         }
                         self.config.nodes.push(node);
                         added += 1;
+                    }
+                }
+                if let Some(first_tag) = first_new_tag {
+                    if let Some(grp) = self
+                        .config
+                        .policy_groups
+                        .iter_mut()
+                        .find(|g| g.tag == "Proxy")
+                    {
+                        if grp.selected == "DIRECT" {
+                            grp.selected = first_tag;
+                        }
                     }
                 }
                 if let Some(url) = source_url {
@@ -3628,14 +3708,34 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         });
                     }
                 }
-                self.status_banner = format!("订阅解析成功，新增 {} 个节点", added);
+                let msg = format!(
+                    "订阅导入成功：解析 {} 个节点，新增 {} 个{}",
+                    total_parsed,
+                    added,
+                    if total_parsed > added {
+                        format!("（{} 个重复已跳过）", total_parsed - added)
+                    } else {
+                        String::new()
+                    }
+                );
+                self.log_hub.push("System", LogLevel::Info, msg.clone());
+                self.sub_last_feedback = Some((msg.clone(), false));
+                self.status_banner = msg;
                 self.recompile();
+                true
             }
             Ok(_) => {
-                self.status_banner = "未解析到有效节点".into();
+                let msg = "未解析到有效节点（请检查链接是否为 Surge/Clash/sing-box/URI 格式）".to_string();
+                self.sub_last_feedback = Some((msg.clone(), true));
+                self.status_banner = msg;
+                false
             }
             Err(err) => {
-                self.status_banner = format!("订阅解析失败: {}", err);
+                let msg = format!("订阅解析失败: {}", err);
+                self.log_hub.push("System", LogLevel::Error, msg.clone());
+                self.sub_last_feedback = Some((msg.clone(), true));
+                self.status_banner = msg;
+                false
             }
         }
     }
@@ -4147,78 +4247,6 @@ impl Drop for NetPrismApp {
             let _ = apply_system_proxy("127.0.0.1", self.config.mixed_port, false);
         }
     }
-}
-
-#[allow(deprecated)]
-async fn fetch_url_text(raw_url: &str) -> Result<String> {
-    let url = Url::parse(raw_url).context("无效的订阅 URL")?;
-    let scheme = url.scheme();
-    let host = url.host_str().context("URL 缺少主机名")?.to_string();
-    let port = url
-        .port()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    let path_q = if let Some(q) = url.query() {
-        format!("{}?{}", url.path(), q)
-    } else {
-        url.path().to_string()
-    };
-    let path_q = if path_q.is_empty() {
-        "/".into()
-    } else {
-        path_q
-    };
-
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(8),
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .context("连接订阅服务器超时")??;
-
-    let req = Request::builder()
-        .method("GET")
-        .uri(&path_q)
-        .header("host", &host)
-        .header("user-agent", "NetPrism/0.1 (Surge/Clash/sing-box)")
-        .header("connection", "close")
-        .body(empty_full())?;
-
-    let resp = match scheme {
-        "https" => {
-            netprism_mitm::ca::ensure_crypto_provider();
-            let mut roots = RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
-            }
-            let client_cfg = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(client_cfg));
-            let sni = ServerName::try_from(host.clone()).context("无效 TLS 域名")?;
-            let tls_stream = connector.connect(sni, tcp).await?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await?
-        }
-        "http" => {
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await?
-        }
-        other => bail!("不支持的协议: {}", other),
-    };
-
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status());
-    }
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok(String::from_utf8_lossy(&body).to_string())
 }
 
 fn resolve_wp_path(wallpapers_dir: &Option<PathBuf>, config: &AppConfig) -> Option<PathBuf> {
