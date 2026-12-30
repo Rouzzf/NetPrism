@@ -411,6 +411,18 @@ pub struct SubscriptionSource {
     pub url: String,
     pub last_updated: String,
     pub node_count: usize,
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub expire_unix: u64,
+    #[serde(default)]
+    pub update_interval_hours: u64,
+    #[serde(default)]
+    pub home_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

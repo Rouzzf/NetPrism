@@ -93,20 +93,63 @@ fn build_tls_connector(insecure: bool) -> Arc<TlsConnector> {
     Arc::new(TlsConnector::from(Arc::new(cfg)))
 }
 
+/// Rich subscription download payload matching Clash Verge Rev metadata extraction.
+#[derive(Debug, Clone, Default)]
+pub struct FetchedSubscription {
+    pub body: String,
+    pub filename: Option<String>,
+    pub upload_bytes: Option<u64>,
+    pub download_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expire_unix: Option<u64>,
+    pub update_interval_hours: Option<u64>,
+    pub home_url: Option<String>,
+}
+
+/// Repairs malformed provider URLs that append parameters with `&` instead of `?` (Clash Verge parity).
+pub fn repair_subscription_url(raw: &str) -> Result<Url> {
+    let mut url = Url::parse(raw.trim()).context("无效的订阅 URL")?;
+    if url.query().is_none() {
+        if let Some(index) = url.path().find('&') {
+            let path = url.path().to_owned();
+            url.set_path(&path[..index]);
+            url.query_pairs_mut()
+                .extend_pairs(url::form_urlencoded::parse(&path.as_bytes()[index + 1..]));
+        }
+    }
+    Ok(url)
+}
+
+/// Convenience helper returning just the fetched body string.
+pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) -> Result<String> {
+    Ok(fetch_subscription_full(raw_url, proxy_candidates, false)
+        .await?
+        .body)
+}
+
 /// Fetches a subscription or remote `.sgmodule` URL resiliently:
+/// - Repairs URLs with `&` in path before `?`
 /// - Follows up to 8 HTTP redirects (absolute & relative)
 /// - Supports HTTP/1.1 and HTTP/2 over TLS
 /// - Decompresses `gzip`, `deflate`, and `br` (Brotli)
 /// - Retries strict TLS with insecure verifier on self-signed / incomplete cert chains
 /// - Retries UA-gated endpoints across `clash-verge`, `Surge`, and browser User-Agents
 /// - Falls back from direct connection through each candidate proxy (`http://` or `socks5://`)
-pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) -> Result<String> {
-    let initial = Url::parse(raw_url.trim()).context("无效的订阅 URL")?;
+/// - Extracts `subscription-userinfo`, `content-disposition`, `profile-update-interval`, `profile-web-page-url`
+pub async fn fetch_subscription_full(
+    raw_url: &str,
+    proxy_candidates: &[String],
+    proxy_only: bool,
+) -> Result<FetchedSubscription> {
+    let initial = repair_subscription_url(raw_url)?;
     if !matches!(initial.scheme(), "http" | "https") {
         bail!("不支持的协议: {}", initial.scheme());
     }
 
-    let mut routes: Vec<Option<String>> = vec![None];
+    let mut routes: Vec<Option<String>> = Vec::new();
+    if !proxy_only || proxy_candidates.is_empty() {
+        routes.push(None);
+    }
     for p in proxy_candidates {
         let pt = p.trim();
         if !pt.is_empty() && !routes.iter().any(|r| r.as_deref() == Some(pt)) {
@@ -117,7 +160,7 @@ pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) 
     let mut errors = Vec::new();
     for proxy in &routes {
         let route_label = proxy.as_deref().unwrap_or("直连");
-        let mut last_ua_body: Option<String> = None;
+        let mut last_ua_sub: Option<FetchedSubscription> = None;
         for (ua_idx, ua) in USER_AGENTS.iter().enumerate() {
             match tokio::time::timeout(
                 Duration::from_secs(20),
@@ -125,13 +168,16 @@ pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) 
             )
             .await
             {
-                Ok(Ok((status, body))) => {
-                    let trimmed = body.trim_start().to_ascii_lowercase();
-                    let looks_html = trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html");
-                    if (status == StatusCode::FORBIDDEN || status == StatusCode::BAD_REQUEST || looks_html)
+                Ok(Ok((status, sub))) => {
+                    let trimmed = sub.body.trim_start().to_ascii_lowercase();
+                    let looks_html =
+                        trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html");
+                    if (status == StatusCode::FORBIDDEN
+                        || status == StatusCode::BAD_REQUEST
+                        || looks_html)
                         && ua_idx + 1 < USER_AGENTS.len()
                     {
-                        last_ua_body = Some(body);
+                        last_ua_sub = Some(sub);
                         continue;
                     }
                     if !status.is_success() {
@@ -142,7 +188,7 @@ pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) 
                         errors.push(format!("{}: 返回了 HTML 页面而非订阅内容", route_label));
                         break;
                     }
-                    return Ok(body);
+                    return Ok(sub);
                 }
                 Ok(Err(e)) => {
                     errors.push(format!("{}: {}", route_label, e));
@@ -154,9 +200,11 @@ pub async fn fetch_subscription_url(raw_url: &str, proxy_candidates: &[String]) 
                 }
             }
         }
-        if let Some(body) = last_ua_body {
-            if !body.trim().is_empty() && !body.trim_start().to_ascii_lowercase().starts_with("<html") {
-                return Ok(body);
+        if let Some(sub) = last_ua_sub {
+            if !sub.body.trim().is_empty()
+                && !sub.body.trim_start().to_ascii_lowercase().starts_with("<html")
+            {
+                return Ok(sub);
             }
         }
     }
@@ -168,10 +216,10 @@ async fn fetch_with_redirects(
     start_url: &Url,
     user_agent: &str,
     proxy: Option<&str>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, FetchedSubscription)> {
     let mut current = start_url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let (status, location, body) = send_single_get(&current, user_agent, proxy).await?;
+        let (status, headers, body) = send_single_get(&current, user_agent, proxy).await?;
         if matches!(
             status,
             StatusCode::MOVED_PERMANENTLY
@@ -180,23 +228,132 @@ async fn fetch_with_redirects(
                 | StatusCode::TEMPORARY_REDIRECT
                 | StatusCode::PERMANENT_REDIRECT
         ) {
-            if let Some(loc) = location {
+            if let Some(loc) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) {
                 current = current
                     .join(loc.trim())
                     .with_context(|| format!("无效的重定向地址: {}", loc))?;
                 continue;
             }
         }
-        return Ok((status, body));
+        let sub = extract_subscription_metadata(&current, &headers, body);
+        return Ok((status, sub));
     }
     bail!("重定向次数过多 (>{})", MAX_REDIRECTS)
+}
+
+fn extract_subscription_metadata(
+    url: &Url,
+    headers: &http::HeaderMap,
+    body: String,
+) -> FetchedSubscription {
+    let mut upload_bytes = None;
+    let mut download_bytes = None;
+    let mut total_bytes = None;
+    let mut expire_unix = None;
+
+    for (name, value) in headers.iter() {
+        let key_lower = name.as_str().to_ascii_lowercase();
+        let Some(prefix) = key_lower.strip_suffix("subscription-userinfo") else {
+            continue;
+        };
+        if !prefix.is_empty() && !prefix.ends_with('-') {
+            continue;
+        }
+        let raw = value.to_str().unwrap_or("");
+        for seg in raw.split(';').map(str::trim) {
+            let Some((k, v)) = seg.split_once('=') else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "upload" => upload_bytes = parse_usage_u64(v.trim()),
+                "download" => download_bytes = parse_usage_u64(v.trim()),
+                "total" => total_bytes = parse_usage_u64(v.trim()),
+                "expire" => expire_unix = parse_usage_u64(v.trim()),
+                _ => {}
+            }
+        }
+        break;
+    }
+
+    let update_interval_hours = headers
+        .get("profile-update-interval")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let home_url = headers
+        .get("profile-web-page-url")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+    let filename = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+        .or_else(|| {
+            let seg = url.path().rsplit('/').next()?;
+            let dec = url::form_urlencoded::parse(format!("v={}", seg).as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_else(|| seg.to_string());
+            let clean = dec.trim().to_string();
+            (!clean.is_empty()).then_some(clean)
+        });
+
+    FetchedSubscription {
+        body,
+        filename,
+        upload_bytes,
+        download_bytes,
+        total_bytes,
+        expire_unix,
+        update_interval_hours,
+        home_url,
+    }
+}
+
+fn parse_usage_u64(raw: &str) -> Option<u64> {
+    raw.parse::<u64>().ok().or_else(|| {
+        raw.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v < u64::MAX as f64)
+            .map(|v| v as u64)
+    })
+}
+
+fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    let mut plain = None;
+    for part in header_val.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "filename*" {
+            let encoded = val.splitn(3, '\'').nth(2).unwrap_or(val);
+            let dec = url::form_urlencoded::parse(format!("v={}", encoded).as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_else(|| encoded.to_string());
+            let clean = dec.trim().to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if key == "filename" && plain.is_none() {
+            let unquoted = val.trim_matches('"').trim();
+            if !unquoted.is_empty() {
+                plain = Some(unquoted.to_string());
+            }
+        }
+    }
+    plain
 }
 
 async fn send_single_get(
     url: &Url,
     user_agent: &str,
     proxy: Option<&str>,
-) -> Result<(StatusCode, Option<String>, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     let scheme = url.scheme();
     let host = url.host_str().context("URL 缺少主机名")?.to_string();
     let default_port = if scheme == "https" { 443 } else { 80 };
@@ -265,10 +422,6 @@ async fn send_single_get(
         (other, _) => bail!("不支持的协议: {}", other),
     };
 
-    let location = headers
-        .get(header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -276,7 +429,7 @@ async fn send_single_get(
         .to_ascii_lowercase();
     let decoded = decompress_body(&raw_body, &encoding);
     let text = String::from_utf8_lossy(&decoded).to_string();
-    Ok((status, location, text))
+    Ok((status, headers, text))
 }
 
 fn build_get_request(uri: &str, host_header: &str, user_agent: &str) -> Result<Request<Full<Bytes>>> {
@@ -693,5 +846,48 @@ mod tests {
         let nodes = netprism_core::parse_subscription(&text).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].tag, "ViaProxy");
+    }
+
+    #[tokio::test]
+    async fn live_sub_fetch_parses_userinfo_disposition_and_ampersand_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = tcp.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /sub?flag=clash "),
+                "expected repaired query string, got: {}",
+                req.lines().next().unwrap_or("")
+            );
+            let body = "proxies:\n  - {name: 'Meta-Node', type: trojan, server: m.example.com, port: 443, password: pw}\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+Content-Disposition: attachment; filename*=UTF-8''My%20Airport.yaml; filename=fallback.yaml\r\n\
+subscription-userinfo: upload=1024.5; download=2048.9; total=1048576; expire=1800801383\r\n\
+profile-update-interval: 24\r\n\
+profile-web-page-url: https://airport.example.com\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tcp.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let raw_url = format!("http://127.0.0.1:{}/sub&flag=clash", addr.port());
+        let fetched = fetch_subscription_full(&raw_url, &[], false).await.unwrap();
+        assert_eq!(fetched.filename.as_deref(), Some("My Airport.yaml"));
+        assert_eq!(fetched.upload_bytes, Some(1024));
+        assert_eq!(fetched.download_bytes, Some(2048));
+        assert_eq!(fetched.total_bytes, Some(1048576));
+        assert_eq!(fetched.expire_unix, Some(1800801383));
+        assert_eq!(fetched.update_interval_hours, Some(24));
+        assert_eq!(fetched.home_url.as_deref(), Some("https://airport.example.com"));
+        let nodes = netprism_core::parse_subscription(&fetched.body).unwrap();
+        assert_eq!(nodes.len(), 1);
     }
 }

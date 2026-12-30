@@ -1,12 +1,19 @@
-use crate::model::{ProxyNode, ProxyProtocol};
+use crate::model::{PolicyGroup, PolicyGroupKind, ProxyNode, ProxyProtocol};
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use regex::Regex;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedSubscription {
+    pub nodes: Vec<ProxyNode>,
+    pub groups: Vec<PolicyGroup>,
+}
 
 /// Cleans pasted subscription input: trims whitespace/quotes/backticks and unwraps
 /// common deep links (`clash://install-config?url=...`, `sing-box://import-remote-profile?url=...`,
@@ -63,22 +70,72 @@ pub fn normalize_subscription_input(raw: &str) -> String {
 /// - Plain URI list (`ss://`, `vmess://`, `trojan://`, `vless://`, `hysteria2://`, `hy2://`, `tuic://`, `socks5://`, `http://`, `https://`)
 /// - Base64-encoded payload (recursively decoded into any format above)
 pub fn parse_subscription(input: &str) -> Result<Vec<ProxyNode>> {
-    let mut nodes = parse_subscription_inner(input, 0)?;
-    deduplicate_tags(&mut nodes);
-    Ok(nodes)
+    Ok(parse_subscription_bundle(input)?.nodes)
 }
 
-fn parse_subscription_inner(input: &str, depth: usize) -> Result<Vec<ProxyNode>> {
+/// Parses both proxy nodes AND policy groups (`proxy-groups:` in Clash YAML / `[Proxy Group]` in Surge).
+pub fn parse_subscription_bundle(input: &str) -> Result<ParsedSubscription> {
+    let mut bundle = parse_subscription_inner(input, 0)?;
+    deduplicate_tags(&mut bundle.nodes);
+    filter_and_sanitize_groups(&mut bundle);
+    Ok(bundle)
+}
+
+fn filter_and_sanitize_groups(bundle: &mut ParsedSubscription) {
+    let node_tags: HashSet<String> = bundle.nodes.iter().map(|n| n.tag.clone()).collect();
+    let group_tags: HashSet<String> = bundle.groups.iter().map(|g| g.tag.clone()).collect();
+    let mut kept = Vec::new();
+    let mut seen_g = HashSet::new();
+
+    for mut g in bundle.groups.drain(..) {
+        if g.tag.trim().is_empty() || !seen_g.insert(g.tag.clone()) {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut seen_m = HashSet::new();
+        for m in g.members.drain(..) {
+            let norm = if m.eq_ignore_ascii_case("REJECT") || m.eq_ignore_ascii_case("REJECT-DROP")
+            {
+                "BLOCK".to_string()
+            } else if m.eq_ignore_ascii_case("DIRECT") {
+                "DIRECT".to_string()
+            } else {
+                m
+            };
+            if norm == g.tag {
+                continue;
+            }
+            if (norm == "DIRECT"
+                || norm == "BLOCK"
+                || node_tags.contains(&norm)
+                || group_tags.contains(&norm))
+                && seen_m.insert(norm.clone())
+            {
+                members.push(norm);
+            }
+        }
+        if members.is_empty() {
+            continue;
+        }
+        g.selected = members[0].clone();
+        g.members = members;
+        kept.push(g);
+    }
+    bundle.groups = kept;
+}
+
+fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscription> {
     let trimmed = input.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParsedSubscription::default());
     }
 
-    // 1. Surge [Proxy] section
+    // 1. Surge [Proxy] / [Proxy Group] section
     if trimmed.contains("[Proxy]") || trimmed.contains("[proxy]") {
         let nodes = parse_surge_conf(trimmed);
         if !nodes.is_empty() {
-            return Ok(nodes);
+            let groups = parse_surge_groups(trimmed);
+            return Ok(ParsedSubscription { nodes, groups });
         }
     }
 
@@ -86,23 +143,29 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<Vec<ProxyNode>>
     if trimmed.starts_with('{') && trimmed.contains("\"outbounds\"") {
         if let Ok(nodes) = parse_singbox_json(trimmed) {
             if !nodes.is_empty() {
-                return Ok(nodes);
+                return Ok(ParsedSubscription {
+                    nodes,
+                    groups: Vec::new(),
+                });
             }
         }
     }
 
     // 3. Clash / Mihomo YAML (forgiving Value parser + proxies slice fallback)
     if trimmed.contains("proxies:") {
-        let nodes = parse_clash_yaml_forgiving(trimmed);
-        if !nodes.is_empty() {
-            return Ok(nodes);
+        let bundle = parse_clash_yaml_bundle(trimmed);
+        if !bundle.nodes.is_empty() {
+            return Ok(bundle);
         }
     }
 
     // 4. Plain URI list
     let uri_nodes = parse_uri_lines(trimmed);
     if !uri_nodes.is_empty() {
-        return Ok(uri_nodes);
+        return Ok(ParsedSubscription {
+            nodes: uri_nodes,
+            groups: Vec::new(),
+        });
     }
 
     // 5. Recursive Base64 decode (handles standard, URL-safe, unpadded, line-wrapped, percent-encoded)
@@ -114,9 +177,9 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<Vec<ProxyNode>>
         };
         if let Some(decoded) = decode_base64_flexible(&unescaped) {
             if decoded.trim() != trimmed {
-                if let Ok(nodes) = parse_subscription_inner(&decoded, depth + 1) {
-                    if !nodes.is_empty() {
-                        return Ok(nodes);
+                if let Ok(bundle) = parse_subscription_inner(&decoded, depth + 1) {
+                    if !bundle.nodes.is_empty() {
+                        return Ok(bundle);
                     }
                 }
             }
@@ -385,31 +448,40 @@ fn json_bool(v: Option<&JsonValue>) -> Option<bool> {
 // 3. Forgiving Clash / Mihomo YAML Parser (with `proxies:` slice fallback)
 // =========================================================================
 
-fn parse_clash_yaml_forgiving(input: &str) -> Vec<ProxyNode> {
+fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
     if let Ok(doc) = serde_yaml::from_str::<YamlValue>(input) {
         let nodes = extract_clash_nodes_from_yaml(&doc);
         if !nodes.is_empty() {
-            return nodes;
+            let groups = extract_clash_groups_from_yaml(&doc, &nodes);
+            return ParsedSubscription { nodes, groups };
         }
     }
     // Fallback: extract only the `proxies:` section (handles duplicate keys in `rules:` etc.).
-    if let Some(slice) = extract_yaml_proxies_block(input) {
+    if let Some(slice) = extract_yaml_section_block(input, "proxies:") {
         if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&slice) {
-            return extract_clash_nodes_from_yaml(&doc);
+            let nodes = extract_clash_nodes_from_yaml(&doc);
+            let groups = if let Some(g_slice) = extract_yaml_section_block(input, "proxy-groups:") {
+                serde_yaml::from_str::<YamlValue>(&g_slice)
+                    .map(|gdoc| extract_clash_groups_from_yaml(&gdoc, &nodes))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return ParsedSubscription { nodes, groups };
         }
     }
-    Vec::new()
+    ParsedSubscription::default()
 }
 
-fn extract_yaml_proxies_block(input: &str) -> Option<String> {
+fn extract_yaml_section_block(input: &str, section_key: &str) -> Option<String> {
     let mut lines = Vec::new();
     let mut inside = false;
     for raw in input.lines() {
         let trimmed = raw.trim();
         if !inside {
-            if raw.starts_with("proxies:") || trimmed == "proxies:" {
+            if raw.starts_with(section_key) || trimmed == section_key {
                 inside = true;
-                lines.push("proxies:".to_string());
+                lines.push(section_key.to_string());
             }
             continue;
         }
@@ -429,6 +501,130 @@ fn extract_yaml_proxies_block(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<PolicyGroup> {
+    let Some(list) = doc.get("proxy-groups").and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    for item in list {
+        let Some(map) = item.as_mapping() else {
+            continue;
+        };
+        let Some(name) = yaml_str(map_get(map, "name")) else {
+            continue;
+        };
+        let gtype = yaml_str(map_get(map, "type"))
+            .unwrap_or_else(|| "select".into())
+            .to_ascii_lowercase();
+        let kind = match gtype.as_str() {
+            "url-test" | "urltest" => PolicyGroupKind::UrlTest,
+            "fallback" | "load-balance" => PolicyGroupKind::Fallback,
+            "select" => PolicyGroupKind::Select,
+            _ => continue,
+        };
+        let test_url = yaml_str(map_get(map, "url"))
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+
+        let mut members: Vec<String> = map_get(map, "proxies")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| seq.iter().filter_map(|x| yaml_str(Some(x))).collect())
+            .unwrap_or_default();
+
+        let include_all = yaml_bool(map_get(map, "include-all")).unwrap_or(false)
+            || yaml_bool(map_get(map, "include-all-proxies")).unwrap_or(false);
+        if include_all {
+            let inc_re = yaml_str(map_get(map, "filter")).and_then(|p| Regex::new(&p).ok());
+            let exc_re = yaml_str(map_get(map, "exclude-filter")).and_then(|p| Regex::new(&p).ok());
+            for n in nodes {
+                if let Some(ref re) = inc_re {
+                    if !re.is_match(&n.tag) {
+                        continue;
+                    }
+                }
+                if let Some(ref re) = exc_re {
+                    if re.is_match(&n.tag) {
+                        continue;
+                    }
+                }
+                if !members.contains(&n.tag) {
+                    members.push(n.tag.clone());
+                }
+            }
+        }
+
+        if members.is_empty() {
+            continue;
+        }
+        let selected = members[0].clone();
+        groups.push(PolicyGroup {
+            id: format!("grp-sub-{}", &Uuid::new_v4().to_string()[..8]),
+            tag: name,
+            kind,
+            members,
+            selected,
+            test_url,
+        });
+    }
+    groups
+}
+
+fn parse_surge_groups(input: &str) -> Vec<PolicyGroup> {
+    let mut in_group = false;
+    let mut groups = Vec::new();
+    for raw in input.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_group = line.eq_ignore_ascii_case("[Proxy Group]");
+            continue;
+        }
+        if !in_group {
+            continue;
+        }
+        let Some((name, spec)) = line.split_once('=') else {
+            continue;
+        };
+        let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let kind = match parts[0].to_ascii_lowercase().as_str() {
+            "select" => PolicyGroupKind::Select,
+            "url-test" => PolicyGroupKind::UrlTest,
+            "fallback" | "load-balance" => PolicyGroupKind::Fallback,
+            _ => continue,
+        };
+        let mut members = Vec::new();
+        let mut test_url = "https://www.gstatic.com/generate_204".to_string();
+        for p in &parts[1..] {
+            if let Some((k, v)) = p.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    test_url = v.trim().to_string();
+                }
+                continue;
+            }
+            if !p.is_empty() {
+                members.push(p.to_string());
+            }
+        }
+        if members.is_empty() {
+            continue;
+        }
+        let selected = members[0].clone();
+        groups.push(PolicyGroup {
+            id: format!("grp-sub-{}", &Uuid::new_v4().to_string()[..8]),
+            tag: name.trim().to_string(),
+            kind,
+            members,
+            selected,
+            test_url,
+        });
+    }
+    groups
 }
 
 fn extract_clash_nodes_from_yaml(doc: &YamlValue) -> Vec<ProxyNode> {
@@ -980,5 +1176,67 @@ US-Surge-Trojan = trojan, us.example.com, 443, password=trpass, sni=us.example.c
         assert_eq!(nodes[1].tag, "US-Surge-Trojan");
         assert_eq!(nodes[1].protocol, ProxyProtocol::Trojan);
         assert!(nodes[1].skip_cert_verify);
+    }
+
+    #[test]
+    fn parses_clash_and_surge_policy_groups_and_validates_singbox() {
+        let clash = r#"
+proxies:
+  - { name: "HK-01", type: trojan, server: hk1.example.com, port: 443, password: pw }
+  - { name: "JP-01", type: hysteria2, server: jp1.example.com, port: 8443, password: pw, sni: jp1.example.com }
+  - { name: "US-01", type: ss, server: us1.example.com, port: 8388, cipher: aes-256-gcm, password: pw }
+proxy-groups:
+  - name: "Auto-HK-JP"
+    type: url-test
+    include-all: true
+    filter: "HK|JP"
+    url: "https://www.gstatic.com/generate_204"
+  - name: "Main"
+    type: select
+    proxies: ["Auto-HK-JP", "US-01", "DIRECT", "REJECT"]
+"#;
+        let bundle = parse_subscription_bundle(clash).unwrap();
+        assert_eq!(bundle.nodes.len(), 3);
+        assert_eq!(bundle.groups.len(), 2);
+        assert_eq!(bundle.groups[0].tag, "Auto-HK-JP");
+        assert_eq!(bundle.groups[0].members, vec!["HK-01", "JP-01"]);
+        assert_eq!(bundle.groups[1].members, vec!["Auto-HK-JP", "US-01", "DIRECT", "BLOCK"]);
+
+        let surge = r#"
+[Proxy]
+HK-S = trojan, hk.example.com, 443, password=pw
+JP-S = ss, jp.example.com, 8388, encrypt-method=aes-256-gcm, password=pw
+
+[Proxy Group]
+Game = select, HK-S, JP-S, DIRECT
+Auto = url-test, HK-S, JP-S, url=https://www.gstatic.com/generate_204
+"#;
+        let sbundle = parse_subscription_bundle(surge).unwrap();
+        assert_eq!(sbundle.groups.len(), 2);
+        assert_eq!(sbundle.groups[0].tag, "Game");
+        assert_eq!(sbundle.groups[1].kind, PolicyGroupKind::UrlTest);
+
+        if let Some(bin) = ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
+            let mut cfg = AppConfig::clean_default();
+            cfg.nodes.extend(bundle.nodes);
+            cfg.policy_groups.extend(bundle.groups);
+            let compiled = SingBoxCompiler::compile(&cfg);
+            let path = std::env::temp_dir().join("netprism-check-sub-groups.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+            let out = std::process::Command::new(bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

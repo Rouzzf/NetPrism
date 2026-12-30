@@ -1,18 +1,19 @@
+use crate::clash_api::format_bytes;
 use crate::components::{
     button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
 };
 use crate::icons::{IconKind, icon};
-use crate::state::NetPrismApp;
+use crate::state::{NetPrismApp, NodeSortMode};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 use netprism_core::ProxyProtocol;
 
 pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
     let groups = app.config.policy_groups.clone();
-    let nodes = app.config.nodes.clone();
+    let mut nodes = app.config.nodes.clone();
     let user_node_count = nodes
         .iter()
         .filter(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block))
@@ -20,18 +21,50 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
     let default_tag = app.config.default_outbound.clone();
     let subs = app.config.subscriptions.clone();
 
+    let search_q = app
+        .node_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let sort_mode = app.node_sort_mode;
+    let hide_timeout = app.node_hide_timeout;
+    let collapsed_groups = app.collapsed_groups.clone();
+
+    // Filter + sort nodes for the grid
+    nodes.retain(|n| {
+        let is_builtin = matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block);
+        let match_q = search_q.is_empty()
+            || n.tag.to_ascii_lowercase().contains(&search_q)
+            || n.protocol.short_label().to_ascii_lowercase().contains(&search_q)
+            || n.server.to_ascii_lowercase().contains(&search_q);
+        let match_timeout = !hide_timeout || is_builtin || n.latency_ms.is_some();
+        match_q && match_timeout
+    });
+    match sort_mode {
+        NodeSortMode::LatencyAsc => {
+            nodes.sort_by_key(|n| n.latency_ms.unwrap_or(u32::MAX));
+        }
+        NodeSortMode::NameAsc => {
+            nodes.sort_by(|a, b| a.tag.cmp(&b.tag));
+        }
+        NodeSortMode::Default => {}
+    }
+
+    let all_nodes_ref = &app.config.nodes;
+
     div()
         .flex()
         .flex_col()
         .gap_4()
-        // Subscription import & latency toolbar
+        // 1. Subscription Import & URL-Test Toolbar
         .child(inset_group(
-            "订阅导入与测速",
+            "订阅导入与测速（对标 Clash Verge / Surge）",
             Some(
                 if app.fetching_sub {
                     "正在拉取远程订阅（支持 302 重定向 / gzip / br / HTTP2 / 代理回退）..."
                 } else {
-                    "支持 Surge [Proxy] / Clash YAML / sing-box JSON / 订阅 URL / Deep Link / VMess·SS·VLESS·HY2"
+                    "支持 Surge [Proxy]/[Proxy Group] · Clash YAML (含策略组) · sing-box JSON · VMess/SS/VLESS/HY2/TUIC"
                 }
                 .into(),
             ),
@@ -57,7 +90,13 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-latency-all",
-                            if app.testing_latency { "测速中..." } else { "全部测速" },
+                            if app.testing_latency {
+                                "测速中..."
+                            } else if app.config.proxy_enabled {
+                                "URL-Test 测速"
+                            } else {
+                                "TCP 测速"
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.run_latency_test();
                                 cx.notify();
@@ -83,6 +122,181 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .child(msg.clone())
                 })),
         ))
+        // 2. Clash Verge-style Subscription Cards (traffic quota progress bar, expiry, direct/proxy update)
+        .child(if subs.is_empty() {
+            div().into_any_element()
+        } else {
+            inset_group(
+                format!("已导入订阅源 ({})", subs.len()),
+                Some("自动解析 subscription-userinfo 流量配额、到期时间与机场文件名".into()),
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(subs.into_iter().enumerate().map(|(i, s)| {
+                        let sub_id_ref = s.id.clone();
+                        let sub_id_px = s.id.clone();
+                        let sub_id_del = s.id.clone();
+                        let used = s.upload_bytes.saturating_add(s.download_bytes);
+                        let has_quota = s.total_bytes > 0;
+                        let ratio = if has_quota {
+                            (used as f32 / s.total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let rem_pct = ((1.0 - ratio) * 100.0).round() as u32;
+                        let expire_label = if s.expire_unix > 0 {
+                            chrono::DateTime::from_timestamp(s.expire_unix as i64, 0)
+                                .map(|dt| format!("到期 {}", dt.format("%Y-%m-%d")))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+
+                        div()
+                            .px_3p5()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(if i == 0 {
+                                theme::bg_group()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::text_primary())
+                                                            .child(s.name),
+                                                    )
+                                                    .child(pill_badge(
+                                                        format!("{} 节点", s.node_count),
+                                                        theme::sys_blue(),
+                                                        theme::tint_blue(),
+                                                    ))
+                                                    .children((!expire_label.is_empty()).then(|| {
+                                                        pill_badge(
+                                                            expire_label,
+                                                            theme::sys_teal(),
+                                                            theme::tint_teal(),
+                                                        )
+                                                    }))
+                                                    .children((s.update_interval_hours > 0).then(|| {
+                                                        pill_badge(
+                                                            format!("{}h 更新", s.update_interval_hours),
+                                                            theme::text_secondary(),
+                                                            theme::bg_pill(),
+                                                        )
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font())
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(theme::text_tertiary())
+                                                    .child(format!("{} · 上次 {}", s.url, s.last_updated)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(button_subtle(
+                                                SharedString::from(format!("sub-ref-{}", s.id)),
+                                                "更新",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_subscription(&sub_id_ref);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(button_subtle(
+                                                SharedString::from(format!("sub-pxref-{}", s.id)),
+                                                "代理更新",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_subscription_via_proxy(&sub_id_px);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(button_danger_ghost(
+                                                SharedString::from(format!("sub-del-{}", s.id)),
+                                                "删",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_subscription(&sub_id_del);
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .children(has_quota.then(|| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme::bg_input())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(relative(ratio))
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .bg(if ratio > 0.85 {
+                                                        theme::sys_red()
+                                                    } else if ratio > 0.65 {
+                                                        theme::sys_amber()
+                                                    } else {
+                                                        theme::sys_green()
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!(
+                                                "已用 {} / 总计 {}",
+                                                format_bytes(used),
+                                                format_bytes(s.total_bytes)
+                                            ))
+                                            .child(format!("剩余 {}%", rem_pct)),
+                                    )
+                            }))
+                    })),
+            )
+            .into_any_element()
+        })
         // Clean empty state when user hasn't imported any nodes yet
         .child(if user_node_count == 0 {
             div()
@@ -93,12 +307,50 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 .border_color(theme::border_hairline())
                 .text_xs()
                 .text_color(theme::text_secondary())
-                .child("当前为纯净配置，尚未添加代理节点。请在上方粘贴订阅链接（https://）或 Surge [Proxy] / Clash YAML / 节点 URI 后点击「导入」。")
+                .child("当前为纯净配置，尚未添加代理节点。请在上方粘贴订阅链接（https://）或 Surge [Proxy] / Clash YAML / sing-box JSON / 节点 URI 后点击「导入」或按回车。")
                 .into_any_element()
         } else {
             div().into_any_element()
         })
-        // Policy groups
+        // 3. Node Filter / Sort Toolbar
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(app.node_search_input.clone()))
+                .child(button_subtle(
+                    "btn-node-sort",
+                    format!("排序: {}", sort_mode.label()),
+                    cx.listener(|this, _, _, cx| {
+                        this.node_sort_mode = this.node_sort_mode.next();
+                        cx.notify();
+                    }),
+                ))
+                .child(if hide_timeout {
+                    button_primary(
+                        "btn-node-hide-to",
+                        "✓ 隐藏超时",
+                        cx.listener(|this, _, _, cx| {
+                            this.node_hide_timeout = !this.node_hide_timeout;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                } else {
+                    button_subtle(
+                        "btn-node-hide-to",
+                        "隐藏超时",
+                        cx.listener(|this, _, _, cx| {
+                            this.node_hide_timeout = !this.node_hide_timeout;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                }),
+        )
+        // 4. Collapsible Policy Groups with per-group delay test & auto-fastest
         .child(
             div()
                 .flex()
@@ -110,13 +362,45 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_secondary())
-                        .child("策略组 (Policy Groups)"),
+                        .child(format!("策略组 (Policy Groups · {})", groups.len())),
                 )
                 .children(groups.into_iter().map(|group| {
                     let gid = group.id.clone();
+                    let gid_fold = group.id.clone();
+                    let gid_test = group.id.clone();
+                    let gid_best = group.id.clone();
+                    let is_collapsed = collapsed_groups.contains(&group.id);
                     let is_default_grp = group.tag == default_tag;
                     let selected = group.selected.clone();
                     let tag_set = group.tag.clone();
+
+                    let mut members = group.members;
+                    members.retain(|m| {
+                        let match_q = search_q.is_empty()
+                            || m.to_ascii_lowercase().contains(&search_q);
+                        let m_lat = all_nodes_ref
+                            .iter()
+                            .find(|n| n.tag == *m)
+                            .and_then(|n| n.latency_ms);
+                        let is_special = matches!(m.as_str(), "DIRECT" | "BLOCK")
+                            || app.config.policy_groups.iter().any(|g| g.tag == *m);
+                        match_q && (!hide_timeout || is_special || m_lat.is_some())
+                    });
+                    match sort_mode {
+                        NodeSortMode::LatencyAsc => {
+                            members.sort_by_key(|m| {
+                                all_nodes_ref
+                                    .iter()
+                                    .find(|n| n.tag == *m)
+                                    .and_then(|n| n.latency_ms)
+                                    .unwrap_or(u32::MAX)
+                            });
+                        }
+                        NodeSortMode::NameAsc => {
+                            members.sort();
+                        }
+                        NodeSortMode::Default => {}
+                    }
 
                     div()
                         .p_3p5()
@@ -137,12 +421,25 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .child(
                                     div()
+                                        .id(SharedString::from(format!("grp-hdr-{}", gid_fold)))
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_group_collapsed(&gid_fold);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_tertiary())
+                                                .child(if is_collapsed { "▸" } else { "▾" }),
+                                        )
                                         .child(icon(IconKind::Policy, 15.0, theme::sys_blue()))
                                         .child(
                                             div()
@@ -157,31 +454,54 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             theme::tint_teal(),
                                         ))
                                         .child(pill_badge(
-                                            format!("当前: {}", selected),
+                                            format!("当前: {} ({} 项)", selected, members.len()),
                                             theme::sys_green(),
                                             theme::tint_green(),
                                         )),
                                 )
-                                .child(button_subtle(
-                                    SharedString::from(format!("grp-def-{}", group.id)),
-                                    if is_default_grp { "默认出站" } else { "设为默认" },
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_default_outbound(&tag_set);
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(button_subtle(
+                                            SharedString::from(format!("grp-test-{}", group.id)),
+                                            "测速",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.run_group_latency_test(&gid_test);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            SharedString::from(format!("grp-best-{}", group.id)),
+                                            "选最快",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.auto_select_fastest_in_group(&gid_best);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            SharedString::from(format!("grp-def-{}", group.id)),
+                                            if is_default_grp { "默认出站" } else { "设为默认" },
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_default_outbound(&tag_set);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
                         )
-                        .child(
+                        .children((!is_collapsed).then(|| {
                             div()
                                 .flex()
                                 .flex_row()
                                 .flex_wrap()
                                 .gap_1p5()
-                                .children(group.members.into_iter().map(|member| {
+                                .children(members.into_iter().map(|member| {
                                     let is_sel = member == selected;
                                     let g_id = gid.clone();
                                     let m_name = member.clone();
-                                    let m_lat = nodes
+                                    let m_lat = all_nodes_ref
                                         .iter()
                                         .find(|n| n.tag == member)
                                         .and_then(|n| n.latency_ms);
@@ -239,11 +559,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 .into_any_element(),
                                             None => div().into_any_element(),
                                         })
-                                })),
-                        )
+                                }))
+                        }))
                 })),
         )
-        // Surge-style 3-column compact node card grid
+        // 5. Surge-style 3-column compact node card grid
         .child(
             div()
                 .flex()
@@ -267,7 +587,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("点击卡片设为默认出站 · 延迟为并发 TCP 握手耗时"),
+                                .child(if app.config.proxy_enabled {
+                                    "点击卡片设为默认出站 · 延迟为 Clash API 真实 URL-Test"
+                                } else {
+                                    "点击卡片设为默认出站 · 开启代理核心后可真实 URL-Test"
+                                }),
                         ),
                 )
                 .child(
@@ -335,6 +659,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 .child(
                                                     div()
                                                         .text_sm()
+                                                        .truncate()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme::text_primary())
                                                         .child(node.tag),
@@ -343,6 +668,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     div()
                                                         .font_family(mono_font())
                                                         .text_xs()
+                                                        .flex_shrink_0()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(lat_color)
                                                         .child(lat_label),
@@ -365,6 +691,13 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                             theme::sys_blue(),
                                                             theme::tint_blue(),
                                                         ))
+                                                        .children(node.network.as_deref().map(|net| {
+                                                            pill_badge(
+                                                                net.to_ascii_uppercase(),
+                                                                theme::sys_indigo(),
+                                                                theme::tint_indigo(),
+                                                            )
+                                                        }))
                                                         .child(pill_badge(
                                                             if node.udp { "UDP" } else { "TCP" },
                                                             if node.udp {
@@ -409,85 +742,4 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         })),
                 ),
         )
-        // Subscription history
-        .child(if subs.is_empty() {
-            div().into_any_element()
-        } else {
-            inset_group(
-                "已导入订阅源",
-                None,
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(subs.into_iter().enumerate().map(|(i, s)| {
-                        let sub_id_ref = s.id.clone();
-                        let sub_id_del = s.id.clone();
-                        div()
-                            .px_3p5()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(if i == 0 {
-                                theme::bg_group()
-                            } else {
-                                theme::border_hairline()
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(s.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font())
-                                            .text_xs()
-                                            .text_color(theme::text_tertiary())
-                                            .child(s.url),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .font_family(mono_font())
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(format!("+{} 节点 · {}", s.node_count, s.last_updated)),
-                                    )
-                                    .child(button_subtle(
-                                        SharedString::from(format!("sub-ref-{}", s.id)),
-                                        "更新",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.refresh_subscription(&sub_id_ref);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(button_danger_ghost(
-                                        SharedString::from(format!("sub-del-{}", s.id)),
-                                        "删",
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.delete_subscription(&sub_id_del);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                    })),
-            )
-            .into_any_element()
-        })
 }

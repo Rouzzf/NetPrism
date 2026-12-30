@@ -199,6 +199,67 @@ pub async fn select_proxy_group_member(
     Ok(())
 }
 
+fn percent_encode_component(input: &str) -> String {
+    input
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{:02X}", b)
+            }
+        })
+        .collect()
+}
+
+/// Runs a real end-to-end HTTP URL-Test delay check via `sing-box` Clash API
+/// (`GET /proxies/{tag}/delay?url=...&timeout=...`). Works accurately for HY2/TUIC/WS/Reality.
+pub async fn test_proxy_delay(
+    controller_addr: &str,
+    proxy_tag: &str,
+    test_url: &str,
+    timeout_ms: u32,
+) -> Result<u32> {
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(timeout_ms.max(1000) as u64 + 500),
+        TcpStream::connect(controller_addr),
+    )
+    .await??;
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let uri = format!(
+        "/proxies/{}/delay?url={}&timeout={}",
+        percent_encode_component(proxy_tag),
+        percent_encode_component(test_url),
+        timeout_ms
+    );
+    let req = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .header("host", controller_addr)
+        .header("connection", "close")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+
+    let resp = tokio::time::timeout(
+        Duration::from_millis(timeout_ms.max(1000) as u64 + 1000),
+        sender.send_request(req),
+    )
+    .await??;
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP {}", resp.status());
+    }
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    let json: Value = serde_json::from_slice(&bytes)?;
+    let delay = json["delay"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("no delay returned"))?;
+    Ok(delay.max(1) as u32)
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{} B", bytes)

@@ -1,7 +1,7 @@
 use crate::charts::TrafficHistory;
 use crate::clash_api::{
     ActiveConnection, ConnectionsSnapshot, close_connection, fetch_connections, format_rate,
-    select_proxy_group_member,
+    select_proxy_group_member, test_proxy_delay,
 };
 use crate::components::TextField;
 use crate::menubar::{MenuBarAction, MenuBarController};
@@ -13,31 +13,31 @@ use netprism_core::{
     ProfileStore, ProxyMode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind,
     SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
     default_sidebar_items, evaluate_route, normalize_subscription_input, parse_sgmodule,
-    parse_subscription,
+    parse_subscription_bundle,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
 };
 use netprism_mitm::{
     BreakpointAction, BreakpointHub, CaAuthority, CaptureProtocol, CaptureStore, CapturedExchange,
-    DiffLine, DnsCaptureHandle, DnsLabReport, LogHub, LogLevel, MitmServerConfig, MitmServerHandle,
-    PacketRecord, PacketStore, PendingBreakpoint, PonteConfig, PonteHandle, PortForwardManager,
-    PortForwardStatus, PortScanResult, RawSocketResult, RepeaterRequest, RepeaterResponse,
-    TlsInspectResult, build_synthetic_packet, compute_line_diff, decode_transform,
-    dissect_raw_packet, enrich_packet_attribution, export_har, fetch_subscription_url, format_curl,
-    inspect_tls_endpoint, raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron,
-    scan_tcp_ports, send_repeater_request, start_dns_capture_server, start_mitm_server,
-    start_ponte_server,
+    DiffLine, DnsCaptureHandle, DnsLabReport, FetchedSubscription, LogHub, LogLevel,
+    MitmServerConfig, MitmServerHandle, PacketRecord, PacketStore, PendingBreakpoint, PonteConfig,
+    PonteHandle, PortForwardManager, PortForwardStatus, PortScanResult, RawSocketResult,
+    RepeaterRequest, RepeaterResponse, TlsInspectResult, build_synthetic_packet, compute_line_diff,
+    decode_transform, dissect_raw_packet, enrich_packet_attribution, export_har,
+    fetch_subscription_full, fetch_subscription_url, format_curl, inspect_tls_endpoint,
+    raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron, scan_tcp_ports,
+    send_repeater_request, start_dns_capture_server, start_mitm_server, start_ponte_server,
 };
 use netprism_platform::{
     ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp, apply_system_proxy,
     ca_install_command_preview, default_data_dir, detect_active_system_proxy, detect_lan_ipv4,
     extract_app_icon_png, get_routing_table_summary, install_ca_cert_interactive,
     install_daemon_interactive, is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled,
-    kill_process_by_pid, list_lan_devices, list_listening_ports, list_network_interfaces,
-    list_running_apps, locate_sing_box, locate_wallpapers_dir, pick_directory_native,
-    pick_image_file_native, resolve_local_tcp_process, run_network_diagnostics, run_traceroute,
-    run_tun_conflict_audit, set_gateway_mode_interactive,
+    is_system_proxy_enabled_for, kill_process_by_pid, list_lan_devices, list_listening_ports,
+    list_network_interfaces, list_running_apps, locate_sing_box, locate_wallpapers_dir,
+    pick_directory_native, pick_image_file_native, resolve_local_tcp_process,
+    run_network_diagnostics, run_traceroute, run_tun_conflict_audit, set_gateway_mode_interactive,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -113,6 +113,31 @@ pub enum CaptureProtocolFilter {
     Tcp,
     Udp,
     Dns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSortMode {
+    Default,
+    LatencyAsc,
+    NameAsc,
+}
+
+impl NodeSortMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            NodeSortMode::Default => "默认顺序",
+            NodeSortMode::LatencyAsc => "按延迟",
+            NodeSortMode::NameAsc => "按名称",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            NodeSortMode::Default => NodeSortMode::LatencyAsc,
+            NodeSortMode::LatencyAsc => NodeSortMode::NameAsc,
+            NodeSortMode::NameAsc => NodeSortMode::Default,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,9 +314,13 @@ pub struct NetPrismApp {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub testing_latency: bool,
     pub latency_results: Arc<RwLock<HashMap<String, Option<u32>>>>,
-    pub sub_fetch_result: Arc<RwLock<Option<(String, Result<String, String>)>>>,
+    pub sub_fetch_result: Arc<RwLock<Option<(String, Result<FetchedSubscription, String>)>>>,
     pub fetching_sub: bool,
     pub sub_last_feedback: Option<(String, bool)>,
+    pub node_search_input: Entity<TextField>,
+    pub node_sort_mode: NodeSortMode,
+    pub node_hide_timeout: bool,
+    pub collapsed_groups: std::collections::HashSet<String>,
     pub last_capture_len: usize,
     pub last_mitm_bytes: u64,
     pub last_bp_count: usize,
@@ -476,6 +505,8 @@ impl NetPrismApp {
             cx.new(|cx| TextField::new("筛选进程 / 域名 / 规则 / 节点...", "", cx));
         let log_search_input = cx.new(|cx| TextField::new("搜索日志关键字...", "", cx));
         let app_search_input = cx.new(|cx| TextField::new("搜索应用名称或路径...", "", cx));
+        let node_search_input =
+            cx.new(|cx| TextField::new("筛选节点名称 / 地区 / 协议...", "", cx));
         let app_extra_matcher_input =
             cx.new(|cx| TextField::new("附加子进程名或路径 (如 GameLauncher.exe)", "", cx));
         let app_weak = cx.entity().downgrade();
@@ -641,6 +672,7 @@ impl NetPrismApp {
 
         let initial_eval = None;
 
+        let system_proxy_applied = is_system_proxy_enabled_for("127.0.0.1", config.mixed_port);
         let mut app = Self {
             active_tab: ActiveTab::Overview,
             toolkit_sub_tab: ToolkitSubTab::Radar,
@@ -743,7 +775,7 @@ impl NetPrismApp {
             ca_error,
             ca_trusted,
             daemon_installed,
-            system_proxy_applied: false,
+            system_proxy_applied,
             menubar,
             diag_host_input,
             diag_output: String::new(),
@@ -777,6 +809,10 @@ impl NetPrismApp {
             sub_fetch_result: Arc::new(RwLock::new(None)),
             fetching_sub: false,
             sub_last_feedback: None,
+            node_search_input,
+            node_sort_mode: NodeSortMode::Default,
+            node_hide_timeout: false,
+            collapsed_groups: std::collections::HashSet::new(),
             last_capture_len: 0,
             last_mitm_bytes: 0,
             last_bp_count: 0,
@@ -1332,8 +1368,11 @@ impl NetPrismApp {
                     {
                         app.fetching_sub = false;
                         match outcome {
-                            Ok(body) => {
-                                let ok = app.merge_subscription_payload(&body, Some(url));
+                            Ok(fetched) => {
+                                let ok = app.merge_subscription_payload(
+                                    &fetched.body,
+                                    Some((url, fetched.clone())),
+                                );
                                 if ok {
                                     app.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
                                 }
@@ -3526,6 +3565,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn refresh_subscription(&mut self, sub_id: &str) {
+        self.refresh_subscription_inner(sub_id, false);
+    }
+
+    pub fn refresh_subscription_via_proxy(&mut self, sub_id: &str) {
+        self.refresh_subscription_inner(sub_id, true);
+    }
+
+    fn refresh_subscription_inner(&mut self, sub_id: &str, proxy_only: bool) {
         if self.fetching_sub {
             self.status_banner = "正在拉取其他订阅，请稍候...".into();
             return;
@@ -3534,13 +3581,21 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         };
         let url_clone = sub.url.clone();
+        let sub_name = sub.name.clone();
         let proxy_candidates = self.subscription_proxy_candidates();
+        if proxy_only && proxy_candidates.is_empty() {
+            let msg = "未检测到可用代理，请先开启代理核心或系统代理后再点「代理更新」".to_string();
+            self.sub_last_feedback = Some((msg.clone(), true));
+            self.status_banner = msg;
+            return;
+        }
         self.fetching_sub = true;
-        self.sub_last_feedback = Some((format!("正在更新订阅 {} ...", sub.name), false));
-        self.status_banner = format!("正在更新订阅: {}...", sub.name);
+        let label = if proxy_only { "代理更新" } else { "更新订阅" };
+        self.sub_last_feedback = Some((format!("正在{} {} ...", label, sub_name), false));
+        self.status_banner = format!("正在{}: {}...", label, sub_name);
         let slot = Arc::clone(&self.sub_fetch_result);
         self.tokio_rt.spawn(async move {
-            let fetched = fetch_subscription_url(&url_clone, &proxy_candidates)
+            let fetched = fetch_subscription_full(&url_clone, &proxy_candidates, proxy_only)
                 .await
                 .map_err(|e| e.to_string());
             if let Ok(mut guard) = slot.write() {
@@ -3555,29 +3610,93 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.recompile();
     }
 
+    pub fn toggle_group_collapsed(&mut self, group_id: &str) {
+        if !self.collapsed_groups.remove(group_id) {
+            self.collapsed_groups.insert(group_id.to_string());
+        }
+    }
+
+    pub fn auto_select_fastest_in_group(&mut self, group_id: &str) {
+        let Some(grp) = self.config.policy_groups.iter().find(|g| g.id == group_id) else {
+            return;
+        };
+        let best = grp
+            .members
+            .iter()
+            .filter_map(|m| {
+                let lat = self
+                    .config
+                    .nodes
+                    .iter()
+                    .find(|n| n.tag == *m)
+                    .and_then(|n| n.latency_ms)?;
+                Some((m.clone(), lat))
+            })
+            .min_by_key(|(_, ms)| *ms);
+        if let Some((tag, ms)) = best {
+            self.select_group_member(group_id, &tag);
+            self.status_banner = format!("已自动切换至最快节点: {} ({} ms)", tag, ms);
+        } else {
+            self.status_banner = "当前策略组尚无测速结果，请先点击「测速」".into();
+        }
+    }
+
     pub fn run_latency_test(&mut self) {
+        self.run_latency_test_for_tags(None);
+    }
+
+    pub fn run_group_latency_test(&mut self, group_id: &str) {
+        let tags: Option<Vec<String>> = self
+            .config
+            .policy_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.members.clone());
+        self.run_latency_test_for_tags(tags);
+    }
+
+    fn run_latency_test_for_tags(&mut self, filter_tags: Option<Vec<String>>) {
         if self.testing_latency {
             return;
         }
+        let use_clash_api = self.config.proxy_enabled;
         self.testing_latency = true;
-        self.status_banner = "正在并发探测节点 TCP 延迟...".into();
+        self.status_banner = if use_clash_api {
+            "正在通过 Clash API 并发 URL-Test 真实延迟...".into()
+        } else {
+            "核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...".into()
+        };
 
-        let targets: Vec<(String, String, u16, ProxyProtocol)> = self
+        let targets: Vec<(String, String, String, u16, ProxyProtocol)> = self
             .config
             .nodes
             .iter()
-            .map(|n| (n.id.clone(), n.server.clone(), n.port, n.protocol))
+            .filter(|n| {
+                filter_tags
+                    .as_ref()
+                    .map(|list| list.contains(&n.tag))
+                    .unwrap_or(true)
+            })
+            .map(|n| (n.id.clone(), n.tag.clone(), n.server.clone(), n.port, n.protocol))
             .collect();
         let results = Arc::clone(&self.latency_results);
 
         self.tokio_rt.spawn(async move {
             let mut handles = Vec::new();
-            for (id, host, port, proto) in targets {
+            for (id, tag, host, port, proto) in targets {
                 let res_ref = Arc::clone(&results);
                 handles.push(tokio::spawn(async move {
                     let lat = match proto {
                         ProxyProtocol::Direct => Some(1),
                         ProxyProtocol::Block => None,
+                        _ if use_clash_api => test_proxy_delay(
+                            CLASH_CONTROLLER_ADDR,
+                            &tag,
+                            "http://www.gstatic.com/generate_204",
+                            5000,
+                        )
+                        .await
+                        .ok(),
                         _ if host.is_empty() || port == 0 => None,
                         _ => {
                             let start = Instant::now();
@@ -3636,7 +3755,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let slot = Arc::clone(&self.sub_fetch_result);
             let url_clone = raw.clone();
             self.tokio_rt.spawn(async move {
-                let fetched = fetch_subscription_url(&url_clone, &proxy_candidates)
+                let fetched = fetch_subscription_full(&url_clone, &proxy_candidates, false)
                     .await
                     .map_err(|e| e.to_string());
                 if let Ok(mut guard) = slot.write() {
@@ -3651,13 +3770,17 @@ hostname = %APPEND% api.example.com, -*.apple.com
         }
     }
 
-    fn merge_subscription_payload(&mut self, payload: &str, source_url: Option<String>) -> bool {
-        match parse_subscription(payload) {
-            Ok(new_nodes) if !new_nodes.is_empty() => {
-                let total_parsed = new_nodes.len();
+    fn merge_subscription_payload(
+        &mut self,
+        payload: &str,
+        source_meta: Option<(String, FetchedSubscription)>,
+    ) -> bool {
+        match parse_subscription_bundle(payload) {
+            Ok(bundle) if !bundle.nodes.is_empty() => {
+                let total_parsed = bundle.nodes.len();
                 let mut added = 0;
                 let mut first_new_tag: Option<String> = None;
-                for node in new_nodes {
+                for node in bundle.nodes {
                     if !self.config.nodes.iter().any(|n| n.tag == node.tag) {
                         if first_new_tag.is_none() {
                             first_new_tag = Some(node.tag.clone());
@@ -3676,6 +3799,25 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         added += 1;
                     }
                 }
+                let mut added_groups = 0;
+                for grp in bundle.groups {
+                    if let Some(existing) = self
+                        .config
+                        .policy_groups
+                        .iter_mut()
+                        .find(|g| g.tag == grp.tag)
+                    {
+                        existing.kind = grp.kind;
+                        existing.members = grp.members;
+                        existing.test_url = grp.test_url;
+                        if !existing.members.contains(&existing.selected) {
+                            existing.selected = existing.members[0].clone();
+                        }
+                    } else {
+                        self.config.policy_groups.push(grp);
+                        added_groups += 1;
+                    }
+                }
                 if let Some(first_tag) = first_new_tag {
                     if let Some(grp) = self
                         .config
@@ -3688,35 +3830,72 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         }
                     }
                 }
-                if let Some(url) = source_url {
+                if let Some((url, meta)) = source_meta {
                     let now_ts = chrono::Local::now().format("%H:%M:%S").to_string();
+                    let display_name = meta
+                        .filename
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            Url::parse(&url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string))
+                        })
+                        .unwrap_or_else(|| "远程订阅".into());
                     if let Some(existing) =
                         self.config.subscriptions.iter_mut().find(|s| s.url == url)
                     {
+                        existing.name = display_name;
                         existing.last_updated = now_ts;
-                        existing.node_count = existing.node_count.saturating_add(added);
+                        existing.node_count = total_parsed;
+                        if let Some(u) = meta.upload_bytes {
+                            existing.upload_bytes = u;
+                        }
+                        if let Some(d) = meta.download_bytes {
+                            existing.download_bytes = d;
+                        }
+                        if let Some(t) = meta.total_bytes {
+                            existing.total_bytes = t;
+                        }
+                        if let Some(e) = meta.expire_unix {
+                            existing.expire_unix = e;
+                        }
+                        if let Some(iv) = meta.update_interval_hours {
+                            existing.update_interval_hours = iv;
+                        }
+                        if meta.home_url.is_some() {
+                            existing.home_url = meta.home_url;
+                        }
                     } else {
                         self.config.subscriptions.push(SubscriptionSource {
                             id: Uuid::new_v4().to_string(),
-                            name: Url::parse(&url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_string))
-                                .unwrap_or_else(|| "远程订阅".into()),
+                            name: display_name,
                             url,
                             last_updated: now_ts,
-                            node_count: added,
+                            node_count: total_parsed,
+                            upload_bytes: meta.upload_bytes.unwrap_or(0),
+                            download_bytes: meta.download_bytes.unwrap_or(0),
+                            total_bytes: meta.total_bytes.unwrap_or(0),
+                            expire_unix: meta.expire_unix.unwrap_or(0),
+                            update_interval_hours: meta.update_interval_hours.unwrap_or(0),
+                            home_url: meta.home_url,
                         });
                     }
                 }
+                let grp_note = if added_groups > 0 {
+                    format!("，导入 {} 个策略组", added_groups)
+                } else {
+                    String::new()
+                };
                 let msg = format!(
-                    "订阅导入成功：解析 {} 个节点，新增 {} 个{}",
+                    "订阅导入成功：解析 {} 个节点，新增 {} 个{}{}",
                     total_parsed,
                     added,
                     if total_parsed > added {
                         format!("（{} 个重复已跳过）", total_parsed - added)
                     } else {
                         String::new()
-                    }
+                    },
+                    grp_note
                 );
                 self.log_hub.push("System", LogLevel::Info, msg.clone());
                 self.sub_last_feedback = Some((msg.clone(), false));
@@ -3725,7 +3904,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 true
             }
             Ok(_) => {
-                let msg = "未解析到有效节点（请检查链接是否为 Surge/Clash/sing-box/URI 格式）".to_string();
+                let msg =
+                    "未解析到有效节点（请检查链接是否为 Surge/Clash/sing-box/URI 格式）"
+                        .to_string();
                 self.sub_last_feedback = Some((msg.clone(), true));
                 self.status_banner = msg;
                 false

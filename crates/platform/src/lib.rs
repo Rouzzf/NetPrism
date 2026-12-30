@@ -315,13 +315,13 @@ pub fn install_ca_cert_interactive(cert_path: &Path) -> Result<String, String> {
     }
 }
 
-/// Applies or clears the OS HTTP/HTTPS/SOCKS system proxy.
+/// Applies or clears the OS HTTP/HTTPS/SOCKS system proxy (with local/LAN bypass domains).
 pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let service = detect_macos_primary_service();
         let port_str = port.to_string();
-        let cmds: Vec<Vec<&str>> = if enable {
+        let mut cmds: Vec<Vec<&str>> = if enable {
             vec![
                 vec!["-setwebproxy", &service, host, &port_str],
                 vec!["-setsecurewebproxy", &service, host, &port_str],
@@ -334,6 +334,23 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
                 vec!["-setsocksfirewallproxystate", &service, "off"],
             ]
         };
+        if enable {
+            cmds.push(vec![
+                "-setproxybypassdomains",
+                &service,
+                "127.0.0.1",
+                "localhost",
+                "*.local",
+                "169.254/16",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "*.lan",
+                "*.internal",
+                "*.orb.local",
+                "*.ts.net",
+            ]);
+        }
         for args in cmds {
             let out = std::process::Command::new("networksetup")
                 .args(&args)
@@ -344,7 +361,7 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
             }
         }
         Ok(if enable {
-            format!("已为 [{}] 开启系统代理 {}:{}", service, host, port)
+            format!("已为 [{}] 开启系统代理 {}:{}（含内网 Bypass）", service, host, port)
         } else {
             format!("已关闭 [{}] 系统代理", service)
         })
@@ -354,15 +371,19 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         if enable {
             let server = format!("{}:{}", host, port);
+            let bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;*.local;<local>";
             let _ = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .output();
+            let _ = std::process::Command::new("reg")
+                .args(["add", key, "/v", "ProxyOverride", "/d", bypass, "/f"])
                 .output();
             let out = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyServer", "/d", &server, "/f"])
                 .output()
                 .map_err(|e| format!("执行 reg 失败: {}", e))?;
             if out.status.success() {
-                Ok(format!("已开启 Windows 系统代理 {}", server))
+                Ok(format!("已开启 Windows 系统代理 {}（含内网 Bypass）", server))
             } else {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
@@ -382,6 +403,56 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
     {
         let _ = (host, port, enable);
         Err("当前平台暂不支持一键切换系统代理".into())
+    }
+}
+
+/// Checks whether the OS system proxy is currently enabled and pointing at `host:port`.
+pub fn is_system_proxy_enabled_for(host: &str, port: u16) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut map = HashMap::new();
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+            let p_str = port.to_string();
+            let http_ok = map.get("HTTPEnable").map(|s| s.as_str()) == Some("1")
+                && map.get("HTTPProxy").map(|s| s.as_str()) == Some(host)
+                && map.get("HTTPPort").map(|s| s.as_str()) == Some(p_str.as_str());
+            let https_ok = map.get("HTTPSEnable").map(|s| s.as_str()) == Some("1")
+                && map.get("HTTPSProxy").map(|s| s.as_str()) == Some(host)
+                && map.get("HTTPSPort").map(|s| s.as_str()) == Some(p_str.as_str());
+            return http_ok || https_ok;
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enabled = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyEnable"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+            .unwrap_or(false);
+        if !enabled {
+            return false;
+        }
+        let target = format!("{}:{}", host, port);
+        std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyServer"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&target))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (host, port);
+        false
     }
 }
 

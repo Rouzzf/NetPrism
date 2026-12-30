@@ -39,5 +39,5 @@ pub use server::{
     start_mitm_server,
 };
 pub use store::{CaptureProtocol, CaptureStore, CapturedExchange};
-pub use sub_fetch::fetch_subscription_url;
+pub use sub_fetch::{FetchedSubscription, fetch_subscription_full, fetch_subscription_url};
 pub use ws::{WsDirection, WsFrame, WsFrameDecoder, encode_ws_frame};
