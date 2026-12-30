@@ -11,11 +11,11 @@ echo "[1/5] Generating macOS AppIcon.icns..."
 python3 "${ROOT_DIR}/scripts/generate-icon.py"
 
 echo "[2/5] Building optimized Release binaries..."
-CARGO_EXTRA_FLAGS=()
 if [[ -z "${CI:-}" ]]; then
-  CARGO_EXTRA_FLAGS+=(--offline)
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --workspace --offline
+else
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --workspace
 fi
-cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --workspace "${CARGO_EXTRA_FLAGS[@]}"
 
 echo "[3/5] Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
