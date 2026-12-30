@@ -1,3 +1,4 @@
+use crate::clash_api::format_bytes;
 use crate::components::{
     button_danger_ghost, button_primary, button_subtle, inset_group, mono_font,
     outbound_selector_pill, pill_badge, toggle_switch,
@@ -74,6 +75,38 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                     }),
                 )),
         )
+        // 1-click Game & Dev App Suite Presets
+        .child(inset_group(
+            "常用游戏与开发套件一键绑定",
+            Some("自动合并启动器 / Helper 多进程到同一策略出口".into()),
+            div()
+                .p_3()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_1p5()
+                .children(
+                    [
+                        ("ap-steam", "+ Steam 套件", "Steam", "steam_osx", &["steamwebhelper", "Steam Helper"][..], "Proxy"),
+                        ("ap-disc", "+ Discord", "Discord", "Discord", &["Discord Helper", "Discord Helper (Renderer)"][..], "Proxy"),
+                        ("ap-cursor", "+ Cursor / VSCode", "Cursor", "Cursor", &["Cursor Helper", "Code Helper"][..], "Proxy"),
+                        ("ap-docker", "+ Docker / OrbStack", "Docker & OrbStack", "OrbStack", &["OrbStack Helper", "com.docker.backend"][..], "DIRECT"),
+                        ("ap-term", "+ Termius SSH", "Termius SSH", "Termius", &["Termius Helper", "ssh"][..], "DIRECT"),
+                        ("ap-brw", "+ Chrome / Arc", "浏览器", "Google Chrome", &["Google Chrome Helper", "Arc"][..], "Proxy"),
+                    ]
+                    .into_iter()
+                    .map(|(id, lbl, name, main_p, extras, out)| {
+                        button_subtle(
+                            id,
+                            lbl,
+                            cx.listener(move |this, _, _, cx| {
+                                this.bind_preset_app_suite(name, main_p, extras, out);
+                                cx.notify();
+                            }),
+                        )
+                    }),
+                ),
+        ))
         // Configured App / Game Rules
         .child(inset_group(
             format!("已绑定应用 / 游戏分流 ({})", rules.len()),
@@ -97,6 +130,34 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                         let id_attach = rule.id.clone();
                         let mitm_on = rule.mitm_enabled;
                         let icon_path = app.app_icon_cache.get(rule.matcher.value()).cloned();
+                        let match_val_lc = rule.matcher.value().to_ascii_lowercase();
+                        let name_lc = rule.display_name.to_ascii_lowercase();
+                        let live_conn_cnt = app
+                            .active_connections
+                            .iter()
+                            .filter(|c| {
+                                let p = c.process.to_ascii_lowercase();
+                                (!p.is_empty() && (match_val_lc.contains(&p) || p.contains(&name_lc)))
+                                    || rule
+                                        .extra_matchers
+                                        .iter()
+                                        .any(|m| p.contains(&m.value().to_ascii_lowercase()))
+                            })
+                            .count();
+                        let app_session_bytes: u64 = app
+                            .traffic_by_process
+                            .iter()
+                            .filter(|(k, _)| {
+                                let p = k.to_ascii_lowercase();
+                                match_val_lc.contains(&p)
+                                    || p.contains(&name_lc)
+                                    || rule
+                                        .extra_matchers
+                                        .iter()
+                                        .any(|m| p.contains(&m.value().to_ascii_lowercase()))
+                            })
+                            .map(|(_, &(u, d, _))| u + d)
+                            .sum();
 
                         div()
                             .id(SharedString::from(format!("app-card-{}", rule.id)))
@@ -171,7 +232,18 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                         rule.matcher.badge(),
                                                         theme::sys_indigo(),
                                                         theme::tint_indigo(),
-                                                    )),
+                                                    ))
+                                                    .children((live_conn_cnt > 0 || app_session_bytes > 0).then(|| {
+                                                        pill_badge(
+                                                            format!(
+                                                                "{} 连接 · {}",
+                                                                live_conn_cnt,
+                                                                format_bytes(app_session_bytes)
+                                                            ),
+                                                            theme::sys_green(),
+                                                            theme::tint_green(),
+                                                        )
+                                                    })),
                                             )
                                             .child(
                                                 div()
@@ -186,13 +258,26 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                             .text_color(theme::text_tertiary())
                                                             .child(rule.matcher.value().to_string()),
                                                     )
-                                                    .children(rule.extra_matchers.into_iter().map(
-                                                        |m| {
-                                                            pill_badge(
-                                                                format!("+ {}", m.value()),
-                                                                theme::sys_teal(),
-                                                                theme::tint_teal(),
-                                                            )
+                                                    .children(rule.extra_matchers.into_iter().enumerate().map(
+                                                        |(ex_idx, m)| {
+                                                            let rid_rm = rule.id.clone();
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "app-ex-rm-{}-{}",
+                                                                    rule.id, ex_idx
+                                                                )))
+                                                                .px_2()
+                                                                .py(gpui::px(2.0))
+                                                                .rounded_full()
+                                                                .bg(theme::tint_teal())
+                                                                .text_xs()
+                                                                .text_color(theme::sys_teal())
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.remove_extra_matcher(&rid_rm, ex_idx);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(format!("+ {} ×", m.value()))
                                                         },
                                                     )),
                                             ),

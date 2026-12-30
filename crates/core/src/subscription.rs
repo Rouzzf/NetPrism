@@ -239,6 +239,7 @@ fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -
         obfs_password: None,
         alter_id: 0,
         source_id: None,
+        detour: None,
     }
 }
 
@@ -333,6 +334,11 @@ fn parse_surge_conf(input: &str) -> Vec<ProxyNode> {
                                     node.ws_host = Some(hv.trim().to_string());
                                 }
                             }
+                        }
+                    }
+                    "underlying-proxy" | "detour" => {
+                        if !v.is_empty() {
+                            node.detour = Some(v.to_string());
                         }
                     }
                     _ => {}
@@ -524,6 +530,8 @@ fn parse_subscription_rule_line(line: &str, note: &str) -> Option<RouteRule> {
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
         "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
         "DST-PORT" | "DEST-PORT" => RuleKind::Port,
+        "PROCESS-NAME" => RuleKind::ProcessName,
+        "RULE-SET" => RuleKind::RuleSet,
         "GEOSITE" => RuleKind::GeoSite,
         "GEOIP" => RuleKind::GeoIp,
         _ => return None,
@@ -640,6 +648,16 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
         };
         let test_url = yaml_str(map_get(map, "url"))
             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+        let include_filter = yaml_str(map_get(map, "filter")).filter(|s| !s.trim().is_empty());
+        let exclude_filter = yaml_str(map_get(map, "exclude-filter")).filter(|s| !s.trim().is_empty());
+        let interval_secs = map_get(map, "interval")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(180)
+            .clamp(30, 86400);
+        let tolerance_ms = map_get(map, "tolerance")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(50);
 
         let mut members: Vec<String> = map_get(map, "proxies")
             .and_then(|v| v.as_sequence())
@@ -649,8 +667,8 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
         let include_all = yaml_bool(map_get(map, "include-all")).unwrap_or(false)
             || yaml_bool(map_get(map, "include-all-proxies")).unwrap_or(false);
         if include_all {
-            let inc_re = yaml_str(map_get(map, "filter")).and_then(|p| Regex::new(&p).ok());
-            let exc_re = yaml_str(map_get(map, "exclude-filter")).and_then(|p| Regex::new(&p).ok());
+            let inc_re = include_filter.as_deref().and_then(|p| Regex::new(p).ok());
+            let exc_re = exclude_filter.as_deref().and_then(|p| Regex::new(p).ok());
             for n in nodes {
                 if let Some(ref re) = inc_re {
                     if !re.is_match(&n.tag) {
@@ -668,10 +686,13 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
             }
         }
 
-        if members.is_empty() {
+        if members.is_empty() && include_filter.is_none() {
             continue;
         }
-        let selected = members[0].clone();
+        let selected = members
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "DIRECT".into());
         groups.push(PolicyGroup {
             id: format!("grp-sub-{}", &Uuid::new_v4().to_string()[..8]),
             tag: name,
@@ -679,6 +700,10 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
             members,
             selected,
             test_url,
+            include_filter: if include_all { include_filter } else { None },
+            exclude_filter: if include_all { exclude_filter } else { None },
+            interval_secs,
+            tolerance_ms,
         });
     }
     groups
@@ -714,10 +739,23 @@ fn parse_surge_groups(input: &str) -> Vec<PolicyGroup> {
         };
         let mut members = Vec::new();
         let mut test_url = "https://www.gstatic.com/generate_204".to_string();
+        let mut interval_secs = 180u64;
+        let mut tolerance_ms = 50u32;
         for p in &parts[1..] {
             if let Some((k, v)) = p.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    test_url = v.trim().to_string();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "url" => test_url = v.trim().to_string(),
+                    "interval" => {
+                        if let Ok(sec) = v.trim().parse::<u64>() {
+                            interval_secs = sec.clamp(30, 86400);
+                        }
+                    }
+                    "tolerance" => {
+                        if let Ok(ms) = v.trim().parse::<u32>() {
+                            tolerance_ms = ms;
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -736,6 +774,10 @@ fn parse_surge_groups(input: &str) -> Vec<PolicyGroup> {
             members,
             selected,
             test_url,
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs,
+            tolerance_ms,
         });
     }
     groups
@@ -812,6 +854,9 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
     node.udp = yaml_bool(map_get(map, "udp")).unwrap_or(true);
     node.obfs = yaml_str(map_get(map, "obfs"));
     node.obfs_password = yaml_str(map_get(map, "obfs-password"));
+    node.detour = yaml_str(map_get(map, "dialer-proxy"))
+        .or_else(|| yaml_str(map_get(map, "detour")))
+        .filter(|s| !s.trim().is_empty());
 
     if let Some(alpn_val) = map_get(map, "alpn") {
         if let Some(seq) = alpn_val.as_sequence() {
@@ -1369,6 +1414,12 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
 
     out.push_str("\n[Proxy]\n");
     for n in &config.nodes {
+        let up_tail = n
+            .detour
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!(", underlying-proxy={}", d.trim()))
+            .unwrap_or_default();
         match n.protocol {
             ProxyProtocol::Direct => out.push_str("DIRECT = direct\n"),
             ProxyProtocol::Block => out.push_str("REJECT = reject\n"),
@@ -1379,8 +1430,8 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     n.method_or_flow.as_str()
                 };
                 out.push_str(&format!(
-                    "{} = ss, {}, {}, encrypt-method={}, password={}, udp-relay={}\n",
-                    n.tag, n.server, n.port, method, n.password_or_uuid, n.udp
+                    "{} = ss, {}, {}, encrypt-method={}, password={}, udp-relay={}{}\n",
+                    n.tag, n.server, n.port, method, n.password_or_uuid, n.udp, up_tail
                 ));
             }
             ProxyProtocol::Trojan => {
@@ -1406,8 +1457,8 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     format!(", {}", extra.join(", "))
                 };
                 out.push_str(&format!(
-                    "{} = trojan, {}, {}, password={}{}\n",
-                    n.tag, n.server, n.port, n.password_or_uuid, tail
+                    "{} = trojan, {}, {}, password={}{}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, tail, up_tail
                 ));
             }
             ProxyProtocol::Hysteria2 => {
@@ -1424,26 +1475,26 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     format!(", {}", extra.join(", "))
                 };
                 out.push_str(&format!(
-                    "{} = hysteria2, {}, {}, password={}{}\n",
-                    n.tag, n.server, n.port, n.password_or_uuid, tail
+                    "{} = hysteria2, {}, {}, password={}{}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, tail, up_tail
                 ));
             }
             ProxyProtocol::Vmess => {
                 out.push_str(&format!(
-                    "{} = vmess, {}, {}, username={}, tls={}, skip-cert-verify={}\n",
-                    n.tag, n.server, n.port, n.password_or_uuid, n.tls, n.skip_cert_verify
+                    "{} = vmess, {}, {}, username={}, tls={}, skip-cert-verify={}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.tls, n.skip_cert_verify, up_tail
                 ));
             }
             ProxyProtocol::Vless => {
                 out.push_str(&format!(
-                    "{} = vless, {}, {}, uuid={}, tls={}\n",
-                    n.tag, n.server, n.port, n.password_or_uuid, n.tls
+                    "{} = vless, {}, {}, uuid={}, tls={}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.tls, up_tail
                 ));
             }
             ProxyProtocol::Tuic => {
                 out.push_str(&format!(
-                    "{} = tuic, {}, {}, uuid={}, password={}\n",
-                    n.tag, n.server, n.port, n.password_or_uuid, n.method_or_flow
+                    "{} = tuic, {}, {}, uuid={}, password={}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.method_or_flow, up_tail
                 ));
             }
             ProxyProtocol::Socks5 => {
@@ -1453,7 +1504,10 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     String::new()
                 };
                 let kind = if n.tls { "socks5-tls" } else { "socks5" };
-                out.push_str(&format!("{} = {}, {}, {}{}\n", n.tag, kind, n.server, n.port, auth));
+                out.push_str(&format!(
+                    "{} = {}, {}, {}{}{}\n",
+                    n.tag, kind, n.server, n.port, auth, up_tail
+                ));
             }
             ProxyProtocol::Http => {
                 let auth = if !n.method_or_flow.is_empty() {
@@ -1462,7 +1516,10 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     String::new()
                 };
                 let kind = if n.tls { "https" } else { "http" };
-                out.push_str(&format!("{} = {}, {}, {}{}\n", n.tag, kind, n.server, n.port, auth));
+                out.push_str(&format!(
+                    "{} = {}, {}, {}{}{}\n",
+                    n.tag, kind, n.server, n.port, auth, up_tail
+                ));
             }
         }
     }
@@ -1500,6 +1557,8 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
             RuleKind::DomainKeyword => "DOMAIN-KEYWORD",
             RuleKind::IpCidr => "IP-CIDR",
             RuleKind::Port => "DEST-PORT",
+            RuleKind::ProcessName => "PROCESS-NAME",
+            RuleKind::RuleSet => "RULE-SET",
             RuleKind::GeoSite => "GEOSITE",
             RuleKind::GeoIp => "GEOIP",
         };

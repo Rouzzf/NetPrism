@@ -199,6 +199,31 @@ impl Render for NetPrismApp {
                 if key == "escape" {
                     this.close_overlays();
                     cx.notify();
+                } else if key == "down" && this.show_command_palette {
+                    let q = this
+                        .cmd_palette_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let len = build_command_palette_items(this, &q).len();
+                    if len > 0 {
+                        this.cmd_palette_selected = (this.cmd_palette_selected + 1) % len;
+                    }
+                    cx.notify();
+                } else if key == "up" && this.show_command_palette {
+                    let q = this
+                        .cmd_palette_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let len = build_command_palette_items(this, &q).len();
+                    if len > 0 {
+                        this.cmd_palette_selected =
+                            (this.cmd_palette_selected + len - 1) % len;
+                    }
+                    cx.notify();
                 } else if key == "enter" && this.show_command_palette {
                     let q = this
                         .cmd_palette_input
@@ -206,12 +231,54 @@ impl Render for NetPrismApp {
                         .value()
                         .trim()
                         .to_ascii_lowercase();
-                    if let Some(top_id) = command_palette_items(&q).first().map(|it| it.id) {
-                        execute_command_palette_item(this, top_id, cx);
+                    let items = build_command_palette_items(this, &q);
+                    let idx = this.cmd_palette_selected.min(items.len().saturating_sub(1));
+                    if let Some(entry) = items.get(idx) {
+                        execute_command_palette_item(this, entry.action.clone(), cx);
                     }
                     cx.notify();
                 } else if cmd && key == "k" {
                     this.toggle_command_palette(window, cx);
+                    cx.notify();
+                } else if cmd && key == "p" {
+                    this.toggle_proxy();
+                    cx.notify();
+                } else if cmd && key == "m" {
+                    this.toggle_mitm();
+                    cx.notify();
+                } else if cmd && key == "t" {
+                    this.run_latency_test();
+                    cx.notify();
+                } else if cmd && key == "\\" {
+                    this.toggle_sidebar_collapsed();
+                    cx.notify();
+                } else if cmd && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+                    this.active_tab = match key {
+                        "1" => ActiveTab::Overview,
+                        "2" => ActiveTab::Activity,
+                        "3" => ActiveTab::Nodes,
+                        "4" => ActiveTab::Apps,
+                        "5" => ActiveTab::Rules,
+                        "6" => ActiveTab::Modules,
+                        "7" => ActiveTab::Capture,
+                        "8" => ActiveTab::Toolkit,
+                        _ => ActiveTab::Logs,
+                    };
+                    if this.active_tab == ActiveTab::Toolkit
+                        && this.listening_ports.is_empty()
+                        && !this.radar_loading
+                    {
+                        this.refresh_network_radar();
+                    }
+                    cx.notify();
+                } else if !cmd
+                    && !this.show_command_palette
+                    && this.active_modal.is_none()
+                    && this.active_picker.is_none()
+                    && this.active_tab == ActiveTab::Capture
+                    && (key == "down" || key == "up")
+                {
+                    this.step_capture_selection(if key == "down" { 1 } else { -1 });
                     cx.notify();
                 } else if cmd && key == "f" {
                     let fh = match this.active_tab {
@@ -733,6 +800,8 @@ impl Render for NetPrismApp {
                             ),
                     ),
             )
+            // Floating Toast Stack (bottom-right above status bar, non-blocking)
+            .child(render_toast_stack(self, cx))
             // Floating overlay backdrop + modals/menus
             .child(if root_has_overlay {
                 render_overlays(self, cx).into_any_element()
@@ -787,88 +856,182 @@ fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
     root
 }
 
+#[derive(Clone)]
+enum PaletteAction {
+    Builtin(&'static str),
+    SwitchNode(String),
+    SwitchProfile(String),
+    OpenGroup,
+}
+
 struct CmdPaletteItem {
-    id: &'static str,
-    title: &'static str,
-    desc: &'static str,
+    key: String,
+    title: String,
+    desc: String,
     group: &'static str,
+    action: PaletteAction,
 }
 
-fn command_palette_items(q: &str) -> Vec<CmdPaletteItem> {
-    vec![
-        CmdPaletteItem { id: "toggle-proxy", title: "切换代理总开关 (TUN / 系统代理)", desc: "启动或停止 sing-box 核心", group: "快捷操作" },
-        CmdPaletteItem { id: "toggle-mitm", title: "切换全协议 MITM 抓包引擎", desc: "HTTP/HTTPS/WS/SOCKS5/DNS", group: "快捷操作" },
-        CmdPaletteItem { id: "copy-env", title: "复制终端代理环境变量 (HTTP_PROXY / ALL_PROXY)", desc: "含完整内网 NO_PROXY 白名单", group: "快捷操作" },
-        CmdPaletteItem { id: "toggle-theme", title: "切换深色 / 浅色外观 (Surge Theme)", desc: "Dark Graphite / Crisp Light", group: "快捷操作" },
-        CmdPaletteItem { id: "go-radar", title: "端口与路由雷达 (lsof / 冲突自检)", desc: "查看监听端口、一键 Kill 占用进程", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-dns-lab", title: "多源并行 DNS 实验室 (dig 防污染)", desc: "对比 OS / 本地 / 1.1.1.1 / 8.8.8.8", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-tls", title: "TLS / SSL 证书与握手体检 (testssl)", desc: "协议版本、ALPN、SAN 与过期时间", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-scan", title: "并发端口与服务 Banner 探测 (Nmap)", desc: "读取 SSH/HTTP/DB 服务指纹", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-sock", title: "Raw Socket 终端 & 端口转发 (nc / ssh -L)", desc: "TCP/UDP/TLS 原始包收发", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-dec", title: "极客编解码与 Diff 对比器 (Decoder)", desc: "Base64 / URL / JWT / SHA-256 / MD5", group: "瑞士军刀" },
-        CmdPaletteItem { id: "go-wireshark", title: "Wireshark 实时虚拟网卡抓包", desc: "分层协议剖析 + .pcap 导出", group: "抓包逆向" },
-        CmdPaletteItem { id: "go-repeater", title: "Repeater HTTP 请求重放编辑器", desc: "修改重发并高亮对比 Diff", group: "抓包逆向" },
-        CmdPaletteItem { id: "go-chaos", title: "弱网与混沌模拟 (延迟 / 限速 / 丢包)", desc: "前端/App 弱网联调测试", group: "抓包逆向" },
-        CmdPaletteItem { id: "go-dns-sys", title: "零坑 TUN 与防死锁保护设置 (Termius/SSH)", desc: "免 Sniff 端口、路由排除、MTU", group: "系统设置" },
-        CmdPaletteItem { id: "go-appearance", title: "个性外观与菜单定制 (漫画/二次元/壁纸/菜单)", desc: "5 套主题、背景壁纸、字体与托盘定制", group: "个性定制" },
-    ]
-    .into_iter()
-    .filter(|it| {
-        q.is_empty()
-            || it.title.to_ascii_lowercase().contains(q)
-            || it.desc.to_ascii_lowercase().contains(q)
-            || it.group.to_ascii_lowercase().contains(q)
-    })
-    .collect()
+fn build_command_palette_items(app: &NetPrismApp, q: &str) -> Vec<CmdPaletteItem> {
+    let mut items = vec![
+        CmdPaletteItem { key: "act-proxy".into(), title: "切换代理总开关 (TUN / 系统代理)".into(), desc: "启动或停止 sing-box 核心  ⌘P".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-proxy") },
+        CmdPaletteItem { key: "act-tun".into(), title: "切换增强模式 (TUN 虚拟网卡)".into(), desc: "全应用零死锁接管".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-tun") },
+        CmdPaletteItem { key: "act-mitm".into(), title: "切换全协议 MITM 抓包引擎".into(), desc: "HTTP/HTTPS/WS/SOCKS5/DNS  ⌘M".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-mitm") },
+        CmdPaletteItem { key: "act-lat".into(), title: "一键节点测速 (URL-Test / TCP)".into(), desc: "并发测试全部节点延迟  ⌘T".into(), group: "快捷操作", action: PaletteAction::Builtin("run-latency") },
+        CmdPaletteItem { key: "act-exitip".into(), title: "检测直连与代理出口 IP".into(), desc: "验证当前分流与节点出口".into(), group: "快捷操作", action: PaletteAction::Builtin("check-exit-ip") },
+        CmdPaletteItem { key: "act-sub".into(), title: "刷新全部订阅源".into(), desc: "队列更新并保留用户自定义规则".into(), group: "快捷操作", action: PaletteAction::Builtin("refresh-subs") },
+        CmdPaletteItem { key: "act-env".into(), title: "复制终端代理环境变量 (HTTP_PROXY / ALL_PROXY)".into(), desc: "含完整内网 NO_PROXY 白名单".into(), group: "快捷操作", action: PaletteAction::Builtin("copy-env") },
+        CmdPaletteItem { key: "act-theme".into(), title: "切换下一套视觉主题".into(), desc: "碳灰 / 白瓷 / 漫画波普 / 樱花 / 赛博".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-theme") },
+        CmdPaletteItem { key: "act-rail".into(), title: "折叠 / 展开侧边栏 (Icon Rail)".into(), desc: "快捷键  ⌘\\".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-sidebar") },
+        CmdPaletteItem { key: "go-radar".into(), title: "端口与路由雷达 (lsof / 冲突自检)".into(), desc: "查看监听端口、一键 Kill 占用进程".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-radar") },
+        CmdPaletteItem { key: "go-dns-lab".into(), title: "多源并行 DNS 实验室 (dig 防污染)".into(), desc: "对比 OS / 本地 / 1.1.1.1 / 8.8.8.8".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-dns-lab") },
+        CmdPaletteItem { key: "go-scan".into(), title: "并发端口与服务 Banner 探测 (Nmap)".into(), desc: "读取 SSH/HTTP/DB 服务指纹".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-scan") },
+        CmdPaletteItem { key: "go-sock".into(), title: "Raw Socket 终端 & 端口转发 (nc / ssh -L)".into(), desc: "TCP/UDP/TLS 原始包收发".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-sock") },
+        CmdPaletteItem { key: "go-dec".into(), title: "极客编解码与 Diff 对比器 (Decoder)".into(), desc: "Base64 / URL / JWT / SHA-256 / MD5".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-dec") },
+        CmdPaletteItem { key: "go-ws".into(), title: "Wireshark 实时虚拟网卡抓包".into(), desc: "分层协议剖析 + .pcap 导出".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-wireshark") },
+        CmdPaletteItem { key: "go-rep".into(), title: "Repeater HTTP 请求重放编辑器".into(), desc: "修改重发并高亮对比 Diff".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-repeater") },
+        CmdPaletteItem { key: "go-chaos".into(), title: "弱网与混沌模拟 (延迟 / 限速 / 丢包)".into(), desc: "前端/App 弱网联调测试".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-chaos") },
+        CmdPaletteItem { key: "go-analytics".into(), title: "流量排行与历史连接统计".into(), desc: "Top 应用 / Top 域名 / Top 节点".into(), group: "监控分析", action: PaletteAction::Builtin("go-analytics") },
+        CmdPaletteItem { key: "go-dns-sys".into(), title: "零坑 TUN 与防死锁保护设置 (Termius/SSH)".into(), desc: "免 Sniff 端口、路由排除、MTU".into(), group: "系统设置", action: PaletteAction::Builtin("go-dns-sys") },
+        CmdPaletteItem { key: "go-appearance".into(), title: "个性外观、强调色与壁纸定制".into(), desc: "5 套主题 + 7 种强调色 + 背景壁纸".into(), group: "个性定制", action: PaletteAction::Builtin("go-appearance") },
+    ];
+
+    for p in &app.profile_store.profiles {
+        items.push(CmdPaletteItem {
+            key: format!("prof-{}", p.id),
+            title: format!("切换配置 Profile: {}", p.name),
+            desc: if p.id == app.profile_store.active_id {
+                "当前使用中".into()
+            } else {
+                p.file_name.clone()
+            },
+            group: "配置文件",
+            action: PaletteAction::SwitchProfile(p.id.clone()),
+        });
+    }
+
+    for g in &app.config.policy_groups {
+        items.push(CmdPaletteItem {
+            key: format!("grp-{}", g.id),
+            title: format!("策略组: {}", g.tag),
+            desc: format!("{} · 当前选中 {}", g.kind.label(), g.selected),
+            group: "策略组",
+            action: PaletteAction::OpenGroup,
+        });
+    }
+
+    for n in app
+        .config
+        .nodes
+        .iter()
+        .filter(|n| !matches!(n.protocol, netprism_core::ProxyProtocol::Direct | netprism_core::ProxyProtocol::Block))
+    {
+        let lat = n
+            .latency_ms
+            .map(|ms| format!("{} ms", ms))
+            .unwrap_or_else(|| "未测速".into());
+        items.push(CmdPaletteItem {
+            key: format!("node-{}", n.id),
+            title: format!("切换节点: {}", n.tag),
+            desc: format!("{} · {}:{} · {}", n.protocol.short_label(), n.server, n.port, lat),
+            group: "代理节点",
+            action: PaletteAction::SwitchNode(n.tag.clone()),
+        });
+    }
+
+    items
+        .into_iter()
+        .filter(|it| {
+            q.is_empty()
+                || it.title.to_ascii_lowercase().contains(q)
+                || it.desc.to_ascii_lowercase().contains(q)
+                || it.group.to_ascii_lowercase().contains(q)
+        })
+        .take(28)
+        .collect()
 }
 
-fn execute_command_palette_item(this: &mut NetPrismApp, cid: &str, cx: &mut Context<NetPrismApp>) {
+fn execute_command_palette_item(
+    this: &mut NetPrismApp,
+    action: PaletteAction,
+    cx: &mut Context<NetPrismApp>,
+) {
     this.show_command_palette = false;
-    match cid {
-        "toggle-proxy" => this.toggle_proxy(),
-        "toggle-mitm" => this.toggle_mitm(),
-        "copy-env" => this.copy_terminal_proxy_env(cx),
-        "toggle-theme" => this.toggle_theme(),
-        "go-radar" => {
-            this.active_tab = ActiveTab::Toolkit;
-            this.toolkit_sub_tab = ToolkitSubTab::Radar;
-            this.refresh_network_radar();
+    match action {
+        PaletteAction::SwitchNode(tag) => {
+            if let Some(gid) = this
+                .config
+                .policy_groups
+                .iter()
+                .find(|g| g.tag == "Proxy" && g.members.contains(&tag))
+                .map(|g| g.id.clone())
+            {
+                this.select_group_member(&gid, &tag);
+            } else {
+                this.set_default_outbound(&tag);
+            }
         }
-        "go-dns-lab" | "go-tls" => {
-            this.active_tab = ActiveTab::Toolkit;
-            this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
+        PaletteAction::SwitchProfile(pid) => {
+            this.switch_profile(&pid, cx);
         }
-        "go-scan" => {
-            this.active_tab = ActiveTab::Toolkit;
-            this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
+        PaletteAction::OpenGroup => {
+            this.active_tab = ActiveTab::Nodes;
         }
-        "go-sock" => {
-            this.active_tab = ActiveTab::Toolkit;
-            this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
-        }
-        "go-dec" => {
-            this.active_tab = ActiveTab::Toolkit;
-            this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
-        }
-        "go-wireshark" => {
-            this.active_tab = ActiveTab::Capture;
-            this.capture_sub_tab = state::CaptureSubTab::Packets;
-        }
-        "go-repeater" => {
-            this.active_tab = ActiveTab::Capture;
-            this.capture_sub_tab = state::CaptureSubTab::Repeater;
-        }
-        "go-chaos" => {
-            this.active_tab = ActiveTab::Capture;
-            this.capture_sub_tab = state::CaptureSubTab::Rewrites;
-        }
-        "go-dns-sys" => {
-            this.active_tab = ActiveTab::DnsSettings;
-        }
-        "go-appearance" => {
-            this.active_tab = ActiveTab::Appearance;
-        }
-        _ => {}
+        PaletteAction::Builtin(cid) => match cid {
+            "toggle-proxy" => this.toggle_proxy(),
+            "toggle-tun" => this.toggle_tun(),
+            "toggle-mitm" => this.toggle_mitm(),
+            "run-latency" => this.run_latency_test(),
+            "check-exit-ip" => this.run_exit_ip_check(),
+            "refresh-subs" => this.refresh_all_subscriptions(),
+            "copy-env" => this.copy_terminal_proxy_env(cx),
+            "toggle-theme" => this.toggle_theme(),
+            "toggle-sidebar" => this.toggle_sidebar_collapsed(),
+            "go-radar" => {
+                this.active_tab = ActiveTab::Toolkit;
+                this.toolkit_sub_tab = ToolkitSubTab::Radar;
+                this.refresh_network_radar();
+            }
+            "go-dns-lab" => {
+                this.active_tab = ActiveTab::Toolkit;
+                this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
+            }
+            "go-scan" => {
+                this.active_tab = ActiveTab::Toolkit;
+                this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
+            }
+            "go-sock" => {
+                this.active_tab = ActiveTab::Toolkit;
+                this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
+            }
+            "go-dec" => {
+                this.active_tab = ActiveTab::Toolkit;
+                this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
+            }
+            "go-wireshark" => {
+                this.active_tab = ActiveTab::Capture;
+                this.capture_sub_tab = state::CaptureSubTab::Packets;
+            }
+            "go-repeater" => {
+                this.active_tab = ActiveTab::Capture;
+                this.capture_sub_tab = state::CaptureSubTab::Repeater;
+            }
+            "go-chaos" => {
+                this.active_tab = ActiveTab::Capture;
+                this.capture_sub_tab = state::CaptureSubTab::Rewrites;
+            }
+            "go-analytics" => {
+                this.active_tab = ActiveTab::Activity;
+                this.activity_sub_tab = state::ActivitySubTab::Analytics;
+            }
+            "go-dns-sys" => {
+                this.active_tab = ActiveTab::DnsSettings;
+            }
+            "go-appearance" => {
+                this.active_tab = ActiveTab::Appearance;
+            }
+            _ => {}
+        },
     }
 }
 
@@ -882,7 +1045,8 @@ fn render_command_palette_modal(
         .value()
         .trim()
         .to_ascii_lowercase();
-    let items = command_palette_items(&q);
+    let items = build_command_palette_items(app, &q);
+    let sel_idx = app.cmd_palette_selected.min(items.len().saturating_sub(1));
 
     div()
         .id("cmd-palette-wrap")
@@ -899,7 +1063,7 @@ fn render_command_palette_modal(
         .child(
             div()
                 .id("cmd-palette-card")
-                .w(px(560.0))
+                .w(px(600.0))
                 .rounded_xl()
                 .bg(theme::bg_group())
                 .border_1()
@@ -920,19 +1084,25 @@ fn render_command_palette_modal(
                 .child(
                     div()
                         .id("cmd-palette-list")
-                        .max_h(px(360.0))
+                        .max_h(px(390.0))
                         .overflow_y_scroll()
                         .p_2()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .children(items.into_iter().map(|it| {
-                            let cid = it.id;
+                        .children(items.into_iter().enumerate().map(|(i, it)| {
+                            let action = it.action.clone();
+                            let is_sel = i == sel_idx;
                             div()
-                                .id(SharedString::from(format!("cmd-{}", cid)))
+                                .id(SharedString::from(format!("cmd-{}", it.key)))
                                 .px_3()
                                 .py_2()
                                 .rounded_lg()
+                                .bg(if is_sel {
+                                    theme::tint_blue()
+                                } else {
+                                    gpui::rgba(0x00000000)
+                                })
                                 .hover(|s| s.bg(theme::bg_row_hover()))
                                 .cursor_pointer()
                                 .flex()
@@ -941,7 +1111,7 @@ fn render_command_palette_modal(
                                 .justify_between()
                                 .gap_3()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    execute_command_palette_item(this, cid, cx);
+                                    execute_command_palette_item(this, action.clone(), cx);
                                     cx.notify();
                                 }))
                                 .child(
@@ -953,7 +1123,11 @@ fn render_command_palette_modal(
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::text_primary())
+                                                .text_color(if is_sel {
+                                                    theme::sys_blue()
+                                                } else {
+                                                    theme::text_primary()
+                                                })
                                                 .child(it.title),
                                         )
                                         .child(
@@ -974,6 +1148,65 @@ fn render_command_palette_modal(
         )
 }
 
+fn render_toast_stack(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    if app.toasts.is_empty() {
+        return div().into_any_element();
+    }
+    div()
+        .absolute()
+        .right(px(16.0))
+        .bottom(px(40.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(app.toasts.iter().cloned().map(|t| {
+            let tid = t.id;
+            let accent = match t.level {
+                state::ToastLevel::Success => theme::sys_green(),
+                state::ToastLevel::Warn => theme::sys_amber(),
+                state::ToastLevel::Error => theme::sys_red(),
+                state::ToastLevel::Info => theme::sys_blue(),
+            };
+            div()
+                .id(SharedString::from(format!("toast-{}", tid)))
+                .w(px(300.0))
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .border_l_4()
+                .border_color(accent)
+                .shadow_lg()
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_toast(tid);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(t.text),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("×"),
+                )
+        }))
+        .into_any_element()
+}
+
 fn render_modal_sheet(
     app: &NetPrismApp,
     modal: ActiveModal,
@@ -985,7 +1218,8 @@ fn render_modal_sheet(
         &'static str,
         ActiveModal,
     ) = match modal.clone() {
-        ActiveModal::AddRouteRule => {
+        ActiveModal::EditRouteRule(editing_id) => {
+            let is_edit = editing_id.is_some();
             let kind_hint = match app.new_rule_kind {
                 RuleKind::GeoSite => "示例：youtube、google、openai、github、telegram、netflix、category-ads-all、cn",
                 RuleKind::GeoIp => "示例：cn、private、us、jp",
@@ -994,9 +1228,11 @@ fn render_modal_sheet(
                 RuleKind::DomainKeyword => "示例：steamcontent、googlevideo",
                 RuleKind::IpCidr => "示例：192.168.0.0/16、10.0.0.0/8",
                 RuleKind::Port => "示例：22 或 22, 2222 或 6443",
+                RuleKind::ProcessName => "示例：curl,wget 或 Steam 或 Termius",
+                RuleKind::RuleSet => "示例：https://example.com/rules/custom.srs 或规则集 Tag",
             };
             (
-                "新增分流规则",
+                if is_edit { "编辑分流规则" } else { "新增分流规则" },
                 div()
                     .flex()
                     .flex_col()
@@ -1160,9 +1396,10 @@ fn render_modal_sheet(
                                 }),
                             )),
                     )
+                    .child(app.rule_note_input.clone())
                     .into_any_element(),
-                "添加规则",
-                ActiveModal::AddRouteRule,
+                if is_edit { "保存规则" } else { "添加规则" },
+                ActiveModal::EditRouteRule(editing_id),
             )
         }
         ActiveModal::EditRewriteRule(editing_id) => {
@@ -1336,12 +1573,23 @@ fn render_modal_sheet(
                             .child(div().flex_1().child(app.node_sni_input.clone()))
                             .child(div().flex_1().child(app.node_ws_path_input.clone())),
                     )
+                    .child(app.node_detour_input.clone())
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
+                            .child(button_subtle(
+                                "np-parse-clip",
+                                "从剪贴板解析 URI",
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.parse_node_from_clipboard(cx);
+                                    cx.notify();
+                                }),
+                            ))
                             .child(button_subtle(
                                 "np-toggle-tls",
                                 if app.node_edit_tls { "✓ 启用 TLS" } else { "关闭 TLS" },
@@ -1370,11 +1618,31 @@ fn render_modal_sheet(
                 ActiveModal::EditProxyNode(editing_id),
             )
         }
-        ActiveModal::AddPolicyGroup => {
-            use netprism_core::PolicyGroupKind;
+        ActiveModal::EditPolicyGroup(editing_id) => {
+            use netprism_core::{PolicyGroup, PolicyGroupKind};
+            let is_edit = editing_id.is_some();
             let cur_kind = app.grp_new_kind;
+            let inc_val = app.grp_include_input.read(cx).value().trim().to_string();
+            let exc_val = app.grp_exclude_input.read(cx).value().trim().to_string();
+            let preview_grp = PolicyGroup {
+                id: "preview".into(),
+                tag: "preview".into(),
+                kind: cur_kind,
+                members: Vec::new(),
+                selected: "DIRECT".into(),
+                test_url: String::new(),
+                include_filter: (!inc_val.is_empty()).then_some(inc_val),
+                exclude_filter: (!exc_val.is_empty()).then_some(exc_val),
+                interval_secs: 180,
+                tolerance_ms: 50,
+            };
+            let preview_count = preview_grp.resolve_members(&app.config.nodes).len();
             (
-                "新建策略组 (Policy Group)",
+                if is_edit {
+                    "编辑策略组 (Policy Group)"
+                } else {
+                    "新建策略组 (Policy Group)"
+                },
                 div()
                     .flex()
                     .flex_col()
@@ -1419,13 +1687,32 @@ fn render_modal_sheet(
                     .child(app.grp_members_input.clone())
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.grp_include_input.clone()))
+                            .child(div().flex_1().child(app.grp_exclude_input.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.grp_interval_input.clone()))
+                            .child(div().flex_1().child(app.grp_tolerance_input.clone())),
+                    )
+                    .child(
+                        div()
                             .text_xs()
-                            .text_color(theme::text_tertiary())
-                            .child("成员名留空时自动纳入当前全部可用节点。"),
+                            .text_color(theme::sys_teal())
+                            .child(format!(
+                                "正则实时预览：当前筛选命中 {} 个节点（成员留空且无筛选时自动纳入全部节点）",
+                                preview_count
+                            )),
                     )
                     .into_any_element(),
-                "创建策略组",
-                ActiveModal::AddPolicyGroup,
+                if is_edit { "保存策略组" } else { "创建策略组" },
+                ActiveModal::EditPolicyGroup(editing_id),
             )
         }
         ActiveModal::AddBreakpointRule => (
@@ -1617,14 +1904,18 @@ fn render_modal_sheet(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let should_close = match &modal_action {
-                                    ActiveModal::AddRouteRule => this.add_route_rule(cx),
+                                    ActiveModal::EditRouteRule(id) => {
+                                        this.save_route_rule(id.as_deref(), cx)
+                                    }
                                     ActiveModal::EditRewriteRule(id) => {
                                         this.save_rewrite_rule(id.as_deref(), cx)
                                     }
                                     ActiveModal::EditProxyNode(id) => {
                                         this.save_proxy_node(id.as_deref(), cx)
                                     }
-                                    ActiveModal::AddPolicyGroup => this.add_policy_group(cx),
+                                    ActiveModal::EditPolicyGroup(id) => {
+                                        this.save_policy_group(id.as_deref(), cx)
+                                    }
                                     ActiveModal::AddBreakpointRule => this.add_breakpoint_rule(cx),
                                     ActiveModal::AddModule => this.add_custom_module(cx),
                                     ActiveModal::ImportSgModule => {
@@ -1916,6 +2207,8 @@ fn render_context_menu(
                 let path_bp = ex.path.clone();
                 let ex_rep = ex.clone();
                 let ex_rw = ex.clone();
+                let ex_fetch = ex.clone();
+                let ex_py = ex.clone();
                 let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
                 let curl = netprism_mitm::format_curl(ex);
                 vec![
@@ -1925,6 +2218,20 @@ fn render_context_menu(
                         Box::new(move |app, cx| {
                             app.context_menu = None;
                             app.send_capture_to_repeater(&ex_rep, cx);
+                        }),
+                    ),
+                    (
+                        "cm-copy-fetch",
+                        "复制 JS Fetch 代码".into(),
+                        Box::new(move |app, cx| {
+                            app.copy_fetch_for_exchange(&ex_fetch, cx);
+                        }),
+                    ),
+                    (
+                        "cm-copy-py",
+                        "复制 Python requests 代码".into(),
+                        Box::new(move |app, cx| {
+                            app.copy_python_for_exchange(&ex_py, cx);
                         }),
                     ),
                     (

@@ -10,11 +10,12 @@ use crate::theme;
 use anyhow::Result;
 use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Window};
 use netprism_core::{
-    AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy, HostEntry, InboundMode,
-    PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode, ProxyNode, ProxyProtocol, RewriteRule,
-    RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler, SubscriptionSource, SurgeModule,
-    ThemePreset, UiFontStyle, default_sidebar_items, evaluate_route, export_surge_conf,
-    format_node_uri, normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
+    AccentColor, AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy,
+    HostEntry, InboundMode, PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode, ProxyNode,
+    ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler,
+    SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle, default_sidebar_items,
+    evaluate_route, export_surge_conf, format_node_uri, normalize_subscription_input,
+    parse_sgmodule, parse_subscription_bundle,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
@@ -24,11 +25,12 @@ use netprism_mitm::{
     DiffLine, DnsCaptureHandle, DnsLabReport, FetchedSubscription, LogHub, LogLevel,
     MitmServerConfig, MitmServerHandle, PacketRecord, PacketStore, PendingBreakpoint, PonteConfig,
     PonteHandle, PortForwardManager, PortForwardStatus, PortScanResult, RawSocketResult,
-    RepeaterRequest, RepeaterResponse, TlsInspectResult, build_synthetic_packet, compute_line_diff,
-    decode_transform, dissect_raw_packet, enrich_packet_attribution, export_har,
-    fetch_subscription_full, fetch_subscription_url, format_curl, inspect_tls_endpoint,
-    raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron, scan_tcp_ports,
-    send_repeater_request, start_dns_capture_server, start_mitm_server, start_ponte_server,
+    RepeaterRequest, RepeaterResponse, TlsInspectResult, apply_profile_override_script,
+    build_synthetic_packet, compute_line_diff, decode_transform, dissect_raw_packet,
+    enrich_packet_attribution, export_har, fetch_subscription_full, fetch_subscription_url,
+    format_curl, inspect_tls_endpoint, raw_socket_exchange, replay_exchange, run_dns_lab,
+    run_surge_js_cron, scan_tcp_ports, send_repeater_request, start_dns_capture_server,
+    start_mitm_server, start_ponte_server,
 };
 use netprism_platform::{
     ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp,
@@ -88,11 +90,48 @@ pub enum CaptureSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureInspectorTab {
     Summary,
+    ParamsCookies,
     ReqHeaders,
     RespHeaders,
     Body,
     WsFrames,
     Hex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivitySubTab {
+    Active,
+    History,
+    Analytics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSourceFilter {
+    All,
+    Custom,
+    Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub id: u64,
+    pub level: ToastLevel,
+    pub text: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosedConnection {
+    pub conn: ActiveConnection,
+    pub closed_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,10 +205,10 @@ pub enum ActivityProtoFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
-    AddRouteRule,
+    EditRouteRule(Option<String>),
     EditRewriteRule(Option<String>),
     EditProxyNode(Option<String>),
-    AddPolicyGroup,
+    EditPolicyGroup(Option<String>),
     AddBreakpointRule,
     AddModule,
     ImportSgModule,
@@ -312,6 +351,27 @@ pub struct NetPrismApp {
     pub exit_ip_slot: Arc<RwLock<Option<ExitIpInfo>>>,
     pub activity_sort: ActivitySortCol,
     pub activity_proto_filter: ActivityProtoFilter,
+    pub activity_sub_tab: ActivitySubTab,
+    pub closed_connections: std::collections::VecDeque<ClosedConnection>,
+    pub analytics_conn_bytes: HashMap<String, (u64, u64)>,
+    pub traffic_by_process: HashMap<String, (u64, u64, u64)>,
+    pub traffic_by_host: HashMap<String, (u64, u64, u64)>,
+    pub traffic_by_outbound: HashMap<String, (u64, u64, u64)>,
+    pub rule_hit_counts: HashMap<String, u64>,
+    pub toasts: Vec<ToastMessage>,
+    pub next_toast_id: u64,
+    pub cmd_palette_selected: usize,
+    pub rule_source_filter: RuleSourceFilter,
+    pub rule_note_input: Entity<TextField>,
+    pub node_detour_input: Entity<TextField>,
+    pub grp_include_input: Entity<TextField>,
+    pub grp_exclude_input: Entity<TextField>,
+    pub grp_interval_input: Entity<TextField>,
+    pub grp_tolerance_input: Entity<TextField>,
+    pub override_script_input: Entity<TextField>,
+    pub override_last_error: Option<String>,
+    pub capture_body_pretty: bool,
+    pub capture_body_search_input: Entity<TextField>,
     pub cron_last_instant: HashMap<String, Instant>,
     pub egress_socks_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub has_conn_baseline: bool,
@@ -808,8 +868,22 @@ impl NetPrismApp {
         let node_method_input = cx.new(|cx| TextField::new("加密方式 / Flow / 用户名", "", cx));
         let node_sni_input = cx.new(|cx| TextField::new("SNI (可选)", "", cx));
         let node_ws_path_input = cx.new(|cx| TextField::new("WS/gRPC Path (可选)", "", cx));
+        let node_detour_input = cx.new(|cx| TextField::new("前置中转节点 Tag (留空直连，用于代理链)", "", cx));
         let grp_name_input = cx.new(|cx| TextField::new("策略组名称，例如 Streaming", "", cx));
         let grp_members_input = cx.new(|cx| TextField::new("成员名逗号分隔，留空自动加入全部节点", "", cx));
+        let grp_include_input = cx.new(|cx| TextField::new("正则包含筛选 (可选，如 香港|HK)", "", cx));
+        let grp_exclude_input = cx.new(|cx| TextField::new("正则排除筛选 (可选，如 官网|剩余)", "", cx));
+        let grp_interval_input = cx.new(|cx| TextField::new("测速间隔秒", "180", cx));
+        let grp_tolerance_input = cx.new(|cx| TextField::new("容差 ms", "50", cx));
+        let rule_note_input = cx.new(|cx| TextField::new("规则备注 (可选)", "", cx));
+        let override_script_input = cx.new(|cx| {
+            TextField::new(
+                "function transform(config) { return config; }",
+                config.override_script.clone(),
+                cx,
+            )
+        });
+        let capture_body_search_input = cx.new(|cx| TextField::new("在 Body 中搜索关键词...", "", cx));
         let rw_del_hdr_input = cx.new(|cx| TextField::new("删除响应 Header (逗号分隔，如 X-Powered-By)", "", cx));
         let port_mixed_input = cx.new(|cx| TextField::new("Mixed", config.mixed_port.to_string(), cx));
         let port_mitm_input = cx.new(|cx| TextField::new("MITM", config.mitm.listen_port.to_string(), cx));
@@ -980,9 +1054,30 @@ impl NetPrismApp {
             node_method_input,
             node_sni_input,
             node_ws_path_input,
+            node_detour_input,
             grp_new_kind: PolicyGroupKind::Select,
             grp_name_input,
             grp_members_input,
+            grp_include_input,
+            grp_exclude_input,
+            grp_interval_input,
+            grp_tolerance_input,
+            rule_note_input,
+            override_script_input,
+            override_last_error: None,
+            capture_body_pretty: true,
+            capture_body_search_input,
+            activity_sub_tab: ActivitySubTab::Active,
+            closed_connections: std::collections::VecDeque::new(),
+            analytics_conn_bytes: HashMap::new(),
+            traffic_by_process: HashMap::new(),
+            traffic_by_host: HashMap::new(),
+            traffic_by_outbound: HashMap::new(),
+            rule_hit_counts: HashMap::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            cmd_palette_selected: 0,
+            rule_source_filter: RuleSourceFilter::All,
             rw_del_hdr_input,
             port_mixed_input,
             port_mitm_input,
@@ -1059,6 +1154,13 @@ impl NetPrismApp {
                 let keep_going = this.update(cx, |app, cx| {
                     let mut changed = false;
                     app.tick_counter = app.tick_counter.wrapping_add(1);
+
+                    // 0. Auto-expire floating toasts after 4 seconds.
+                    let before_toasts = app.toasts.len();
+                    app.toasts.retain(|t| t.created_at.elapsed().as_secs_f32() < 4.0);
+                    if app.toasts.len() != before_toasts {
+                        changed = true;
+                    }
 
                     // 1. Live capture auto-refresh + mirror MITM/SOCKS5/DNS entries into Wireshark PacketStore.
                     let cur_len = app.capture_store.read().map(|s| s.len()).unwrap_or(0);
@@ -1739,6 +1841,80 @@ impl NetPrismApp {
                         }
                         app.total_up_bytes = s.upload_total;
                         app.total_down_bytes = s.download_total;
+
+                        // Always update per-app/host/outbound analytics, rule hits & closed history.
+                        {
+                            let new_ids: std::collections::HashSet<&str> =
+                                s.connections.iter().map(|c| c.id.as_str()).collect();
+                            let closed_at = chrono::Local::now().format("%H:%M:%S").to_string();
+                            for old_c in app.active_connections.iter() {
+                                if !new_ids.contains(old_c.id.as_str()) {
+                                    app.closed_connections.push_front(ClosedConnection {
+                                        conn: old_c.clone(),
+                                        closed_at: closed_at.clone(),
+                                    });
+                                    while app.closed_connections.len() > 400 {
+                                        app.closed_connections.pop_back();
+                                    }
+                                    app.analytics_conn_bytes.remove(&old_c.id);
+                                }
+                            }
+                            for c in &s.connections {
+                                let prev = app.analytics_conn_bytes.get(&c.id).copied();
+                                let is_new = prev.is_none();
+                                let up_d = prev
+                                    .map(|(pu, _)| c.upload_bytes.saturating_sub(pu))
+                                    .unwrap_or(c.upload_bytes);
+                                let down_d = prev
+                                    .map(|(_, pd)| c.download_bytes.saturating_sub(pd))
+                                    .unwrap_or(c.download_bytes);
+                                app.analytics_conn_bytes
+                                    .insert(c.id.clone(), (c.upload_bytes, c.download_bytes));
+
+                                let proc_key = if c.process.trim().is_empty() {
+                                    "未知进程".to_string()
+                                } else {
+                                    c.process.clone()
+                                };
+                                let pe = app.traffic_by_process.entry(proc_key).or_insert((0, 0, 0));
+                                pe.0 = pe.0.saturating_add(up_d);
+                                pe.1 = pe.1.saturating_add(down_d);
+                                if is_new {
+                                    pe.2 = pe.2.saturating_add(1);
+                                }
+
+                                let host_key = if c.host.trim().is_empty() {
+                                    c.destination_ip.clone()
+                                } else {
+                                    c.host.clone()
+                                };
+                                if !host_key.is_empty() {
+                                    let he = app.traffic_by_host.entry(host_key).or_insert((0, 0, 0));
+                                    he.0 = he.0.saturating_add(up_d);
+                                    he.1 = he.1.saturating_add(down_d);
+                                    if is_new {
+                                        he.2 = he.2.saturating_add(1);
+                                    }
+                                }
+
+                                let out_key = c
+                                    .chains
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| "DIRECT".into());
+                                let oe = app.traffic_by_outbound.entry(out_key).or_insert((0, 0, 0));
+                                oe.0 = oe.0.saturating_add(up_d);
+                                oe.1 = oe.1.saturating_add(down_d);
+                                if is_new {
+                                    oe.2 = oe.2.saturating_add(1);
+                                }
+
+                                if is_new && !c.rule.trim().is_empty() {
+                                    let rkey = c.rule.trim().to_ascii_lowercase();
+                                    *app.rule_hit_counts.entry(rkey).or_insert(0) += 1;
+                                }
+                            }
+                        }
                         // Mirror live non-HTTP/TUN TCP & UDP connections into CaptureStore & Wireshark PacketStore.
                         if app.config.proxy_enabled && !s.connections.is_empty() {
                             if let Ok(mut st) = app.capture_store.write() {
@@ -1927,8 +2103,32 @@ impl NetPrismApp {
     }
 
     fn recompile_inner(&mut self, allow_hot_reload: bool) {
-        let val = SingBoxCompiler::compile(&self.config);
-        self.compiled_json = serde_json::to_string_pretty(&val).unwrap_or_default();
+        let mut val = SingBoxCompiler::compile(&self.config);
+        let base_json = serde_json::to_string_pretty(&val).unwrap_or_default();
+        if self.config.override_enabled && !self.config.override_script.trim().is_empty() {
+            match apply_profile_override_script(&base_json, &self.config.override_script) {
+                Ok(overridden) => {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&overridden) {
+                        val = parsed;
+                        self.compiled_json = overridden;
+                        self.override_last_error = None;
+                    } else {
+                        let msg = "覆写脚本输出不是有效 JSON".to_string();
+                        self.override_last_error = Some(msg.clone());
+                        self.compiled_json = base_json;
+                        self.push_toast(ToastLevel::Error, msg);
+                    }
+                }
+                Err(err) => {
+                    self.override_last_error = Some(err.clone());
+                    self.compiled_json = base_json;
+                    self.push_toast(ToastLevel::Error, format!("覆写脚本错误: {}", err));
+                }
+            }
+        } else {
+            self.override_last_error = None;
+            self.compiled_json = base_json;
+        }
 
         if let Ok(mut rc) = self.shared_route_config.write() {
             *rc = self.config.clone();
@@ -2072,6 +2272,7 @@ impl NetPrismApp {
             self.active_modal = None;
             self.show_profile_menu = false;
             self.context_menu = None;
+            self.cmd_palette_selected = 0;
             self.cmd_palette_input.update(cx, |tf, cx| tf.clear(cx));
             let fh = self.cmd_palette_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -2521,7 +2722,20 @@ impl NetPrismApp {
         self.context_menu = None;
         self.active_picker = None;
         let focus_target = match &modal {
-            ActiveModal::AddRouteRule => Some(self.rule_pattern_input.read(cx).focus_handle(cx)),
+            ActiveModal::EditRouteRule(None) => {
+                self.rule_pattern_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rule_note_input.update(cx, |tf, cx| tf.clear(cx));
+                Some(self.rule_pattern_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditRouteRule(Some(rid)) => {
+                if let Some(rr) = self.config.route_rules.iter().find(|r| r.id == *rid).cloned() {
+                    self.new_rule_kind = rr.kind;
+                    self.new_rule_target = rr.target_outbound;
+                    self.rule_pattern_input.update(cx, |tf, cx| tf.set_value(rr.pattern, cx));
+                    self.rule_note_input.update(cx, |tf, cx| tf.set_value(rr.note, cx));
+                }
+                Some(self.rule_pattern_input.read(cx).focus_handle(cx))
+            }
             ActiveModal::EditRewriteRule(None) => {
                 self.rw_name_input.update(cx, |tf, cx| tf.clear(cx));
                 self.rw_host_input.update(cx, |tf, cx| tf.clear(cx));
@@ -2548,6 +2762,7 @@ impl NetPrismApp {
                 self.node_method_input.update(cx, |tf, cx| tf.set_value("aes-256-gcm", cx));
                 self.node_sni_input.update(cx, |tf, cx| tf.clear(cx));
                 self.node_ws_path_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_detour_input.update(cx, |tf, cx| tf.clear(cx));
                 Some(self.node_tag_input.read(cx).focus_handle(cx))
             }
             ActiveModal::EditProxyNode(Some(nid)) => {
@@ -2562,13 +2777,30 @@ impl NetPrismApp {
                     self.node_method_input.update(cx, |tf, cx| tf.set_value(n.method_or_flow, cx));
                     self.node_sni_input.update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
                     self.node_ws_path_input.update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
+                    self.node_detour_input.update(cx, |tf, cx| tf.set_value(n.detour.unwrap_or_default(), cx));
                 }
                 Some(self.node_tag_input.read(cx).focus_handle(cx))
             }
-            ActiveModal::AddPolicyGroup => {
+            ActiveModal::EditPolicyGroup(None) => {
                 self.grp_new_kind = PolicyGroupKind::Select;
                 self.grp_name_input.update(cx, |tf, cx| tf.clear(cx));
                 self.grp_members_input.update(cx, |tf, cx| tf.clear(cx));
+                self.grp_include_input.update(cx, |tf, cx| tf.clear(cx));
+                self.grp_exclude_input.update(cx, |tf, cx| tf.clear(cx));
+                self.grp_interval_input.update(cx, |tf, cx| tf.set_value("180", cx));
+                self.grp_tolerance_input.update(cx, |tf, cx| tf.set_value("50", cx));
+                Some(self.grp_name_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditPolicyGroup(Some(gid)) => {
+                if let Some(g) = self.config.policy_groups.iter().find(|g| g.id == *gid).cloned() {
+                    self.grp_new_kind = g.kind;
+                    self.grp_name_input.update(cx, |tf, cx| tf.set_value(g.tag, cx));
+                    self.grp_members_input.update(cx, |tf, cx| tf.set_value(g.members.join(", "), cx));
+                    self.grp_include_input.update(cx, |tf, cx| tf.set_value(g.include_filter.unwrap_or_default(), cx));
+                    self.grp_exclude_input.update(cx, |tf, cx| tf.set_value(g.exclude_filter.unwrap_or_default(), cx));
+                    self.grp_interval_input.update(cx, |tf, cx| tf.set_value(g.interval_secs.to_string(), cx));
+                    self.grp_tolerance_input.update(cx, |tf, cx| tf.set_value(g.tolerance_ms.to_string(), cx));
+                }
                 Some(self.grp_name_input.read(cx).focus_handle(cx))
             }
             ActiveModal::AddBreakpointRule => Some(self.bp_path_input.read(cx).focus_handle(cx)),
@@ -2625,8 +2857,45 @@ impl NetPrismApp {
             self.config.ui.wallpaper_preset = preset.default_wallpaper().to_string();
         }
         self.sync_ui_theme();
-        self.status_banner = format!("已切换主题: {}", preset.label());
+        self.push_toast(ToastLevel::Info, format!("已切换主题: {}", preset.label()));
         self.recompile();
+    }
+
+    pub fn set_accent_color(&mut self, accent: AccentColor) {
+        self.config.ui.accent_color = accent;
+        self.sync_ui_theme();
+        self.push_toast(ToastLevel::Info, format!("已切换强调色: {}", accent.label()));
+        self.recompile();
+    }
+
+    pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {
+        let text = msg.into();
+        self.status_banner = text.clone();
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        self.toasts.push(ToastMessage {
+            id,
+            level,
+            text,
+            created_at: Instant::now(),
+        });
+        while self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.retain(|t| t.id != id);
+    }
+
+    pub fn reset_traffic_analytics(&mut self) {
+        self.traffic_by_process.clear();
+        self.traffic_by_host.clear();
+        self.traffic_by_outbound.clear();
+        self.rule_hit_counts.clear();
+        self.closed_connections.clear();
+        self.analytics_conn_bytes.clear();
+        self.push_toast(ToastLevel::Info, "已重置会话流量统计与历史连接");
     }
 
     pub fn set_wallpaper_preset(&mut self, preset: &str) {
@@ -2849,7 +3118,7 @@ impl NetPrismApp {
     pub fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.context_menu = None;
-        self.status_banner = format!("已复制{}到剪贴板", label);
+        self.push_toast(ToastLevel::Success, format!("已复制{}到剪贴板", label));
     }
 
     // ---- Multi-Profile ----
@@ -2879,6 +3148,7 @@ impl NetPrismApp {
         let p_egress = cfg.mitm.egress_socks_port.to_string();
         let p_clash = cfg.clash_api_port.to_string();
         let bypass_str = cfg.system_proxy_bypass.join(", ");
+        let override_str = cfg.override_script.clone();
 
         self.dns_local_input.update(cx, |tf, cx| tf.set_value(local_dns, cx));
         self.dns_remote_input.update(cx, |tf, cx| tf.set_value(remote_dns, cx));
@@ -2897,6 +3167,7 @@ impl NetPrismApp {
         self.port_egress_input.update(cx, |tf, cx| tf.set_value(p_egress, cx));
         self.port_clash_input.update(cx, |tf, cx| tf.set_value(p_clash, cx));
         self.sys_bypass_input.update(cx, |tf, cx| tf.set_value(bypass_str, cx));
+        self.override_script_input.update(cx, |tf, cx| tf.set_value(override_str, cx));
     }
 
     pub fn switch_profile(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -3889,12 +4160,150 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
             .or_else(|| entries.first().cloned());
         let Some(ex) = selected else {
-            self.status_banner = "没有可导出的抓包记录".into();
+            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
             return;
         };
         let curl = format_curl(&ex);
         cx.write_to_clipboard(ClipboardItem::new_string(curl));
-        self.status_banner = "已复制 cURL 命令到剪贴板".into();
+        self.push_toast(ToastLevel::Success, "已复制 cURL 命令到剪贴板");
+    }
+
+    pub fn copy_selected_fetch(&mut self, cx: &mut Context<Self>) {
+        let entries = self.captured_entries();
+        let selected = self
+            .selected_capture_id
+            .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
+            .or_else(|| entries.first().cloned());
+        let Some(ex) = selected else {
+            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
+            return;
+        };
+        self.copy_fetch_for_exchange(&ex, cx);
+    }
+
+    pub fn copy_fetch_for_exchange(&mut self, ex: &CapturedExchange, cx: &mut Context<Self>) {
+        let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
+        let mut hdr_map = serde_json::Map::new();
+        for (k, v) in &ex.req_headers {
+            let kl = k.to_ascii_lowercase();
+            if matches!(kl.as_str(), "host" | "content-length" | "connection" | "accept-encoding") {
+                continue;
+            }
+            hdr_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        let mut opts = serde_json::Map::new();
+        opts.insert("method".into(), serde_json::Value::String(ex.method.clone()));
+        opts.insert("headers".into(), serde_json::Value::Object(hdr_map));
+        if !ex.req_body_preview.trim().is_empty()
+            && !matches!(ex.method.as_str(), "GET" | "HEAD")
+        {
+            opts.insert(
+                "body".into(),
+                serde_json::Value::String(ex.req_body_preview.clone()),
+            );
+        }
+        let code = format!(
+            "fetch({}, {});",
+            serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string_pretty(&serde_json::Value::Object(opts))
+                .unwrap_or_else(|_| "{}".into())
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.context_menu = None;
+        self.push_toast(ToastLevel::Success, "已复制 JS Fetch 代码");
+    }
+
+    pub fn copy_selected_python(&mut self, cx: &mut Context<Self>) {
+        let entries = self.captured_entries();
+        let selected = self
+            .selected_capture_id
+            .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
+            .or_else(|| entries.first().cloned());
+        let Some(ex) = selected else {
+            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
+            return;
+        };
+        self.copy_python_for_exchange(&ex, cx);
+    }
+
+    pub fn copy_python_for_exchange(&mut self, ex: &CapturedExchange, cx: &mut Context<Self>) {
+        let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
+        let mut hdr_lines = Vec::new();
+        for (k, v) in &ex.req_headers {
+            let kl = k.to_ascii_lowercase();
+            if matches!(kl.as_str(), "host" | "content-length" | "connection" | "accept-encoding") {
+                continue;
+            }
+            hdr_lines.push(format!(
+                "    {}: {},",
+                serde_json::to_string(k).unwrap_or_default(),
+                serde_json::to_string(v).unwrap_or_default()
+            ));
+        }
+        let method = ex.method.to_ascii_lowercase();
+        let mut code = String::from("import requests\n\n");
+        code.push_str(&format!(
+            "url = {}\n",
+            serde_json::to_string(&url).unwrap_or_default()
+        ));
+        if hdr_lines.is_empty() {
+            code.push_str("headers = {}\n");
+        } else {
+            code.push_str("headers = {\n");
+            for line in hdr_lines {
+                code.push_str(&line);
+                code.push('\n');
+            }
+            code.push_str("}\n");
+        }
+        if !ex.req_body_preview.trim().is_empty()
+            && !matches!(ex.method.as_str(), "GET" | "HEAD")
+        {
+            code.push_str(&format!(
+                "data = {}\nresp = requests.{}(url, headers=headers, data=data)\n",
+                serde_json::to_string(&ex.req_body_preview).unwrap_or_default(),
+                method
+            ));
+        } else {
+            code.push_str(&format!(
+                "resp = requests.{}(url, headers=headers)\n",
+                method
+            ));
+        }
+        code.push_str("print(resp.status_code, resp.text)\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.context_menu = None;
+        self.push_toast(ToastLevel::Success, "已复制 Python requests 代码");
+    }
+
+    pub fn step_capture_selection(&mut self, delta: isize) {
+        match self.capture_sub_tab {
+            CaptureSubTab::Packets => {
+                let ids: Vec<u64> = self.packet_entries().iter().map(|p| p.id).collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let cur = self
+                    .selected_packet_id
+                    .and_then(|id| ids.iter().position(|x| *x == id))
+                    .unwrap_or(0) as isize;
+                let next = (cur + delta).clamp(0, ids.len() as isize - 1) as usize;
+                self.selected_packet_id = Some(ids[next]);
+            }
+            CaptureSubTab::Flows => {
+                let ids: Vec<u64> = self.captured_entries().iter().map(|e| e.id).collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let cur = self
+                    .selected_capture_id
+                    .and_then(|id| ids.iter().position(|x| *x == id))
+                    .unwrap_or(0) as isize;
+                let next = (cur + delta).clamp(0, ids.len() as isize - 1) as usize;
+                self.selected_capture_id = Some(ids[next]);
+            }
+            _ => {}
+        }
     }
 
     // ---- Policy Groups & Nodes ----
@@ -3904,7 +4313,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if let Some(group) = self.config.policy_groups.iter_mut().find(|g| g.id == group_id) {
             group.selected = member.to_string();
             group_tag = Some(group.tag.clone());
-            self.status_banner = format!("策略组 [{}] 已切换为 {}", group.tag, member);
+        }
+        if let Some(ref tag) = group_tag {
+            self.push_toast(
+                ToastLevel::Success,
+                format!("策略组 [{}] 已切换为 {}", tag, member),
+            );
         }
         if self.config.proxy_enabled {
             if let Some(tag) = group_tag {
@@ -4659,7 +5073,72 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if self.selected_app_rule_id.as_deref() == Some(rule_id) {
             self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
         }
-        self.status_banner = "已移除应用规则".into();
+        self.push_toast(ToastLevel::Info, "已移除应用规则");
+        self.recompile();
+    }
+
+    pub fn remove_extra_matcher(&mut self, rule_id: &str, idx: usize) {
+        if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
+            if idx < rule.extra_matchers.len() {
+                let removed = rule.extra_matchers.remove(idx);
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!("已移除子进程匹配: {}", removed.value()),
+                );
+                self.recompile();
+            }
+        }
+    }
+
+    pub fn bind_preset_app_suite(
+        &mut self,
+        name: &str,
+        main_proc: &str,
+        extras: &[&str],
+        outbound: &str,
+    ) {
+        if let Some(existing) = self
+            .config
+            .app_rules
+            .iter_mut()
+            .find(|r| r.display_name.eq_ignore_ascii_case(name))
+        {
+            existing.enabled = true;
+            existing.target_outbound = outbound.to_string();
+            self.push_toast(ToastLevel::Info, format!("已启用并更新应用套件: {}", name));
+            self.recompile();
+            return;
+        }
+        let target = if self
+            .config
+            .outbound_tags()
+            .iter()
+            .any(|t| t == outbound)
+        {
+            outbound.to_string()
+        } else {
+            self.config.default_outbound.clone()
+        };
+        let extra_matchers = extras
+            .iter()
+            .map(|p| AppMatcher::ProcessName((*p).to_string()))
+            .collect();
+        self.config.app_rules.insert(
+            0,
+            AppRule {
+                id: format!("app-{}", &Uuid::new_v4().to_string()[..8]),
+                display_name: name.to_string(),
+                matcher: AppMatcher::ProcessName(main_proc.to_string()),
+                extra_matchers,
+                target_outbound: target.clone(),
+                mitm_enabled: false,
+                enabled: true,
+            },
+        );
+        self.push_toast(
+            ToastLevel::Success,
+            format!("已添加应用套件 [{}] → {}", name, target),
+        );
         self.recompile();
     }
 
@@ -4676,31 +5155,92 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.rule_eval_result = Some(res);
     }
 
-    pub fn add_route_rule(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn save_route_rule(
+        &mut self,
+        editing_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let pattern = self.rule_pattern_input.read(cx).value().trim().to_string();
         if pattern.is_empty() {
-            self.status_banner = "请输入域名、IP 网段、端口号或 Geo 标签".into();
+            self.push_toast(ToastLevel::Warn, "请输入域名、IP 网段、端口号、进程名或规则集");
             return false;
         }
-        let rule = RouteRule {
-            id: Uuid::new_v4().to_string(),
-            kind: self.new_rule_kind,
-            pattern: pattern.clone(),
-            target_outbound: self.new_rule_target.clone(),
-            note: "用户自定义规则".into(),
-            enabled: true,
-            source_id: None,
+        let note_raw = self.rule_note_input.read(cx).value().trim().to_string();
+        let note = if note_raw.is_empty() {
+            "用户自定义规则".into()
+        } else {
+            note_raw
         };
-        self.config.route_rules.insert(0, rule);
+        if let Some(eid) = editing_id {
+            if let Some(rr) = self.config.route_rules.iter_mut().find(|r| r.id == eid) {
+                rr.kind = self.new_rule_kind;
+                rr.pattern = pattern.clone();
+                rr.target_outbound = self.new_rule_target.clone();
+                rr.note = note;
+                // Mark as user-owned so subscription refreshes preserve edits.
+                rr.source_id = None;
+            }
+            self.push_toast(
+                ToastLevel::Success,
+                format!(
+                    "已更新规则: {} {} → {}",
+                    self.new_rule_kind.badge(),
+                    pattern,
+                    self.new_rule_target
+                ),
+            );
+        } else {
+            let rule = RouteRule {
+                id: Uuid::new_v4().to_string(),
+                kind: self.new_rule_kind,
+                pattern: pattern.clone(),
+                target_outbound: self.new_rule_target.clone(),
+                note,
+                enabled: true,
+                source_id: None,
+            };
+            self.config.route_rules.insert(0, rule);
+            self.push_toast(
+                ToastLevel::Success,
+                format!(
+                    "已添加规则: {} {} → {}",
+                    self.new_rule_kind.badge(),
+                    pattern,
+                    self.new_rule_target
+                ),
+            );
+        }
         self.rule_pattern_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!(
-            "已添加规则: {} {} → {}",
-            self.new_rule_kind.badge(),
-            pattern,
-            self.new_rule_target
-        );
+        self.rule_note_input.update(cx, |tf, cx| tf.clear(cx));
         self.recompile();
         true
+    }
+
+    pub fn pin_route_rule_top(&mut self, id: &str) {
+        if let Some(idx) = self.config.route_rules.iter().position(|r| r.id == id) {
+            if idx > 0 {
+                let item = self.config.route_rules.remove(idx);
+                self.config.route_rules.insert(0, item);
+                self.push_toast(ToastLevel::Info, "已置顶该分流规则");
+                self.recompile();
+            }
+        }
+    }
+
+    pub fn deduplicate_route_rules(&mut self) {
+        let before = self.config.route_rules.len();
+        let mut seen = std::collections::HashSet::new();
+        self.config.route_rules.retain(|r| {
+            let key = (r.kind.badge(), r.pattern.trim().to_ascii_lowercase());
+            seen.insert(key)
+        });
+        let removed = before.saturating_sub(self.config.route_rules.len());
+        if removed > 0 {
+            self.push_toast(ToastLevel::Success, format!("已清理 {} 条重复规则", removed));
+            self.recompile();
+        } else {
+            self.push_toast(ToastLevel::Info, "当前没有重复规则");
+        }
     }
 
     pub fn add_preset_rule(&mut self, kind: RuleKind, pattern: &str, outbound: &str, note: &str) {
@@ -4869,6 +5409,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let method = self.node_method_input.read(cx).value().trim().to_string();
         let sni_raw = self.node_sni_input.read(cx).value().trim().to_string();
         let ws_raw = self.node_ws_path_input.read(cx).value().trim().to_string();
+        let detour_raw = self.node_detour_input.read(cx).value().trim().to_string();
         let node = ProxyNode {
             id: editing_id
                 .map(str::to_string)
@@ -4895,6 +5436,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             obfs_password: None,
             alter_id: 0,
             source_id: None,
+            detour: (!detour_raw.is_empty()).then_some(detour_raw),
         };
         if let Some(eid) = editing_id {
             if let Some(existing) = self.config.nodes.iter_mut().find(|n| n.id == eid) {
@@ -4913,7 +5455,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     }
                 }
             }
-            self.status_banner = format!("已更新节点: {}", tag);
+            self.push_toast(ToastLevel::Success, format!("已更新节点: {}", tag));
         } else {
             if let Some(g) = self.config.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
                 if !g.members.contains(&tag) {
@@ -4921,10 +5463,42 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 }
             }
             self.config.nodes.push(node);
-            self.status_banner = format!("已添加手动节点: {}", tag);
+            self.push_toast(ToastLevel::Success, format!("已添加手动节点: {}", tag));
         }
         self.recompile();
         true
+    }
+
+    pub fn parse_node_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            self.push_toast(ToastLevel::Warn, "剪贴板为空");
+            return;
+        };
+        let Ok(bundle) = parse_subscription_bundle(&text) else {
+            self.push_toast(ToastLevel::Error, "剪贴板中未识别到有效节点 URI");
+            return;
+        };
+        let Some(n) = bundle
+            .nodes
+            .into_iter()
+            .find(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block))
+        else {
+            self.push_toast(ToastLevel::Error, "剪贴板中未识别到有效节点 URI");
+            return;
+        };
+        self.node_edit_proto = n.protocol;
+        self.node_edit_tls = n.tls;
+        self.node_edit_skip_cert = n.skip_cert_verify;
+        let tag = n.tag.clone();
+        self.node_tag_input.update(cx, |tf, cx| tf.set_value(n.tag, cx));
+        self.node_server_input.update(cx, |tf, cx| tf.set_value(n.server, cx));
+        self.node_port_input.update(cx, |tf, cx| tf.set_value(n.port.to_string(), cx));
+        self.node_secret_input.update(cx, |tf, cx| tf.set_value(n.password_or_uuid, cx));
+        self.node_method_input.update(cx, |tf, cx| tf.set_value(n.method_or_flow, cx));
+        self.node_sni_input.update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
+        self.node_ws_path_input.update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
+        self.node_detour_input.update(cx, |tf, cx| tf.set_value(n.detour.unwrap_or_default(), cx));
+        self.push_toast(ToastLevel::Success, format!("已从剪贴板解析节点: {}", tag));
     }
 
     pub fn copy_node_uri(&mut self, node_id: &str, cx: &mut Context<Self>) {
@@ -4935,29 +5509,54 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
     }
 
-    pub fn add_policy_group(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn save_policy_group(
+        &mut self,
+        editing_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let name = self.grp_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.status_banner = "请输入策略组名称".into();
+            self.push_toast(ToastLevel::Warn, "请输入策略组名称");
             return false;
         }
-        if self.config.policy_groups.iter().any(|g| g.tag == name) {
-            self.status_banner = format!("策略组 [{}] 已存在", name);
+        if editing_id.is_none() && self.config.policy_groups.iter().any(|g| g.tag == name) {
+            self.push_toast(ToastLevel::Warn, format!("策略组 [{}] 已存在", name));
             return false;
         }
+        let inc_raw = self.grp_include_input.read(cx).value().trim().to_string();
+        let exc_raw = self.grp_exclude_input.read(cx).value().trim().to_string();
+        let interval_secs = self
+            .grp_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(180)
+            .clamp(30, 86400);
+        let tolerance_ms = self
+            .grp_tolerance_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(50);
         let raw_members = self.grp_members_input.read(cx).value().trim().to_string();
         let members: Vec<String> = if raw_members.is_empty() {
-            let mut all: Vec<String> = self
-                .config
-                .nodes
-                .iter()
-                .filter(|n| n.protocol != ProxyProtocol::Block)
-                .map(|n| n.tag.clone())
-                .collect();
-            if all.is_empty() {
-                all.push("DIRECT".into());
+            if !inc_raw.is_empty() {
+                Vec::new()
+            } else {
+                let mut all: Vec<String> = self
+                    .config
+                    .nodes
+                    .iter()
+                    .filter(|n| n.protocol != ProxyProtocol::Block)
+                    .map(|n| n.tag.clone())
+                    .collect();
+                if all.is_empty() {
+                    all.push("DIRECT".into());
+                }
+                all
             }
-            all
         } else {
             raw_members
                 .split(',')
@@ -4965,20 +5564,97 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 .filter(|s| !s.is_empty())
                 .collect()
         };
-        let selected = members[0].clone();
-        self.config.policy_groups.push(PolicyGroup {
-            id: format!("grp-{}", &Uuid::new_v4().to_string()[..8]),
-            tag: name.clone(),
-            kind: self.grp_new_kind,
-            members,
-            selected,
-            test_url: self.config.url_test_url.clone(),
-        });
+
+        if let Some(eid) = editing_id {
+            if let Some(existing) = self.config.policy_groups.iter_mut().find(|g| g.id == eid) {
+                let old_tag = existing.tag.clone();
+                existing.tag = name.clone();
+                existing.kind = self.grp_new_kind;
+                existing.members = members;
+                existing.include_filter = (!inc_raw.is_empty()).then_some(inc_raw);
+                existing.exclude_filter = (!exc_raw.is_empty()).then_some(exc_raw);
+                existing.interval_secs = interval_secs;
+                existing.tolerance_ms = tolerance_ms;
+                let resolved = existing.resolve_members(&self.config.nodes);
+                if !resolved.contains(&existing.selected) {
+                    existing.selected = resolved[0].clone();
+                }
+                if old_tag != name {
+                    for g in &mut self.config.policy_groups {
+                        for m in &mut g.members {
+                            if *m == old_tag {
+                                *m = name.clone();
+                            }
+                        }
+                        if g.selected == old_tag {
+                            g.selected = name.clone();
+                        }
+                    }
+                    if self.config.default_outbound == old_tag {
+                        self.config.default_outbound = name.clone();
+                    }
+                }
+            }
+            self.push_toast(ToastLevel::Success, format!("已更新策略组: {}", name));
+        } else {
+            let mut grp = PolicyGroup {
+                id: format!("grp-{}", &Uuid::new_v4().to_string()[..8]),
+                tag: name.clone(),
+                kind: self.grp_new_kind,
+                members,
+                selected: "DIRECT".into(),
+                test_url: self.config.url_test_url.clone(),
+                include_filter: (!inc_raw.is_empty()).then_some(inc_raw),
+                exclude_filter: (!exc_raw.is_empty()).then_some(exc_raw),
+                interval_secs,
+                tolerance_ms,
+            };
+            let resolved = grp.resolve_members(&self.config.nodes);
+            grp.selected = resolved[0].clone();
+            self.config.policy_groups.push(grp);
+            self.push_toast(ToastLevel::Success, format!("已创建策略组: {}", name));
+        }
         self.grp_name_input.update(cx, |tf, cx| tf.clear(cx));
         self.grp_members_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!("已创建策略组: {}", name);
+        self.grp_include_input.update(cx, |tf, cx| tf.clear(cx));
+        self.grp_exclude_input.update(cx, |tf, cx| tf.clear(cx));
         self.recompile();
         true
+    }
+
+    pub fn toggle_override_script(&mut self) {
+        self.config.override_enabled = !self.config.override_enabled;
+        let msg = if self.config.override_enabled {
+            "已启用配置覆写脚本 (Profile JS Override)"
+        } else {
+            "已禁用配置覆写脚本"
+        };
+        self.push_toast(ToastLevel::Info, msg);
+        self.recompile();
+    }
+
+    pub fn save_override_script(&mut self, cx: &Context<Self>) {
+        self.config.override_script = self.override_script_input.read(cx).value().to_string();
+        self.config.override_enabled = true;
+        self.recompile();
+        if self.override_last_error.is_none() {
+            self.push_toast(ToastLevel::Success, "覆写脚本已应用并重新编译 sing-box 配置");
+        }
+    }
+
+    pub fn apply_override_template(&mut self, tpl_id: &str, cx: &mut Context<Self>) {
+        let script = match tpl_id {
+            "quic" => r#"function transform(config) { config.route.rules.unshift({ network: "udp", port: [443], action: "reject" }); return config; }"#,
+            "debug" => r#"function transform(config) { config.log.level = "debug"; return config; }"#,
+            _ => r#"function transform(config) { config.dns.rules.unshift({ domain_suffix: ["internal", "local"], server: "dns-local" }); return config; }"#,
+        };
+        self.override_script_input.update(cx, |tf, cx| tf.set_value(script, cx));
+        self.config.override_script = script.to_string();
+        self.config.override_enabled = true;
+        self.recompile();
+        if self.override_last_error.is_none() {
+            self.push_toast(ToastLevel::Success, "已套用覆写模板并重新编译");
+        }
     }
 
     pub fn delete_policy_group(&mut self, group_id: &str) {

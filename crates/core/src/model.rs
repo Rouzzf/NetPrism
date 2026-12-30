@@ -135,6 +135,8 @@ pub struct ProxyNode {
     pub alter_id: u16,
     #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default)]
+    pub detour: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -167,6 +169,7 @@ impl ProxyNode {
             obfs_password: None,
             alter_id: 0,
             source_id: None,
+            detour: None,
         }
     }
 
@@ -195,6 +198,7 @@ impl ProxyNode {
             obfs_password: None,
             alter_id: 0,
             source_id: None,
+            detour: None,
         }
     }
 }
@@ -226,10 +230,102 @@ pub struct PolicyGroup {
     pub selected: String,
     #[serde(default = "default_test_url")]
     pub test_url: String,
+    #[serde(default)]
+    pub include_filter: Option<String>,
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    #[serde(default = "default_group_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_group_tolerance_ms")]
+    pub tolerance_ms: u32,
 }
 
 fn default_test_url() -> String {
     "https://www.gstatic.com/generate_204".into()
+}
+
+fn default_group_interval_secs() -> u64 {
+    180
+}
+
+fn default_group_tolerance_ms() -> u32 {
+    50
+}
+
+fn filter_matches(tag: &str, expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(re) = regex::RegexBuilder::new(trimmed)
+        .case_insensitive(true)
+        .build()
+    {
+        return re.is_match(tag);
+    }
+    let tag_lc = tag.to_ascii_lowercase();
+    trimmed
+        .split('|')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|kw| tag_lc.contains(&kw))
+}
+
+impl PolicyGroup {
+    /// Dynamically resolves policy group members by applying optional regex/keyword
+    /// `include_filter` and `exclude_filter` against non-builtin `all_nodes`.
+    pub fn resolve_members(&self, all_nodes: &[ProxyNode]) -> Vec<String> {
+        let inc = self
+            .include_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let exc = self
+            .exclude_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut resolved = Vec::new();
+        let mut push_unique = |t: String| {
+            if !resolved.iter().any(|x| x == &t) {
+                resolved.push(t);
+            }
+        };
+
+        if let Some(inc_pat) = inc {
+            for node in all_nodes {
+                if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+                    continue;
+                }
+                if filter_matches(&node.tag, inc_pat)
+                    && exc.map(|e| !filter_matches(&node.tag, e)).unwrap_or(true)
+                {
+                    push_unique(node.tag.clone());
+                }
+            }
+            for m in &self.members {
+                if matches!(m.as_str(), "DIRECT" | "BLOCK")
+                    || exc.map(|e| !filter_matches(m, e)).unwrap_or(true)
+                {
+                    push_unique(m.clone());
+                }
+            }
+        } else {
+            for m in &self.members {
+                if matches!(m.as_str(), "DIRECT" | "BLOCK")
+                    || exc.map(|e| !filter_matches(m, e)).unwrap_or(true)
+                {
+                    push_unique(m.clone());
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            resolved.push("DIRECT".into());
+        }
+        resolved
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -342,6 +438,8 @@ pub enum RuleKind {
     DomainKeyword,
     IpCidr,
     Port,
+    ProcessName,
+    RuleSet,
     GeoSite,
     GeoIp,
 }
@@ -354,6 +452,8 @@ impl RuleKind {
             RuleKind::DomainKeyword => "DOMAIN-KEYWORD",
             RuleKind::IpCidr => "IP-CIDR",
             RuleKind::Port => "PORT",
+            RuleKind::ProcessName => "PROCESS-NAME",
+            RuleKind::RuleSet => "RULE-SET",
             RuleKind::GeoSite => "GEOSITE",
             RuleKind::GeoIp => "GEOIP",
         }
@@ -366,6 +466,8 @@ impl RuleKind {
             RuleKind::DomainKeyword => "域名关键词",
             RuleKind::IpCidr => "IP 网段",
             RuleKind::Port => "目标端口",
+            RuleKind::ProcessName => "进程名",
+            RuleKind::RuleSet => "远程规则集",
             RuleKind::GeoSite => "GeoSite",
             RuleKind::GeoIp => "GeoIP",
         }
@@ -378,18 +480,22 @@ impl RuleKind {
             RuleKind::DomainKeyword => "domain_keyword",
             RuleKind::IpCidr => "ip_cidr",
             RuleKind::Port => "port",
+            RuleKind::ProcessName => "process_name",
+            RuleKind::RuleSet => "rule_set",
             RuleKind::GeoSite => "geosite",
             RuleKind::GeoIp => "geoip",
         }
     }
 
-    pub fn all() -> [RuleKind; 7] {
+    pub fn all() -> [RuleKind; 9] {
         [
             RuleKind::DomainSuffix,
             RuleKind::Domain,
             RuleKind::DomainKeyword,
             RuleKind::IpCidr,
             RuleKind::Port,
+            RuleKind::ProcessName,
+            RuleKind::RuleSet,
             RuleKind::GeoSite,
             RuleKind::GeoIp,
         ]
@@ -995,10 +1101,63 @@ pub fn default_tray_tiles() -> Vec<String> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    ThemeDefault,
+    ElectricBlue,
+    GeekCyan,
+    Emerald,
+    SakuraPink,
+    SunsetOrange,
+    Amethyst,
+}
+
+impl AccentColor {
+    pub fn all() -> [AccentColor; 7] {
+        [
+            AccentColor::ThemeDefault,
+            AccentColor::ElectricBlue,
+            AccentColor::GeekCyan,
+            AccentColor::Emerald,
+            AccentColor::SakuraPink,
+            AccentColor::SunsetOrange,
+            AccentColor::Amethyst,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AccentColor::ThemeDefault => "跟随主题",
+            AccentColor::ElectricBlue => "电光蓝",
+            AccentColor::GeekCyan => "极客青",
+            AccentColor::Emerald => "翡翠绿",
+            AccentColor::SakuraPink => "樱花粉",
+            AccentColor::SunsetOrange => "日落橙",
+            AccentColor::Amethyst => "紫水晶",
+        }
+    }
+
+    pub fn swatch_hex(&self) -> u32 {
+        match self {
+            AccentColor::ThemeDefault => 0x6b7280,
+            AccentColor::ElectricBlue => 0x0a84ff,
+            AccentColor::GeekCyan => 0x06b6d4,
+            AccentColor::Emerald => 0x10b981,
+            AccentColor::SakuraPink => 0xec4899,
+            AccentColor::SunsetOrange => 0xf97316,
+            AccentColor::Amethyst => 0x8b5cf6,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiConfig {
     #[serde(default)]
     pub theme_preset: ThemePreset,
+    #[serde(default)]
+    pub accent_color: AccentColor,
     #[serde(default = "default_wallpaper_preset")]
     pub wallpaper_preset: String,
     #[serde(default)]
@@ -1037,6 +1196,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme_preset: ThemePreset::SurgeCarbon,
+            accent_color: AccentColor::ThemeDefault,
             wallpaper_preset: default_wallpaper_preset(),
             custom_wallpaper_path: None,
             wallpaper_opacity: default_wallpaper_opacity(),
@@ -1100,6 +1260,10 @@ pub struct AppConfig {
     pub ponte_token: String,
     #[serde(default)]
     pub cron_scripts: Vec<CronScript>,
+    #[serde(default)]
+    pub override_enabled: bool,
+    #[serde(default)]
+    pub override_script: String,
 }
 
 fn default_ponte_port() -> u16 {
@@ -1150,6 +1314,10 @@ impl AppConfig {
                 ],
                 selected: "Auto-Fastest".into(),
                 test_url: default_test_url(),
+                include_filter: None,
+                exclude_filter: None,
+                interval_secs: default_group_interval_secs(),
+                tolerance_ms: default_group_tolerance_ms(),
             },
             PolicyGroup {
                 id: "grp-game".into(),
@@ -1162,6 +1330,10 @@ impl AppConfig {
                 ],
                 selected: "JP-Game-HY2".into(),
                 test_url: default_test_url(),
+                include_filter: None,
+                exclude_filter: None,
+                interval_secs: default_group_interval_secs(),
+                tolerance_ms: default_group_tolerance_ms(),
             },
             PolicyGroup {
                 id: "grp-auto".into(),
@@ -1174,6 +1346,10 @@ impl AppConfig {
                 ],
                 selected: "JP-Game-HY2".into(),
                 test_url: default_test_url(),
+                include_filter: None,
+                exclude_filter: None,
+                interval_secs: default_group_interval_secs(),
+                tolerance_ms: default_group_tolerance_ms(),
             },
         ]
     }
@@ -1281,6 +1457,7 @@ impl AppConfig {
                 obfs_password: None,
                 alter_id: 0,
                 source_id: None,
+                detour: None,
             },
             ProxyNode {
                 id: "node-sg-vless".into(),
@@ -1306,6 +1483,7 @@ impl AppConfig {
                 obfs_password: None,
                 alter_id: 0,
                 source_id: None,
+                detour: None,
             },
             ProxyNode {
                 id: "node-us-trojan".into(),
@@ -1331,6 +1509,7 @@ impl AppConfig {
                 obfs_password: None,
                 alter_id: 0,
                 source_id: None,
+                detour: None,
             },
             ProxyNode::direct(),
             ProxyNode::block(),
@@ -1465,6 +1644,8 @@ impl AppConfig {
                 last_run: String::new(),
                 last_output: String::new(),
             }],
+            override_enabled: false,
+            override_script: String::new(),
         }
     }
 
@@ -1800,6 +1981,10 @@ impl AppConfig {
                 members: vec!["DIRECT".into()],
                 selected: "DIRECT".into(),
                 test_url: default_test_url(),
+                include_filter: None,
+                exclude_filter: None,
+                interval_secs: default_group_interval_secs(),
+                tolerance_ms: default_group_tolerance_ms(),
             }],
             subscriptions: Vec::new(),
             rewrite_enabled: true,
@@ -1811,6 +1996,8 @@ impl AppConfig {
             ponte_port: default_ponte_port(),
             ponte_token: default_ponte_token(),
             cron_scripts: Vec::new(),
+            override_enabled: false,
+            override_script: String::new(),
         }
     }
 
@@ -1844,6 +2031,10 @@ impl AppConfig {
                 members: vec!["DIRECT".into()],
                 selected: "DIRECT".into(),
                 test_url: default_test_url(),
+                include_filter: None,
+                exclude_filter: None,
+                interval_secs: default_group_interval_secs(),
+                tolerance_ms: default_group_tolerance_ms(),
             }];
         }
         if config.dns.local_dns.is_empty() {
@@ -2176,6 +2367,8 @@ fn route_rule_hits(
                     _ => false,
                 }
         }
+        RuleKind::ProcessName => q_lower == p || q_lower.contains(p),
+        RuleKind::RuleSet => q_lower.contains(p),
         RuleKind::GeoIp => {
             q_lower == p
                 || (matches!(p, "private" | "lan")

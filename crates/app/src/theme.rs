@@ -1,8 +1,9 @@
 use gpui::{Rgba, rgb, rgba};
-use netprism_core::{ThemePreset, UiConfig, UiFontStyle};
+use netprism_core::{AccentColor, ProxyProtocol, ThemePreset, UiConfig, UiFontStyle};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static ACTIVE_PRESET: AtomicU8 = AtomicU8::new(0);
+static ACCENT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static FONT_STYLE: AtomicU8 = AtomicU8::new(0);
 static WALLPAPER_OPACITY: AtomicU8 = AtomicU8::new(42);
 static CARD_GLASS_OPACITY: AtomicU8 = AtomicU8::new(84);
@@ -35,6 +36,18 @@ pub fn set_light_theme(light: bool) {
 
 pub fn apply_ui_config(ui: &UiConfig, has_wallpaper: bool) {
     ACTIVE_PRESET.store(preset_to_u8(ui.theme_preset), Ordering::Relaxed);
+    ACCENT_OVERRIDE.store(
+        match ui.accent_color {
+            AccentColor::ThemeDefault => 0,
+            AccentColor::ElectricBlue => 1,
+            AccentColor::GeekCyan => 2,
+            AccentColor::Emerald => 3,
+            AccentColor::SakuraPink => 4,
+            AccentColor::SunsetOrange => 5,
+            AccentColor::Amethyst => 6,
+        },
+        Ordering::Relaxed,
+    );
     FONT_STYLE.store(
         match ui.font_style {
             UiFontStyle::System => 0,
@@ -348,30 +361,64 @@ pub fn text_tertiary() -> Rgba {
 
 /// High-contrast foreground color for text/icons rendered on top of `sys_blue()` accent fills.
 pub fn text_on_accent() -> Rgba {
-    match active_preset() {
-        ThemePreset::CyberMatrix => rgb(0x090d1a),
+    match ACCENT_OVERRIDE.load(Ordering::Relaxed) {
+        2 => rgb(0x062028),
+        0 => match active_preset() {
+            ThemePreset::CyberMatrix => rgb(0x090d1a),
+            _ => rgb(0xffffff),
+        },
         _ => rgb(0xffffff),
     }
 }
 
-// Expressive harmonious semantic colors tailored to each theme preset.
+// Expressive harmonious semantic colors tailored to each theme preset (plus optional accent override).
 pub fn sys_blue() -> Rgba {
-    match active_preset() {
-        ThemePreset::SurgeCarbon => rgb(0x0a84ff),
-        ThemePreset::SurgeLight => rgb(0x007aff),
-        ThemePreset::ComicPop => rgb(0x2563eb),
-        ThemePreset::SakuraAnime => rgb(0xec4899),
-        ThemePreset::CyberMatrix => rgb(0x00e5ff),
+    match ACCENT_OVERRIDE.load(Ordering::Relaxed) {
+        1 => rgb(0x0a84ff),
+        2 => rgb(0x06b6d4),
+        3 => rgb(0x10b981),
+        4 => rgb(0xec4899),
+        5 => rgb(0xf97316),
+        6 => rgb(0x8b5cf6),
+        _ => match active_preset() {
+            ThemePreset::SurgeCarbon => rgb(0x0a84ff),
+            ThemePreset::SurgeLight => rgb(0x007aff),
+            ThemePreset::ComicPop => rgb(0x2563eb),
+            ThemePreset::SakuraAnime => rgb(0xec4899),
+            ThemePreset::CyberMatrix => rgb(0x00e5ff),
+        },
     }
 }
 
 pub fn sys_blue_hover() -> Rgba {
-    match active_preset() {
-        ThemePreset::SurgeCarbon => rgb(0x2491ff),
-        ThemePreset::SurgeLight => rgb(0x0066d6),
-        ThemePreset::ComicPop => rgb(0x1d4ed8),
-        ThemePreset::SakuraAnime => rgb(0xdb2777),
-        ThemePreset::CyberMatrix => rgb(0x38ecff),
+    match ACCENT_OVERRIDE.load(Ordering::Relaxed) {
+        1 => rgb(0x2491ff),
+        2 => rgb(0x22d3ee),
+        3 => rgb(0x34d399),
+        4 => rgb(0xdb2777),
+        5 => rgb(0xea580c),
+        6 => rgb(0x7c3aed),
+        _ => match active_preset() {
+            ThemePreset::SurgeCarbon => rgb(0x2491ff),
+            ThemePreset::SurgeLight => rgb(0x0066d6),
+            ThemePreset::ComicPop => rgb(0x1d4ed8),
+            ThemePreset::SakuraAnime => rgb(0xdb2777),
+            ThemePreset::CyberMatrix => rgb(0x38ecff),
+        },
+    }
+}
+
+pub fn protocol_badge_colors(proto: ProxyProtocol) -> (Rgba, Rgba) {
+    match proto {
+        ProxyProtocol::Shadowsocks => (sys_green(), tint_green()),
+        ProxyProtocol::Trojan => (sys_indigo(), tint_indigo()),
+        ProxyProtocol::Vless => (sys_blue(), tint_blue()),
+        ProxyProtocol::Vmess => (sys_teal(), tint_teal()),
+        ProxyProtocol::Hysteria2 => (sys_amber(), tint_amber()),
+        ProxyProtocol::Tuic => (sys_teal(), tint_teal()),
+        ProxyProtocol::Direct => (sys_green(), tint_green()),
+        ProxyProtocol::Block => (sys_red(), tint_red()),
+        ProxyProtocol::Socks5 | ProxyProtocol::Http => (text_secondary(), bg_pill()),
     }
 }
 

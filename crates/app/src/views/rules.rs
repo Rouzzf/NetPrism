@@ -2,7 +2,7 @@ use crate::components::{
     button_danger_ghost, button_primary, button_subtle, inset_group, mono_font,
     outbound_selector_pill, pill_badge, toggle_switch,
 };
-use crate::state::{ActiveModal, NetPrismApp, PickerTarget};
+use crate::state::{ActiveModal, NetPrismApp, PickerTarget, RuleSourceFilter};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -18,11 +18,17 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .trim()
         .to_ascii_lowercase();
 
+    let src_filter = app.rule_source_filter;
     let filtered: Vec<_> = app
         .config
         .route_rules
         .iter()
         .enumerate()
+        .filter(|(_, r)| match src_filter {
+            RuleSourceFilter::All => true,
+            RuleSourceFilter::Custom => r.source_id.is_none(),
+            RuleSourceFilter::Subscription => r.source_id.is_some(),
+        })
         .filter(|(_, r)| {
             query.is_empty()
                 || r.pattern.to_ascii_lowercase().contains(&query)
@@ -173,7 +179,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                     }),
                 )),
         ))
-        // Clean toolbar: Search + "+ 新增规则" modal trigger
+        // Clean toolbar: Search + source filter + deduplicate + "+ 新增规则" modal trigger
         .child(
             div()
                 .flex()
@@ -181,11 +187,54 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().child(app.rule_search_input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .children(
+                            [
+                                ("rsf-all", "全部", RuleSourceFilter::All),
+                                ("rsf-cust", "自定义", RuleSourceFilter::Custom),
+                                ("rsf-sub", "订阅", RuleSourceFilter::Subscription),
+                            ]
+                            .into_iter()
+                            .map(|(id, lbl, f)| {
+                                let active = src_filter == f;
+                                div()
+                                    .id(id)
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if active { theme::sys_blue() } else { theme::bg_pill() })
+                                    .text_xs()
+                                    .text_color(if active {
+                                        theme::text_on_accent()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rule_source_filter = f;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                            }),
+                        ),
+                )
+                .child(button_subtle(
+                    "btn-dedup-rules",
+                    "清理重复",
+                    cx.listener(|this, _, _, cx| {
+                        this.deduplicate_route_rules();
+                        cx.notify();
+                    }),
+                ))
                 .child(button_primary(
                     "btn-open-add-rule-modal",
                     "+ 新增规则",
                     cx.listener(|this, _, window, cx| {
-                        this.open_modal(ActiveModal::AddRouteRule, window, cx);
+                        this.open_modal(ActiveModal::EditRouteRule(None), window, cx);
                         cx.notify();
                     }),
                 )),
@@ -209,9 +258,18 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         let (fg, bg) = rule_kind_colors(rr.kind);
                         let id_up = rr.id.clone();
                         let id_dn = rr.id.clone();
+                        let id_pin = rr.id.clone();
+                        let id_edit = rr.id.clone();
                         let id_pick = rr.id.clone();
                         let id_sw = rr.id.clone();
                         let id_del = rr.id.clone();
+                        let pat_lc = rr.pattern.to_ascii_lowercase();
+                        let hits: u64 = app
+                            .rule_hit_counts
+                            .iter()
+                            .filter(|(k, _)| k.contains(&pat_lc))
+                            .map(|(_, &v)| v)
+                            .sum();
 
                         div()
                             .px_3p5()
@@ -261,7 +319,14 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
                                             .child(rr.note),
-                                    ),
+                                    )
+                                    .children((hits > 0).then(|| {
+                                        pill_badge(
+                                            format!("{} 命中", hits),
+                                            theme::sys_green(),
+                                            theme::tint_green(),
+                                        )
+                                    })),
                             )
                             .child(
                                 div()
@@ -282,6 +347,22 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             cx.notify();
                                         }),
                                     ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("rr-pin-{}", rr.id)))
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .hover(|s| s.bg(theme::bg_pill()))
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pin_route_rule_top(&id_pin);
+                                                cx.notify();
+                                            }))
+                                            .child("顶"),
+                                    )
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("rr-up-{}", rr.id)))
@@ -314,6 +395,18 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             }))
                                             .child("↓"),
                                     )
+                                    .child(button_subtle(
+                                        SharedString::from(format!("rr-edit-{}", rr.id)),
+                                        "编辑",
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_modal(
+                                                ActiveModal::EditRouteRule(Some(id_edit.clone())),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
                                     .child(toggle_switch(
                                         SharedString::from(format!("rr-sw-{}", rr.id)),
                                         rr.enabled,
@@ -344,6 +437,8 @@ fn rule_kind_colors(kind: RuleKind) -> (gpui::Rgba, gpui::Rgba) {
         RuleKind::DomainKeyword => (theme::sys_indigo(), theme::tint_indigo()),
         RuleKind::IpCidr => (theme::sys_green(), theme::tint_green()),
         RuleKind::Port => (theme::sys_blue(), theme::tint_blue()),
+        RuleKind::ProcessName => (theme::sys_indigo(), theme::tint_indigo()),
+        RuleKind::RuleSet => (theme::sys_teal(), theme::tint_teal()),
         RuleKind::GeoSite => (theme::sys_amber(), theme::tint_amber()),
         RuleKind::GeoIp => (theme::sys_amber(), theme::tint_amber()),
     }

@@ -17,6 +17,122 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
         .flex()
         .flex_col()
         .gap_4()
+        // Profile JS Override Studio (Clash Verge-compatible JS transform pipeline)
+        .child(inset_group(
+            "配置覆写脚本 (Profile JS Override)",
+            Some("每次编译 sing-box JSON 时自动执行 transform(config) / main(config)（内嵌 boa_engine ES2023）".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(button_subtle(
+                                    "ovr-tpl-quic",
+                                    "模板: 屏蔽 QUIC",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_override_template("quic", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "ovr-tpl-dns",
+                                    "模板: 内网 DNS 直连",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_override_template("dns", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "ovr-tpl-dbg",
+                                    "模板: Debug 日志",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_override_template("debug", cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(if let Some(ref err) = app.override_last_error {
+                                    pill_badge(
+                                        format!("错误: {}", err.chars().take(28).collect::<String>()),
+                                        theme::sys_red(),
+                                        theme::tint_red(),
+                                    )
+                                    .into_any_element()
+                                } else if app.config.override_enabled
+                                    && !app.config.override_script.trim().is_empty()
+                                {
+                                    pill_badge(
+                                        "✓ 覆写已生效",
+                                        theme::sys_green(),
+                                        theme::tint_green(),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    pill_badge(
+                                        "未启用",
+                                        theme::text_tertiary(),
+                                        theme::bg_pill(),
+                                    )
+                                    .into_any_element()
+                                })
+                                .child(toggle_switch(
+                                    "sw-override-enabled",
+                                    app.config.override_enabled,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_override_script();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.override_script_input.clone()))
+                        .child(button_primary(
+                            "btn-save-override",
+                            "应用并编译",
+                            cx.listener(|this, _, _, cx| {
+                                this.save_override_script(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(app.override_last_error.as_ref().map(|err| {
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme::tint_red())
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(theme::sys_red())
+                        .child(err.clone())
+                })),
+        ))
         // Clean header bar with "+ 创建模块" modal button
         .child(
             div()

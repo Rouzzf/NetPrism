@@ -28,8 +28,9 @@ pub use toolkit::{
     run_dns_lab, scan_tcp_ports, send_repeater_request, sha256_hex,
 };
 pub use js_engine::{
-    JsOutcome, JsRequestInput, JsResponseInput, run_surge_js_cron, run_surge_js_request,
-    run_surge_js_request_with_kv, run_surge_js_response, run_surge_js_response_with_kv,
+    JsOutcome, JsRequestInput, JsResponseInput, apply_profile_override_script, run_surge_js_cron,
+    run_surge_js_request, run_surge_js_request_with_kv, run_surge_js_response,
+    run_surge_js_response_with_kv,
 };
 pub use logs::{LogEntry, LogHub, LogLevel};
 pub use ponte::{PonteConfig, PonteHandle, start_ponte_server};

@@ -14,8 +14,8 @@ use gpui::{
 use netprism_core::{InboundMode, ProxyMode};
 use std::time::Instant;
 
-const POPOVER_W: f32 = 364.0;
-const POPOVER_H: f32 = 576.0;
+const POPOVER_W: f32 = 372.0;
+const POPOVER_H: f32 = 620.0;
 
 #[derive(Default)]
 pub struct PopoverWindowSlot {
@@ -321,7 +321,13 @@ impl Render for TrayPopoverView {
         let show_policy = app_ref.config.ui.tray_show_policy;
         let tray_tiles = app_ref.config.ui.tray_tiles.clone();
         let wp_path = app_ref.active_wallpaper_path();
-        let groups: Vec<_> = app_ref.config.policy_groups.iter().take(2).cloned().collect();
+        let exit_ip = app_ref
+            .exit_ip_info
+            .as_ref()
+            .map(|i| i.proxy_ip.clone());
+        let profiles = app_ref.profile_store.profiles.clone();
+        let active_profile_id = app_ref.profile_store.active_id.clone();
+        let groups: Vec<_> = app_ref.config.policy_groups.clone();
         let latency_map: std::collections::HashMap<String, Option<u32>> = app_ref
             .config
             .nodes
@@ -486,6 +492,13 @@ impl Render for TrayPopoverView {
                                                     .text_color(theme::sys_blue())
                                                     .child(format!("↓ {}", down_rate)),
                                             )
+                                            .children(exit_ip.clone().map(|ip| {
+                                                pill_badge(
+                                                    format!("出口 {}", ip),
+                                                    theme::sys_teal(),
+                                                    theme::tint_teal(),
+                                                )
+                                            }))
                                             .child(
                                                 div()
                                                     .font_family(mono_font())
@@ -496,6 +509,35 @@ impl Render for TrayPopoverView {
                                             ),
                                     )
                                     .child(throughput_chart(samples, 50.0))
+                            }))
+                            // 2b. Quick Profile Switcher Pills (when >1 profile exists)
+                            .children((profiles.len() > 1).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(profiles.into_iter().map(|p| {
+                                        let is_act = p.id == active_profile_id;
+                                        let pid = p.id.clone();
+                                        let ae = app_ent.clone();
+                                        div()
+                                            .id(SharedString::from(format!("pop-prof-{}", p.id)))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(if is_act { theme::sys_blue() } else { theme::bg_pill() })
+                                            .text_xs()
+                                            .text_color(if is_act { theme::text_on_accent() } else { theme::text_secondary() })
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                ae.update(cx, |a, cx| {
+                                                    a.switch_profile(&pid, cx);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(p.name)
+                                    }))
                             }))
                             // 3. Customizable 2×2 Control Center Bento Grid
                             .child(div().flex().flex_col().gap_2().children(tile_rows))
@@ -514,9 +556,12 @@ impl Render for TrayPopoverView {
                                     .child(pop_mode_btn("pm-rule", "规则模式", ProxyMode::Rule, mode, app_ent.clone()))
                                     .child(pop_mode_btn("pm-global", "全局代理", ProxyMode::Global, mode, app_ent.clone())),
                             )
-                            // 5. Optional Inline Policy Switcher
+                            // 5. Optional Inline Policy Switcher (scrollable, all groups & up to 12 members)
                             .children(show_policy.then(|| {
                                 div()
+                                    .id("pop-policy-scroll")
+                                    .max_h(px(148.0))
+                                    .overflow_y_scroll()
                                     .p_2p5()
                                     .rounded_xl()
                                     .bg(theme::bg_group())
@@ -545,7 +590,7 @@ impl Render for TrayPopoverView {
                                                     .flex_row()
                                                     .flex_wrap()
                                                     .gap_1()
-                                                    .children(grp.members.into_iter().take(4).map(|m| {
+                                                    .children(grp.members.into_iter().take(12).map(|m| {
                                                         let is_active = m == sel;
                                                         let lat = latency_map.get(&m).copied().flatten();
                                                         let gid_c = gid.clone();

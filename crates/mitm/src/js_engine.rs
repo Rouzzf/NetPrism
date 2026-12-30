@@ -102,6 +102,49 @@ pub fn run_surge_js_cron(script: &str, kv_path: Option<&Path>) -> Result<JsOutco
     eval_surge_js("", script, kv_path)
 }
 
+/// Applies a Clash Verge-style JS profile override script (`function transform(config)`
+/// or `function main(config)`) onto a compiled sing-box JSON string via `boa_engine`.
+pub fn apply_profile_override_script(
+    compiled_json: &str,
+    script: &str,
+) -> std::result::Result<String, String> {
+    let mut context = Context::default();
+    context
+        .runtime_limits_mut()
+        .set_loop_iteration_limit(200_000);
+    context.runtime_limits_mut().set_recursion_limit(128);
+
+    let cfg_literal = serde_json::to_string(compiled_json).map_err(|e| e.to_string())?;
+    let wrapped = format!(
+        r#"(function() {{
+  let __cfg = JSON.parse({cfg_literal});
+  {script}
+  if (typeof transform === "function") {{
+    const __res = transform(__cfg);
+    if (__res && typeof __res === "object") {{ __cfg = __res; }}
+  }} else if (typeof main === "function") {{
+    const __res = main(__cfg);
+    if (__res && typeof __res === "object") {{ __cfg = __res; }}
+  }}
+  return JSON.stringify(__cfg, null, 2);
+}})()"#
+    );
+
+    let val = context
+        .eval(Source::from_bytes(wrapped.as_bytes()))
+        .map_err(|e| format!("JS 执行失败: {}", e))?;
+    let out = val
+        .as_string()
+        .map(|s| s.to_std_string_escaped())
+        .ok_or_else(|| "覆写脚本未返回有效的 JSON 对象".to_string())?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).map_err(|e| format!("覆写结果 JSON 解析失败: {}", e))?;
+    if !parsed.is_object() {
+        return Err("覆写脚本返回结果必须是 JSON 对象".into());
+    }
+    Ok(out)
+}
+
 fn load_kv(path: Option<&Path>) -> HashMap<String, String> {
     path.and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -344,5 +387,31 @@ mod tests {
         let out2 = run_surge_js_cron(script, Some(&kv_file)).unwrap();
         assert_eq!(out2.logs, vec!["count=2"]);
         let _ = std::fs::remove_file(&kv_file);
+    }
+
+    #[test]
+    fn applies_profile_override_script_and_reports_errors() {
+        let base = r#"{"log":{"level":"info"},"route":{"rules":[]}}"#;
+        let script = r#"
+            function transform(config) {
+                config.log.level = "debug";
+                config.route.rules.push({ domain_suffix: ["override.test"], outbound: "DIRECT" });
+                return config;
+            }
+        "#;
+        let out = apply_profile_override_script(base, script).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["log"]["level"], "debug");
+        assert_eq!(
+            parsed["route"]["rules"][0]["domain_suffix"][0],
+            "override.test"
+        );
+
+        let main_script = r#"function main(cfg) { cfg.log.level = "warn"; return cfg; }"#;
+        let out_main = apply_profile_override_script(base, main_script).unwrap();
+        assert!(out_main.contains("\"warn\""));
+
+        let err = apply_profile_override_script(base, "function transform(c) { syntax error !!!");
+        assert!(err.is_err());
     }
 }

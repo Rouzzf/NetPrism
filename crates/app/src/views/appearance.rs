@@ -8,7 +8,7 @@ use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
 };
-use netprism_core::{ThemePreset, UiFontStyle};
+use netprism_core::{AccentColor, ThemePreset, UiFontStyle};
 
 pub fn sidebar_item_label(key: &str) -> (&'static str, IconKind) {
     match key {
@@ -186,6 +186,62 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                         .text_color(theme::text_tertiary())
                                         .child(preset.subtitle()),
                                 ),
+                        )
+                })),
+        ))
+        // 1b. Accent Color Studio (independent of base theme!)
+        .child(inset_group(
+            "强调色工作室 (Accent Color)",
+            Some("自由组合任意主题与高亮主色，即时同步按钮、导航、波形图与策略选中态".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .children(AccentColor::all().into_iter().map(|acc| {
+                    let active = app.config.ui.accent_color == acc;
+                    div()
+                        .id(SharedString::from(format!("acc-{:?}", acc)))
+                        .px_3()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(if active { theme::tint_blue() } else { theme::bg_input() })
+                        .border_1()
+                        .border_color(if active {
+                            theme::sys_blue()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_accent_color(acc);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(rgb(acc.swatch_hex()))
+                                .border_1()
+                                .border_color(theme::border_hairline()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(theme::text_primary())
+                                .child(acc.label()),
                         )
                 })),
         ))

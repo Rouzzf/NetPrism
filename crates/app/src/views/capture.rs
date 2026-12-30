@@ -1058,6 +1058,14 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         if sort_asc { ord } else { ord.reverse() }
     });
 
+    let max_dur_ms = entries
+        .iter()
+        .take(500)
+        .map(|e| e.duration_ms)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
     let selected = app
         .selected_capture_id
         .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
@@ -1186,15 +1194,29 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                         .process_name
                                         .clone()
                                         .unwrap_or_else(|| "-".into());
+                                    let method_colors = |m: &str| match m {
+                                        "GET" => (theme::sys_blue(), theme::tint_blue()),
+                                        "POST" => (theme::sys_green(), theme::tint_green()),
+                                        "PUT" | "PATCH" => (theme::sys_amber(), theme::tint_amber()),
+                                        "DELETE" => (theme::sys_red(), theme::tint_red()),
+                                        _ => (theme::text_secondary(), theme::bg_pill()),
+                                    };
                                     let (proto_label, p_fg, p_bg) = match item.protocol {
-                                        CaptureProtocol::Http => ("HTTP", theme::sys_blue(), theme::tint_blue()),
-                                        CaptureProtocol::Https => (item.method.as_str(), theme::sys_blue(), theme::tint_blue()),
+                                        CaptureProtocol::Http => {
+                                            let (fg, bg) = method_colors(&item.method);
+                                            (item.method.as_str(), fg, bg)
+                                        }
+                                        CaptureProtocol::Https => {
+                                            let (fg, bg) = method_colors(&item.method);
+                                            (item.method.as_str(), fg, bg)
+                                        }
                                         CaptureProtocol::Http2 => ("H2", theme::sys_indigo(), theme::tint_indigo()),
                                         CaptureProtocol::WebSocket => ("WS", theme::sys_indigo(), theme::tint_indigo()),
                                         CaptureProtocol::Tcp => ("TCP", theme::sys_teal(), theme::tint_teal()),
                                         CaptureProtocol::Udp => ("UDP", theme::sys_green(), theme::tint_green()),
                                         CaptureProtocol::Dns => ("DNS", theme::sys_amber(), theme::tint_amber()),
                                     };
+                                    let dur_ratio = (item.duration_ms as f32 / max_dur_ms as f32).clamp(0.06, 1.0);
                                     let status_display = if item.status == 0
                                         && matches!(item.protocol, CaptureProtocol::Tcp | CaptureProtocol::Udp)
                                     {
@@ -1293,10 +1315,35 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                         )
                                         .child(
                                             div()
-                                                .w(px(46.0))
+                                                .w(px(50.0))
                                                 .flex_shrink_0()
-                                                .text_color(theme::text_tertiary())
-                                                .child(format!("{}ms", item.duration_ms)),
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_color(theme::text_tertiary())
+                                                        .child(format!("{}ms", item.duration_ms)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(theme::bg_input())
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(relative(dur_ratio))
+                                                                .h_full()
+                                                                .rounded_full()
+                                                                .bg(if item.duration_ms >= 500 {
+                                                                    theme::sys_amber()
+                                                                } else {
+                                                                    theme::sys_teal()
+                                                                }),
+                                                        ),
+                                                ),
                                         )
                                 }))
                                 .into_any_element()
@@ -1368,6 +1415,16 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             cx.listener(|this, _, _, cx| {
                                                 this.capture_inspector_tab =
                                                     CaptureInspectorTab::Summary;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-params",
+                                            "参数/Cookie",
+                                            ins_tab == CaptureInspectorTab::ParamsCookies,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::ParamsCookies;
                                                 cx.notify();
                                             }),
                                         ))
@@ -1454,6 +1511,22 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             "cURL",
                                             cx.listener(|this, _, _, cx| {
                                                 this.copy_selected_curl(cx);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            "btn-ins-fetch",
+                                            "Fetch",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.copy_selected_fetch(cx);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            "btn-ins-python",
+                                            "Python",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.copy_selected_python(cx);
                                                 cx.notify();
                                             }),
                                         )),
@@ -1580,6 +1653,10 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                         )),
                                                 )
                                                 .into_any_element(),
+                                            CaptureInspectorTab::ParamsCookies => {
+                                                render_params_cookies_pane(&item, cx)
+                                                    .into_any_element()
+                                            }
                                             CaptureInspectorTab::ReqHeaders => {
                                                 render_headers_list(&item.req_headers, cx)
                                                     .into_any_element()
@@ -1611,7 +1688,46 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                     }
                                                     CaptureBodyMode::RawHttp => raw_http,
                                                 };
-                                                let copy_active = active_text.clone();
+                                                let pretty_on = app.capture_body_pretty;
+                                                let display_text = if pretty_on
+                                                    && matches!(
+                                                        bmode,
+                                                        CaptureBodyMode::Response
+                                                            | CaptureBodyMode::Request
+                                                    ) {
+                                                    serde_json::from_str::<serde_json::Value>(
+                                                        active_text.trim(),
+                                                    )
+                                                    .ok()
+                                                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                                    .unwrap_or_else(|| active_text.clone())
+                                                } else {
+                                                    active_text.clone()
+                                                };
+                                                let bq = app
+                                                    .capture_body_search_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_ascii_lowercase();
+                                                let (final_text, hit_cnt) = if bq.is_empty() {
+                                                    (display_text.clone(), 0usize)
+                                                } else {
+                                                    let matched: Vec<&str> = display_text
+                                                        .lines()
+                                                        .filter(|l| l.to_ascii_lowercase().contains(&bq))
+                                                        .collect();
+                                                    let c = matched.len();
+                                                    (
+                                                        if c == 0 {
+                                                            format!("未找到匹配「{}」的行", bq)
+                                                        } else {
+                                                            matched.join("\n")
+                                                        },
+                                                        c,
+                                                    )
+                                                };
+                                                let copy_active = display_text.clone();
                                                 let _ = body_copy2;
                                                 div()
                                                     .p_3p5()
@@ -1622,6 +1738,7 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                         div()
                                                             .flex()
                                                             .flex_row()
+                                                            .flex_wrap()
                                                             .items_center()
                                                             .justify_between()
                                                             .gap_2()
@@ -1666,21 +1783,68 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                                         }),
                                                                     )),
                                                             )
-                                                            .child(button_subtle(
-                                                                "btn-body-copy-all",
-                                                                "复制内容",
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    this.copy_text(
-                                                                        copy_active.clone(),
-                                                                        "报文内容",
-                                                                        cx,
-                                                                    );
-                                                                    cx.notify();
-                                                                }),
-                                                            )),
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(button_subtle(
+                                                                        "btn-body-pretty",
+                                                                        if pretty_on {
+                                                                            "✓ 美化 JSON"
+                                                                        } else {
+                                                                            "原始文本"
+                                                                        },
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_pretty =
+                                                                                !this.capture_body_pretty;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(button_subtle(
+                                                                        "btn-body-copy-all",
+                                                                        "复制内容",
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.copy_text(
+                                                                                copy_active.clone(),
+                                                                                "报文内容",
+                                                                                cx,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .child(app.capture_body_search_input.clone()),
+                                                            )
+                                                            .children((!bq.is_empty()).then(|| {
+                                                                pill_badge(
+                                                                    format!("{} 行命中", hit_cnt),
+                                                                    if hit_cnt > 0 {
+                                                                        theme::sys_green()
+                                                                    } else {
+                                                                        theme::sys_amber()
+                                                                    },
+                                                                    if hit_cnt > 0 {
+                                                                        theme::tint_green()
+                                                                    } else {
+                                                                        theme::tint_amber()
+                                                                    },
+                                                                )
+                                                            })),
                                                     )
                                                     .child(render_highlighted_body(
-                                                        &active_text,
+                                                        &final_text,
                                                         cx,
                                                     ))
                                                     .into_any_element()
@@ -2754,6 +2918,96 @@ fn push_json_value_token(tokens: &mut Vec<(String, gpui::Rgba)>, val: &str) {
     if comma {
         tokens.push((",".to_string(), theme::text_tertiary()));
     }
+}
+
+fn render_params_cookies_pane(
+    item: &netprism_mitm::CapturedExchange,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let query_pairs: Vec<(String, String)> = item
+        .path
+        .split_once('?')
+        .map(|(_, qs)| {
+            let clean = qs.split('#').next().unwrap_or(qs);
+            url::form_urlencoded::parse(clean.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut req_cookies = Vec::new();
+    for (k, v) in &item.req_headers {
+        if k.eq_ignore_ascii_case("cookie") {
+            for part in v.split(';') {
+                let p = part.trim();
+                if let Some((ck, cv)) = p.split_once('=') {
+                    req_cookies.push((ck.trim().to_string(), cv.trim().to_string()));
+                }
+            }
+        }
+    }
+
+    let set_cookies: Vec<(String, String)> = item
+        .resp_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| {
+            let first = v.split(';').next().unwrap_or(v).trim();
+            if let Some((ck, _)) = first.split_once('=') {
+                (ck.trim().to_string(), v.clone())
+            } else {
+                ("Set-Cookie".into(), v.clone())
+            }
+        })
+        .collect();
+
+    div()
+        .p_3p5()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(inset_group(
+            format!("URL Query 参数 ({})", query_pairs.len()),
+            Some("点击任意行复制值".into()),
+            if query_pairs.is_empty() {
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("无 URL 查询参数")
+                    .into_any_element()
+            } else {
+                render_headers_list(&query_pairs, cx).into_any_element()
+            },
+        ))
+        .child(inset_group(
+            format!("请求 Cookies ({})", req_cookies.len()),
+            None,
+            if req_cookies.is_empty() {
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("无请求 Cookie")
+                    .into_any_element()
+            } else {
+                render_headers_list(&req_cookies, cx).into_any_element()
+            },
+        ))
+        .child(inset_group(
+            format!("响应 Set-Cookie ({})", set_cookies.len()),
+            None,
+            if set_cookies.is_empty() {
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("无 Set-Cookie 响应头")
+                    .into_any_element()
+            } else {
+                render_headers_list(&set_cookies, cx).into_any_element()
+            },
+        ))
 }
 
 fn render_headers_list(

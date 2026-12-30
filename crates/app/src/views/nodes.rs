@@ -100,7 +100,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             "btn-add-policy-group",
                             "+ 策略组",
                             cx.listener(|this, _, window, cx| {
-                                this.open_modal(ActiveModal::AddPolicyGroup, window, cx);
+                                this.open_modal(ActiveModal::EditPolicyGroup(None), window, cx);
                                 cx.notify();
                             }),
                         ))
@@ -457,7 +457,14 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                     let gid_fold = group.id.clone();
                     let gid_test = group.id.clone();
                     let gid_best = group.id.clone();
+                    let gid_edit = group.id.clone();
                     let gid_del = group.id.clone();
+                    let has_filter = group
+                        .include_filter
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    let inc_badge = group.include_filter.clone().unwrap_or_default();
                     let is_collapsed = collapsed_groups.contains(&group.id);
                     let is_default_grp = group.tag == default_tag;
                     let is_auto_grp =
@@ -546,6 +553,13 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             theme::sys_teal(),
                                             theme::tint_teal(),
                                         ))
+                                        .children(has_filter.then(|| {
+                                            pill_badge(
+                                                format!("筛选: {}", inc_badge),
+                                                theme::sys_indigo(),
+                                                theme::tint_indigo(),
+                                            )
+                                        }))
                                         .child(pill_badge(
                                             if is_auto_grp {
                                                 format!(
@@ -579,6 +593,18 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             "选最快",
                                             cx.listener(move |this, _, _, cx| {
                                                 this.auto_select_fastest_in_group(&gid_best);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            SharedString::from(format!("grp-edit-{}", group.id)),
+                                            "编辑",
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_modal(
+                                                    ActiveModal::EditPolicyGroup(Some(gid_edit.clone())),
+                                                    window,
+                                                    cx,
+                                                );
                                                 cx.notify();
                                             }),
                                         ))
@@ -813,9 +839,16 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                         .gap_1()
                                                         .child(pill_badge(
                                                             node.protocol.short_label(),
-                                                            theme::sys_blue(),
-                                                            theme::tint_blue(),
+                                                            theme::protocol_badge_colors(node.protocol).0,
+                                                            theme::protocol_badge_colors(node.protocol).1,
                                                         ))
+                                                        .children(node.detour.as_deref().filter(|s| !s.is_empty()).map(|d| {
+                                                            pill_badge(
+                                                                format!("⛓ {}", d),
+                                                                theme::sys_amber(),
+                                                                theme::tint_amber(),
+                                                            )
+                                                        }))
                                                         .children(node.network.as_deref().map(|net| {
                                                             pill_badge(
                                                                 net.to_ascii_uppercase(),
@@ -894,6 +927,25 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                         .into_any_element()
                                                 }),
                                         )
+                                        .children((!is_builtin).then(|| {
+                                            let bar_ratio = match node.latency_ms {
+                                                Some(ms) => (ms as f32 / 350.0).clamp(0.08, 1.0),
+                                                None => 0.0,
+                                            };
+                                            div()
+                                                .w_full()
+                                                .h(px(3.0))
+                                                .rounded_full()
+                                                .bg(theme::bg_input())
+                                                .overflow_hidden()
+                                                .children((bar_ratio > 0.0).then(|| {
+                                                    div()
+                                                        .w(relative(bar_ratio))
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .bg(lat_color)
+                                                }))
+                                        }))
                                 }))
                                 .children(
                                     (row_chunk.len()..3)

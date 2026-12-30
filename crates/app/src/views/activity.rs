@@ -1,50 +1,23 @@
 use crate::charts::throughput_chart;
 use crate::clash_api::{format_bytes, format_rate};
 use crate::components::{button_danger_ghost, button_subtle, inset_group, mono_font, pill_badge};
-use crate::state::{ActivityProtoFilter, ActivitySortCol, ContextMenuTarget, NetPrismApp};
+use crate::state::{
+    ActivityProtoFilter, ActivitySortCol, ActivitySubTab, ContextMenuTarget, NetPrismApp,
+};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let sub_tab = app.activity_sub_tab;
     let query = app
         .activity_filter_input
         .read(cx)
         .value()
         .trim()
         .to_ascii_lowercase();
-
-    let proto_filter = app.activity_proto_filter;
-    let sort_col = app.activity_sort;
-    let mut conns: Vec<_> = app
-        .active_connections
-        .iter()
-        .filter(|c| match proto_filter {
-            ActivityProtoFilter::All => true,
-            ActivityProtoFilter::Tcp => c.network.eq_ignore_ascii_case("TCP"),
-            ActivityProtoFilter::Udp => c.network.eq_ignore_ascii_case("UDP"),
-        })
-        .filter(|c| {
-            query.is_empty()
-                || c.process.to_ascii_lowercase().contains(&query)
-                || c.host.to_ascii_lowercase().contains(&query)
-                || c.rule.to_ascii_lowercase().contains(&query)
-                || c.chains
-                    .iter()
-                    .any(|ch| ch.to_ascii_lowercase().contains(&query))
-        })
-        .cloned()
-        .collect();
-    conns.sort_by(|a, b| match sort_col {
-        ActivitySortCol::BytesDesc => (b.upload_bytes + b.download_bytes)
-            .cmp(&(a.upload_bytes + a.download_bytes)),
-        ActivitySortCol::UpDesc => b.upload_bytes.cmp(&a.upload_bytes),
-        ActivitySortCol::DownDesc => b.download_bytes.cmp(&a.download_bytes),
-        ActivitySortCol::HostAsc => a.host.cmp(&b.host),
-        ActivitySortCol::ProcessAsc => a.process.cmp(&b.process),
-    });
 
     div()
         .flex()
@@ -77,7 +50,152 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .p_3()
                 .child(throughput_chart(app.traffic_history.snapshot(), 86.0)),
         ))
-        // Search & disconnect all bar
+        // Sub-tab switcher: Active / History / Analytics
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .p(px(3.0))
+                        .rounded_lg()
+                        .bg(theme::bg_segmented_track())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(act_seg_btn(
+                            "act-tab-active",
+                            format!("活跃连接 ({})", app.active_connections.len()),
+                            sub_tab == ActivitySubTab::Active,
+                            cx.listener(|this, _, _, cx| {
+                                this.activity_sub_tab = ActivitySubTab::Active;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(act_seg_btn(
+                            "act-tab-history",
+                            format!("历史连接 ({})", app.closed_connections.len()),
+                            sub_tab == ActivitySubTab::History,
+                            cx.listener(|this, _, _, cx| {
+                                this.activity_sub_tab = ActivitySubTab::History;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(act_seg_btn(
+                            "act-tab-analytics",
+                            "流量排行".into(),
+                            sub_tab == ActivitySubTab::Analytics,
+                            cx.listener(|this, _, _, cx| {
+                                this.activity_sub_tab = ActivitySubTab::Analytics;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(if sub_tab == ActivitySubTab::Analytics {
+                    button_subtle(
+                        "btn-act-reset-stats",
+                        "重置统计",
+                        cx.listener(|this, _, _, cx| {
+                            this.reset_traffic_analytics();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                } else {
+                    button_subtle(
+                        "btn-act-kill-all",
+                        "全部断开",
+                        cx.listener(|this, _, _, cx| {
+                            this.kill_all_connections();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                }),
+        )
+        .child(match sub_tab {
+            ActivitySubTab::Active => render_active_pane(app, &query, cx).into_any_element(),
+            ActivitySubTab::History => render_history_pane(app, &query, cx).into_any_element(),
+            ActivitySubTab::Analytics => render_analytics_pane(app).into_any_element(),
+        })
+}
+
+fn act_seg_btn(
+    id: &'static str,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme::bg_segmented_active()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn render_active_pane(
+    app: &NetPrismApp,
+    query: &str,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let proto_filter = app.activity_proto_filter;
+    let sort_col = app.activity_sort;
+    let mut conns: Vec<_> = app
+        .active_connections
+        .iter()
+        .filter(|c| match proto_filter {
+            ActivityProtoFilter::All => true,
+            ActivityProtoFilter::Tcp => c.network.eq_ignore_ascii_case("TCP"),
+            ActivityProtoFilter::Udp => c.network.eq_ignore_ascii_case("UDP"),
+        })
+        .filter(|c| {
+            query.is_empty()
+                || c.process.to_ascii_lowercase().contains(query)
+                || c.host.to_ascii_lowercase().contains(query)
+                || c.rule.to_ascii_lowercase().contains(query)
+                || c.chains
+                    .iter()
+                    .any(|ch| ch.to_ascii_lowercase().contains(query))
+        })
+        .cloned()
+        .collect();
+    conns.sort_by(|a, b| match sort_col {
+        ActivitySortCol::BytesDesc => (b.upload_bytes + b.download_bytes)
+            .cmp(&(a.upload_bytes + a.download_bytes)),
+        ActivitySortCol::UpDesc => b.upload_bytes.cmp(&a.upload_bytes),
+        ActivitySortCol::DownDesc => b.download_bytes.cmp(&a.download_bytes),
+        ActivitySortCol::HostAsc => a.host.cmp(&b.host),
+        ActivitySortCol::ProcessAsc => a.process.cmp(&b.process),
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
         .child(
             div()
                 .flex()
@@ -119,15 +237,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     .child(lbl)
                             }),
                         ),
-                )
-                .child(button_subtle(
-                    "btn-act-kill-all",
-                    "全部断开",
-                    cx.listener(|this, _, _, cx| {
-                        this.kill_all_connections();
-                        cx.notify();
-                    }),
-                )),
+                ),
         )
         // Surge-style active connections table with right-click context menu
         .child(inset_group(
@@ -347,6 +457,243 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .into_any_element()
                 }),
         ))
+}
+
+fn render_history_pane(
+    app: &NetPrismApp,
+    query: &str,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let items: Vec<_> = app
+        .closed_connections
+        .iter()
+        .filter(|cc| {
+            query.is_empty()
+                || cc.conn.process.to_ascii_lowercase().contains(query)
+                || cc.conn.host.to_ascii_lowercase().contains(query)
+                || cc.conn.rule.to_ascii_lowercase().contains(query)
+        })
+        .take(250)
+        .cloned()
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(app.activity_filter_input.clone())
+        .child(inset_group(
+            format!("已关闭的历史连接 ({})", items.len()),
+            Some("最多保留最近 400 条 · 右键可快捷添加分流规则".into()),
+            if items.is_empty() {
+                div()
+                    .p_6()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("暂无历史连接记录，代理运行并有连接结束时自动归档至此。")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("activity-history-scroll")
+                    .max_h(px(460.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(items.into_iter().enumerate().map(|(i, cc)| {
+                        let c = cc.conn;
+                        let c_ctx = c.clone();
+                        let chain = if c.chains.is_empty() {
+                            "-".into()
+                        } else {
+                            c.chains.join(" → ")
+                        };
+                        div()
+                            .id(SharedString::from(format!("hist-conn-{}-{}", c.id, i)))
+                            .px_3p5()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(if i == 0 {
+                                theme::bg_group()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        ContextMenuTarget::ActiveConn(c_ctx.clone()),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(64.0))
+                                    .font_family(mono_font())
+                                    .text_color(theme::text_tertiary())
+                                    .child(cc.closed_at),
+                            )
+                            .child(
+                                div()
+                                    .w(px(120.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(c.process),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .text_color(theme::text_primary())
+                                    .child(format!("{}:{}", c.host, c.port)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(140.0))
+                                    .truncate()
+                                    .text_color(theme::sys_teal())
+                                    .child(chain),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .font_family(mono_font())
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "↑{} ↓{}",
+                                        format_bytes(c.upload_bytes),
+                                        format_bytes(c.download_bytes)
+                                    )),
+                            )
+                    }))
+                    .into_any_element()
+            },
+        ))
+}
+
+fn render_analytics_pane(app: &NetPrismApp) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_4()
+                .child(div().flex_1().child(render_rank_card(
+                    "Top 应用 / 进程流量",
+                    &app.traffic_by_process,
+                    theme::sys_blue(),
+                )))
+                .child(div().flex_1().child(render_rank_card(
+                    "Top 出站策略 / 节点",
+                    &app.traffic_by_outbound,
+                    theme::sys_green(),
+                ))),
+        )
+        .child(render_rank_card(
+            "Top 目标域名流量",
+            &app.traffic_by_host,
+            theme::sys_indigo(),
+        ))
+}
+
+fn render_rank_card(
+    title: &'static str,
+    map: &std::collections::HashMap<String, (u64, u64, u64)>,
+    accent: gpui::Rgba,
+) -> impl IntoElement {
+    let mut rows: Vec<(String, u64, u64, u64)> = map
+        .iter()
+        .map(|(k, &(u, d, cnt))| (k.clone(), u, d, cnt))
+        .collect();
+    rows.sort_by_key(|(_, u, d, _)| std::cmp::Reverse(u + d));
+    rows.truncate(12);
+    let max_bytes = rows
+        .first()
+        .map(|(_, u, d, _)| (u + d).max(1))
+        .unwrap_or(1);
+
+    inset_group(
+        title,
+        Some(format!("{} 项统计", map.len()).into()),
+        if rows.is_empty() {
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(theme::text_tertiary())
+                .child("暂无统计数据，代理产生流量后自动实时汇总。")
+                .into_any_element()
+        } else {
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .children(rows.into_iter().map(|(name, up, down, cnt)| {
+                    let total = up + down;
+                    let ratio = (total as f32 / max_bytes as f32).clamp(0.03, 1.0);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(format!("{}  ({} 连接)", name, cnt)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_secondary())
+                                        .child(format!(
+                                            "{} (↑{} ↓{})",
+                                            format_bytes(total),
+                                            format_bytes(up),
+                                            format_bytes(down)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(theme::bg_input())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(relative(ratio))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(accent),
+                                ),
+                        )
+                }))
+                .into_any_element()
+        },
+    )
 }
 
 fn metric(label: &str, value: String, color: gpui::Rgba) -> impl IntoElement {

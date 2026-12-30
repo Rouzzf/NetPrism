@@ -1,11 +1,11 @@
 use crate::charts::throughput_chart;
-use crate::clash_api::format_rate;
+use crate::clash_api::{format_bytes, format_rate};
 use crate::components::{
     button_subtle, control_center_tile, inset_group, mono_font, outbound_selector_pill,
     pill_badge, toggle_switch,
 };
 use crate::icons::IconKind;
-use crate::state::{ActiveTab, NetPrismApp, PickerTarget};
+use crate::state::{ActiveTab, ActivitySubTab, NetPrismApp, PickerTarget};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -138,6 +138,14 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     "活动连接",
                                     active_conns.to_string(),
                                     theme::text_primary(),
+                                ))
+                                .child(speed_stat(
+                                    "本次累计",
+                                    format!(
+                                        "↓{}",
+                                        format_bytes(app.total_down_bytes)
+                                    ),
+                                    theme::sys_indigo(),
                                 )),
                         )
                         // Live Dual-Area Waveform Chart
@@ -483,92 +491,186 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ),
                 ),
         )
-        // Row 3b: Exit IP & Connectivity Verification (Surge / Clash Verge style)
-        .child(inset_group(
-            "出口 IP 与分流验证",
-            Some(
-                app.exit_ip_info
-                    .as_ref()
-                    .map(|i| format!("上次检测 {}", i.checked_at))
-                    .unwrap_or_else(|| "并发比对直连与代理真实出口 IP".into())
-                    .into(),
-            ),
+        // Row 3b: 50/50 Exit IP Verification + Top Apps Live Telemetry
+        .child(
             div()
-                .px_3p5()
-                .py_3()
+                .w_full()
                 .flex()
                 .flex_row()
-                .items_center()
-                .justify_between()
+                .items_stretch()
                 .gap_4()
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_6()
-                        .child(
+                        .w(relative(0.5))
+                        .child(inset_group(
+                            "出口 IP 与分流验证",
+                            Some(
+                                app.exit_ip_info
+                                    .as_ref()
+                                    .map(|i| format!("上次检测 {}", i.checked_at))
+                                    .unwrap_or_else(|| "并发比对直连与代理真实出口 IP".into())
+                                    .into(),
+                            ),
                             div()
+                                .px_3p5()
+                                .py_3()
                                 .flex()
-                                .flex_col()
-                                .gap_0p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(theme::text_tertiary())
-                                        .child("直连出口 IP"),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_tertiary())
+                                                        .child("直连出口 IP"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font())
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::sys_green())
+                                                        .child(match &app.exit_ip_info {
+                                                            Some(info) => match info.direct_ms {
+                                                                Some(ms) => format!("{} ({}ms)", info.direct_ip, ms),
+                                                                None => info.direct_ip.clone(),
+                                                            },
+                                                            None => "未检测".into(),
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_tertiary())
+                                                        .child("代理出口 IP"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font())
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::sys_blue())
+                                                        .child(match &app.exit_ip_info {
+                                                            Some(info) => match info.proxy_ms {
+                                                                Some(ms) => format!("{} ({}ms)", info.proxy_ip, ms),
+                                                                None => info.proxy_ip.clone(),
+                                                            },
+                                                            None => "未检测".into(),
+                                                        }),
+                                                ),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(mono_font())
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::sys_green())
-                                        .child(match &app.exit_ip_info {
-                                            Some(info) => match info.direct_ms {
-                                                Some(ms) => format!("{} ({}ms)", info.direct_ip, ms),
-                                                None => info.direct_ip.clone(),
-                                            },
-                                            None => "未检测".into(),
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_tertiary())
-                                        .child("代理出口 IP"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_font())
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::sys_blue())
-                                        .child(match &app.exit_ip_info {
-                                            Some(info) => match info.proxy_ms {
-                                                Some(ms) => format!("{} ({}ms)", info.proxy_ip, ms),
-                                                None => info.proxy_ip.clone(),
-                                            },
-                                            None => "未检测".into(),
-                                        }),
-                                ),
-                        ),
+                                .child(button_subtle(
+                                    "ov-btn-check-ip",
+                                    if app.checking_exit_ip { "检测中..." } else { "检测" },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.run_exit_ip_check();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )),
                 )
-                .child(button_subtle(
-                    "ov-btn-check-ip",
-                    if app.checking_exit_ip { "检测中..." } else { "检测出口 IP" },
-                    cx.listener(|this, _, _, cx| {
-                        this.run_exit_ip_check();
-                        cx.notify();
-                    }),
-                )),
-        ))
+                .child({
+                    let mut top_apps: Vec<(String, u64)> = app
+                        .traffic_by_process
+                        .iter()
+                        .map(|(k, &(u, d, _))| (k.clone(), u + d))
+                        .collect();
+                    top_apps.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+                    top_apps.truncate(4);
+                    let max_b = top_apps.first().map(|(_, b)| (*b).max(1)).unwrap_or(1);
+                    div()
+                        .w(relative(0.5))
+                        .child(inset_group(
+                            "Top 应用实时流量",
+                            Some(
+                                "点击查看完整排行".into(),
+                            ),
+                            div()
+                                .id("ov-top-apps-card")
+                                .px_3p5()
+                                .py_2p5()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = ActiveTab::Activity;
+                                    this.activity_sub_tab = ActivitySubTab::Analytics;
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(if top_apps.is_empty() {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child("代理产生流量后自动实时统计各应用与节点占比")
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .children(top_apps.into_iter().map(|(name, bytes)| {
+                                            let ratio = (bytes as f32 / max_b as f32).clamp(0.05, 1.0);
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .w(px(110.0))
+                                                        .truncate()
+                                                        .text_color(theme::text_primary())
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .h(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(theme::bg_input())
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(relative(ratio))
+                                                                .h_full()
+                                                                .rounded_full()
+                                                                .bg(theme::sys_blue()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(64.0))
+                                                        .font_family(mono_font())
+                                                        .text_color(theme::text_secondary())
+                                                        .child(format_bytes(bytes)),
+                                                )
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ))
+                }),
+        )
         // Optional expanded sing-box JSON preview
         .children(app.show_config_preview.then(|| {
             inset_group(

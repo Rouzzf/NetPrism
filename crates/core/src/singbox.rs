@@ -301,7 +301,7 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         "server_port": config.mitm.listen_port
     })];
 
-    let safe_members = break_policy_group_cycles(&config.policy_groups, valid_outbounds);
+    let safe_members = break_policy_group_cycles(&config.policy_groups, &config.nodes, valid_outbounds);
     for group in &config.policy_groups {
         let members = safe_members
             .get(&group.tag)
@@ -314,7 +314,8 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         if node.protocol == ProxyProtocol::Block {
             continue;
         }
-        outbounds.push(compile_node(node));
+        let detour_tag = valid_detour_for_node(node, &config.nodes, valid_outbounds);
+        outbounds.push(compile_node(node, detour_tag));
     }
 
     if !config.nodes.iter().any(|n| n.tag == "DIRECT") {
@@ -324,10 +325,51 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
     outbounds
 }
 
+/// Validates a node's `detour` (proxy chain / `dialer-proxy`) so it references
+/// a real outbound and never creates a self-loop or multi-node cycle.
+fn valid_detour_for_node<'a>(
+    node: &'a ProxyNode,
+    all_nodes: &[ProxyNode],
+    valid_outbounds: &[String],
+) -> Option<&'a str> {
+    if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+        return None;
+    }
+    let target = node.detour.as_deref()?.trim();
+    if target.is_empty() || target == node.tag || target == "DIRECT" || target == "BLOCK" {
+        return None;
+    }
+    if !valid_outbounds.iter().any(|t| t == target) {
+        return None;
+    }
+    // Walk node-to-node detour chain to prevent cycles.
+    let mut visited = HashSet::new();
+    visited.insert(node.tag.as_str());
+    let mut cur = target;
+    while !visited.contains(cur) {
+        visited.insert(cur);
+        if let Some(next_node) = all_nodes.iter().find(|n| n.tag == cur) {
+            if let Some(next_d) = next_node.detour.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if next_d == node.tag {
+                    return None;
+                }
+                cur = next_d;
+                continue;
+            }
+        }
+        break;
+    }
+    if cur == node.tag {
+        return None;
+    }
+    Some(target)
+}
+
 /// Strips any inter-group edges that would form a dependency cycle so `sing-box`
 /// never rejects or deadlocks on cyclic subscription `proxy-groups`.
 fn break_policy_group_cycles(
     groups: &[PolicyGroup],
+    all_nodes: &[ProxyNode],
     valid_outbounds: &[String],
 ) -> HashMap<String, Vec<String>> {
     let group_tags: HashSet<&str> = groups.iter().map(|g| g.tag.as_str()).collect();
@@ -335,16 +377,15 @@ fn break_policy_group_cycles(
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     for g in groups {
         let mut seen = HashSet::new();
-        let members: Vec<String> = g
-            .members
-            .iter()
+        let resolved = g.resolve_members(all_nodes);
+        let members: Vec<String> = resolved
+            .into_iter()
             .filter(|m| {
-                *m != "BLOCK"
-                    && **m != g.tag
+                m != "BLOCK"
+                    && *m != g.tag
                     && valid_set.contains(m.as_str())
-                    && seen.insert((*m).clone())
+                    && seen.insert(m.clone())
             })
-            .cloned()
             .collect();
         adj.insert(g.tag.clone(), members);
     }
@@ -395,6 +436,7 @@ fn compile_policy_group(group: &PolicyGroup, safe_members: &[String]) -> Value {
         members[0].clone()
     };
 
+    let interval_str = format!("{}s", group.interval_secs.clamp(30, 86400));
     match group.kind {
         PolicyGroupKind::Select => json!({
             "type": "selector",
@@ -402,19 +444,27 @@ fn compile_policy_group(group: &PolicyGroup, safe_members: &[String]) -> Value {
             "outbounds": members,
             "default": default_sel
         }),
-        PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback => json!({
+        PolicyGroupKind::UrlTest => json!({
             "type": "urltest",
             "tag": group.tag,
             "outbounds": members,
             "url": group.test_url,
-            "interval": "3m",
-            "tolerance": 50
+            "interval": interval_str,
+            "tolerance": group.tolerance_ms
+        }),
+        PolicyGroupKind::Fallback => json!({
+            "type": "urltest",
+            "tag": group.tag,
+            "outbounds": members,
+            "url": group.test_url,
+            "interval": interval_str,
+            "tolerance": group.tolerance_ms.max(5000)
         }),
     }
 }
 
-fn compile_node(node: &ProxyNode) -> Value {
-    match node.protocol {
+fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
+    let mut val = match node.protocol {
         ProxyProtocol::Direct => json!({ "type": "direct", "tag": node.tag }),
         ProxyProtocol::Block => json!({ "type": "direct", "tag": node.tag }),
         ProxyProtocol::Shadowsocks => {
@@ -546,7 +596,11 @@ fn compile_node(node: &ProxyNode) -> Value {
             }
             Value::Object(obj)
         }
+    };
+    if let (Some(dt), Some(map)) = (detour_tag, val.as_object_mut()) {
+        map.insert("detour".into(), json!(dt));
     }
+    val
 }
 
 fn build_transport_object(node: &ProxyNode) -> Option<Value> {
@@ -888,6 +942,48 @@ fn compile_route_rule(
                 return None;
             }
             obj.insert("port".into(), json!(ports));
+        }
+        RuleKind::ProcessName => {
+            let procs: Vec<String> = pattern
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if procs.is_empty() {
+                return None;
+            }
+            obj.insert("process_name".into(), json!(procs));
+        }
+        RuleKind::RuleSet => {
+            if pattern.starts_with("http://") || pattern.starts_with("https://") {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for b in pattern.as_bytes() {
+                    hash ^= *b as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                let tag = format!("rs-custom-{:08x}", hash & 0xffff_ffff);
+                let format = if pattern.to_ascii_lowercase().ends_with(".json") {
+                    "source"
+                } else {
+                    "binary"
+                };
+                if !seen_rule_sets.iter().any(|s| s == &tag) {
+                    seen_rule_sets.push(tag.clone());
+                    let mut rs = Map::new();
+                    rs.insert("tag".into(), json!(tag));
+                    rs.insert("type".into(), json!("remote"));
+                    rs.insert("format".into(), json!(format));
+                    rs.insert("url".into(), json!(pattern));
+                    rs.insert("update_interval".into(), json!("1d"));
+                    if final_outbound != "DIRECT" {
+                        rs.insert("download_detour".into(), json!(final_outbound));
+                    }
+                    rule_sets.push(Value::Object(rs));
+                }
+                obj.insert("rule_set".into(), json!([tag]));
+            } else {
+                obj.insert("rule_set".into(), json!([pattern]));
+            }
         }
         RuleKind::GeoSite => {
             let norm = pattern.to_ascii_lowercase();
@@ -1388,6 +1484,10 @@ mod tests {
             members: vec!["Cycle-B".into(), "JP-Game-HY2".into()],
             selected: "Cycle-B".into(),
             test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 180,
+            tolerance_ms: 50,
         });
         cfg.policy_groups.push(PolicyGroup {
             id: "cyc-b".into(),
@@ -1396,6 +1496,10 @@ mod tests {
             members: vec!["Cycle-A".into(), "DIRECT".into()],
             selected: "Cycle-A".into(),
             test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 180,
+            tolerance_ms: 50,
         });
         // 2. Add authenticated SOCKS5, TLS HTTP, and httpupgrade VLESS
         cfg.nodes.push(ProxyNode {
@@ -1422,6 +1526,7 @@ mod tests {
             obfs_password: None,
             alter_id: 0,
             source_id: None,
+            detour: None,
         });
         cfg.nodes.push(ProxyNode {
             id: "hu-vless".into(),
@@ -1447,6 +1552,7 @@ mod tests {
             obfs_password: None,
             alter_id: 0,
             source_id: None,
+            detour: Some("Auth-SOCKS5".into()),
         });
         cfg.mitm.enabled = true;
         cfg.mitm.capture_all_http = true;
@@ -1508,6 +1614,98 @@ mod tests {
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compiles_detour_chain_regex_groups_fallback_and_new_rules() {
+        let mut cfg = AppConfig::sample_default();
+        // Add proxy chain (detour) node + cycle guard check
+        cfg.nodes[1].detour = Some("JP-Game-HY2".into());
+        // Add dynamic regex policy group + fallback group
+        cfg.policy_groups.push(PolicyGroup {
+            id: "grp-regex-jp".into(),
+            tag: "JP-Auto".into(),
+            kind: PolicyGroupKind::UrlTest,
+            members: Vec::new(),
+            selected: "DIRECT".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: Some("JP|SG".into()),
+            exclude_filter: Some("SG".into()),
+            interval_secs: 60,
+            tolerance_ms: 80,
+        });
+        cfg.policy_groups.push(PolicyGroup {
+            id: "grp-fb".into(),
+            tag: "FB-Group".into(),
+            kind: PolicyGroupKind::Fallback,
+            members: vec!["JP-Game-HY2".into(), "US-General-Trojan".into()],
+            selected: "JP-Game-HY2".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 120,
+            tolerance_ms: 50,
+        });
+        cfg.route_rules.push(crate::model::RouteRule {
+            id: "rr-proc".into(),
+            kind: RuleKind::ProcessName,
+            pattern: "curl,wget".into(),
+            target_outbound: "DIRECT".into(),
+            note: "CLI".into(),
+            enabled: true,
+            source_id: None,
+        });
+        cfg.route_rules.push(crate::model::RouteRule {
+            id: "rr-rs".into(),
+            kind: RuleKind::RuleSet,
+            pattern: "https://example.com/rules/custom.srs".into(),
+            target_outbound: "Proxy".into(),
+            note: "Custom RS".into(),
+            enabled: true,
+            source_id: None,
+        });
+
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let obs = compiled["outbounds"].as_array().unwrap();
+        let sg = obs.iter().find(|o| o["tag"] == "SG-LowLatency-VLESS").unwrap();
+        assert_eq!(sg["detour"], "JP-Game-HY2");
+
+        let jp_auto = obs.iter().find(|o| o["tag"] == "JP-Auto").unwrap();
+        assert_eq!(jp_auto["interval"], "60s");
+        assert_eq!(jp_auto["tolerance"], 80);
+        let jp_members: Vec<&str> = jp_auto["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(jp_members, vec!["JP-Game-HY2"]);
+
+        let fb = obs.iter().find(|o| o["tag"] == "FB-Group").unwrap();
+        assert_eq!(fb["tolerance"], 5000);
+
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["process_name"] == json!(["curl", "wget"])));
+        let rsets = compiled["route"]["rule_set"].as_array().unwrap();
+        assert!(rsets
+            .iter()
+            .any(|rs| rs["url"] == "https://example.com/rules/custom.srs" && rs["format"] == "binary"));
+
+        if let Some(bin) = find_singbox_bin() {
+            let path = std::env::temp_dir().join("netprism-check-phase1-parity.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 }

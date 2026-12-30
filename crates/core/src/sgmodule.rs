@@ -115,6 +115,8 @@ fn parse_rule_line(line: &str) -> Option<RouteRule> {
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
         "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
         "DEST-PORT" | "DST-PORT" => RuleKind::Port,
+        "PROCESS-NAME" => RuleKind::ProcessName,
+        "RULE-SET" => RuleKind::RuleSet,
         "GEOSITE" => RuleKind::GeoSite,
         "GEOIP" => RuleKind::GeoIp,
         _ => return None,

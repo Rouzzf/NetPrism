@@ -4,11 +4,12 @@ pub mod singbox;
 pub mod subscription;
 
 pub use model::{
-    AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsConfig, DnsStrategy, HostEntry,
-    InboundMode, MitmConfig, PolicyGroup, PolicyGroupKind, ProfileEntry, ProfileStore, ProxyMode,
-    ProxyNode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind, SidebarMenuItem,
-    SubscriptionSource, SurgeModule, ThemePreset, UiConfig, UiFontStyle, default_sidebar_items,
-    default_tray_tiles, evaluate_route, evaluate_route_with_process, should_mitm_host,
+    AccentColor, AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsConfig,
+    DnsStrategy, HostEntry, InboundMode, MitmConfig, PolicyGroup, PolicyGroupKind, ProfileEntry,
+    ProfileStore, ProxyMode, ProxyNode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult,
+    RuleKind, SidebarMenuItem, SubscriptionSource, SurgeModule, ThemePreset, UiConfig, UiFontStyle,
+    default_sidebar_items, default_tray_tiles, evaluate_route, evaluate_route_with_process,
+    should_mitm_host,
 };
 pub use sgmodule::parse_sgmodule;
 pub use singbox::SingBoxCompiler;

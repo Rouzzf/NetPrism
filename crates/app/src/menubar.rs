@@ -148,6 +148,7 @@ mod macos {
         status_item: Retained<NSStatusItem>,
         _target: Retained<NetPrismStatusTarget>,
         has_symbol: bool,
+        last_symbol_state: std::cell::Cell<u8>,
     }
 
     impl MenuBarController {
@@ -190,6 +191,7 @@ mod macos {
                 status_item,
                 _target: target,
                 has_symbol,
+                last_symbol_state: std::cell::Cell::new(255),
             })
         }
 
@@ -204,14 +206,36 @@ mod macos {
         pub fn update(
             &self,
             compact_speed: &str,
-            _proxy_on: bool,
-            _mitm_on: bool,
+            proxy_on: bool,
+            mitm_on: bool,
             _mode: ProxyMode,
             _light: bool,
         ) {
             if let Some(mtm) = MainThreadMarker::new() {
                 if let Some(btn) = self.status_item.button(mtm) {
                     if self.has_symbol {
+                        let desired_state = if mitm_on {
+                            2u8
+                        } else if proxy_on {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        if self.last_symbol_state.get() != desired_state {
+                            let sym_name = match desired_state {
+                                2 => "antenna.radiowaves.left.and.right",
+                                1 => "bolt.shield.fill",
+                                _ => "shield",
+                            };
+                            if let Some(img) = load_sf_symbol(sym_name)
+                                .or_else(|| load_sf_symbol("bolt.shield.fill"))
+                            {
+                                unsafe {
+                                    let _: () = msg_send![&btn, setImage: &*img];
+                                }
+                            }
+                            self.last_symbol_state.set(desired_state);
+                        }
                         let label = if compact_speed.is_empty() {
                             String::new()
                         } else {
