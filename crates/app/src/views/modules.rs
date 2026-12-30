@@ -1,0 +1,361 @@
+use crate::components::{
+    button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
+    toggle_switch,
+};
+use crate::icons::{IconKind, icon};
+use crate::state::{ActiveModal, NetPrismApp};
+use crate::theme;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div,
+};
+
+pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let modules = app.config.modules.clone();
+    let enabled_count = modules.iter().filter(|m| m.enabled).count();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Clean header bar with "+ 创建模块" modal button
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("可插拔规则模块 (Surge Modules)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("启用后自动注入路由规则与改写规则，并参与 sing-box 编译"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(button_subtle(
+                            "btn-open-import-sgm-modal",
+                            "导入 .sgmodule",
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::ImportSgModule, window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_primary(
+                            "btn-open-add-mod-modal",
+                            "+ 创建模块",
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::AddModule, window, cx);
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .child(inset_group(
+            format!("已安装模块 ({} / {} 启用)", enabled_count, modules.len()),
+            Some("内置广告拦截、游戏 CDN 直连、AI 专线与调试头".into()),
+            div()
+                .flex()
+                .flex_col()
+                .children(modules.into_iter().enumerate().map(|(i, m)| {
+                    let id_sw = m.id.clone();
+                    let id_del = m.id.clone();
+                    let rule_cnt = m.rules.len();
+                    let rw_cnt = m.rewrite_rules.len();
+                    let is_builtin = m.id.starts_with("mod-");
+
+                    div()
+                        .px_3p5()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(if i == 0 {
+                            theme::bg_group()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_1()
+                                .child(icon(
+                                    IconKind::Modules,
+                                    18.0,
+                                    if m.enabled {
+                                        theme::sys_indigo()
+                                    } else {
+                                        theme::text_tertiary()
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if m.enabled {
+                                                            theme::text_primary()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .child(m.name),
+                                                )
+                                                .child(if rule_cnt > 0 {
+                                                    pill_badge(
+                                                        format!("{} 条规则", rule_cnt),
+                                                        theme::sys_blue(),
+                                                        theme::tint_blue(),
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                })
+                                                .child(if rw_cnt > 0 {
+                                                    pill_badge(
+                                                        format!("{} 条改写", rw_cnt),
+                                                        theme::sys_amber(),
+                                                        theme::tint_amber(),
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_tertiary())
+                                                .child(m.description),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(m.rules.into_iter().take(4).map(|r| {
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(gpui::px(1.0))
+                                                        .rounded_sm()
+                                                        .bg(theme::bg_input())
+                                                        .font_family(mono_font())
+                                                        .text_xs()
+                                                        .text_color(theme::text_tertiary())
+                                                        .child(format!(
+                                                            "{} → {}",
+                                                            r.pattern, r.target_outbound
+                                                        ))
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(toggle_switch(
+                                    SharedString::from(format!("mod-sw-{}", m.id)),
+                                    m.enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_module(&id_sw);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(if !is_builtin {
+                                    button_danger_ghost(
+                                        SharedString::from(format!("mod-del-{}", m.id)),
+                                        "删除",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.delete_module(&id_del);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                })),
+        ))
+        // Surge Cron Scripts (shared `$persistentStore` + `$notification`)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("定时脚本 (Surge Cron Scripts)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("内嵌 boa_engine ES2023 运行时 · 与 MITM 共享 $persistentStore 持久化存储"),
+                        ),
+                )
+                .child(button_primary(
+                    "btn-open-add-cron-modal",
+                    "+ 新建定时脚本",
+                    cx.listener(|this, _, window, cx| {
+                        this.open_modal(ActiveModal::AddCronScript, window, cx);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(inset_group(
+            format!("定时脚本列表 ({})", app.config.cron_scripts.len()),
+            None,
+            div().flex().flex_col().children(
+                app.config
+                    .cron_scripts
+                    .clone()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let cid_run = c.id.clone();
+                        let cid_sw = c.id.clone();
+                        let cid_del = c.id.clone();
+                        div()
+                            .px_3p5()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(if i == 0 {
+                                theme::bg_group()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child(c.name),
+                                            )
+                                            .child(pill_badge(
+                                                format!("{}s", c.interval_secs),
+                                                theme::sys_teal(),
+                                                theme::tint_teal(),
+                                            ))
+                                            .child(if !c.last_run.is_empty() {
+                                                pill_badge(
+                                                    format!("上次 {}", c.last_run),
+                                                    theme::sys_green(),
+                                                    theme::tint_green(),
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(if c.last_output.is_empty() {
+                                                c.script
+                                            } else {
+                                                c.last_output
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(button_subtle(
+                                        SharedString::from(format!("cron-run-{}", c.id)),
+                                        "立即运行",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.run_cron_script_now(&cid_run);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_switch(
+                                        SharedString::from(format!("cron-sw-{}", c.id)),
+                                        c.enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_cron_script(&cid_sw);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_danger_ghost(
+                                        SharedString::from(format!("cron-del-{}", c.id)),
+                                        "删",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.delete_cron_script(&cid_del);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                    }),
+            ),
+        ))
+}

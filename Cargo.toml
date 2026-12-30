@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/platform",
+    "crates/mitm",
+    "crates/daemon",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false }
+brotli-decompressor = "5"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1.2"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
+rcgen = "0.14"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sysinfo = "0.32"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+netprism-core = { path = "crates/core" }
+netprism-platform = { path = "crates/platform" }
+netprism-mitm = { path = "crates/mitm" }
+netprism-daemon = { path = "crates/daemon" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[patch.crates-io]
+# MSRV compatibility shims for rustc 1.99.x (trim_prefix, DropGuard); remove once on Rust 1.100+.
+gpui = { path = "vendor/gpui" }
+gpui-macros = { path = "vendor/gpui-macros" }
+# Fixes upstream crates.io offline `cargo metadata` lookup inside build.rs.
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }

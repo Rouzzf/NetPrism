@@ -1,0 +1,117 @@
+name: Release Build (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install sing-box binary
+        run: |
+          brew install sing-box
+          mkdir -p assets
+          cp "$(brew --prefix)/bin/sing-box" assets/sing-box
+          chmod +x assets/sing-box
+
+      - name: Run workspace tests
+        run: cargo test --workspace -- --skip live_
+
+      - name: Package NetPrism.app
+        run: bash scripts/package-macos.sh
+
+      - name: Archive NetPrism.app
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/NetPrism.app dist/NetPrism-macos-arm64.zip
+          ls -lh dist/NetPrism-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetPrism-macos-arm64
+          path: dist/NetPrism-macos-arm64.zip
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download sing-box binary (Windows amd64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          New-Item -ItemType Directory -Path assets -Force | Out-Null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers @{ "User-Agent" = "NetPrism-CI" }
+            $asset = $rel.assets | Where-Object { $_.name -match "windows-amd64\.zip$" } | Select-Object -First 1
+            if ($asset) {
+              $zipPath = Join-Path $env:TEMP "sing-box.zip"
+              $extractDir = Join-Path $env:TEMP "sing-box-extract"
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+              Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+              $exe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+              if ($exe) {
+                Copy-Item $exe.FullName "assets\sing-box.exe" -Force
+                Write-Host "Bundled sing-box.exe from $($asset.name)"
+              }
+            }
+          } catch {
+            Write-Warning "Could not download sing-box.exe: $_"
+          }
+
+      - name: Run workspace tests
+        run: cargo test --workspace -- --skip live_
+
+      - name: Package NetPrism-win64.zip
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetPrism-win64
+          path: dist/NetPrism-win64.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip SHA256SUMS.txt --clobber -R "$REPO"
+          else
+            gh release create "$TAG" *.zip SHA256SUMS.txt -R "$REPO" \
+              --title "NetPrism $TAG" \
+              --generate-notes
+          fi

@@ -1,0 +1,12 @@
+/target
+/dist
+assets/sing-box
+assets/sing-box.exe
+assets/wintun.dll
+assets/*.icns
+**/.DS_Store
+*.key
+*.crt
+*.pem
+*.log
+runtime/

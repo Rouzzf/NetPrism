@@ -1,0 +1,1917 @@
+mod charts;
+mod clash_api;
+mod components;
+mod icons;
+mod menubar;
+mod popover;
+mod state;
+mod theme;
+mod views;
+
+use clash_api::format_rate;
+use components::{
+    button_danger_ghost, button_primary, button_subtle, mono_font, outbound_selector_pill,
+};
+use gpui::{
+    App, Bounds, Context, Entity, Focusable, FontWeight, Global, InteractiveElement, IntoElement,
+    KeyDownEvent, Menu, MenuItem, MouseMoveEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, actions, div, hsla,
+    point, prelude::*, px, rgb, size,
+};
+use gpui_platform::application;
+use icons::{IconKind, icon};
+use netprism_core::RuleKind;
+use state::{
+    ActiveModal, ActiveTab, ContextMenuState, ContextMenuTarget, NetPrismApp, PickerTarget,
+    ToolkitSubTab,
+};
+
+actions!(netprism, [QuitApp]);
+
+pub struct SharedAppState(pub Entity<NetPrismApp>);
+impl Global for SharedAppState {}
+
+pub fn open_main_window(cx: &mut App, entity: Entity<NetPrismApp>) {
+    let bounds = Bounds::centered(None, size(px(1340.0), px(860.0)), cx);
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.0), px(14.0))),
+            }),
+            window_background: gpui::WindowBackgroundAppearance::Blurred,
+            ..Default::default()
+        },
+        move |_, _| entity.clone(),
+    );
+
+    cx.activate(true);
+
+    cx.spawn(async move |cx| match opening.await {
+        Ok(_window) => {
+            cx.update(|cx| cx.activate(true));
+        }
+        Err(err) => {
+            tracing::error!("Failed to open NetPrism window: {}", err);
+        }
+    })
+    .detach();
+}
+
+impl Render for NetPrismApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active_tab;
+        let proxy_on = self.config.proxy_enabled;
+        let mode = self.config.mode;
+        let capture_count = self
+            .packet_store
+            .read()
+            .map(|s| s.len())
+            .unwrap_or(0)
+            .max(self.capture_store.read().map(|s| s.len()).unwrap_or(0));
+        let bp_count = self.pending_breakpoints.len();
+        let active_conns = self.active_connections.len();
+        let profile_name = self.profile_store.active_name().to_string();
+        let page_title = match active {
+            ActiveTab::Overview => "概览",
+            ActiveTab::Activity => "活动连接",
+            ActiveTab::Nodes => "策略与节点",
+            ActiveTab::Apps => "应用与游戏",
+            ActiveTab::Rules => "规则与测试",
+            ActiveTab::Modules => "模块",
+            ActiveTab::Capture => "全流量抓包",
+            ActiveTab::Toolkit => "网络工具箱",
+            ActiveTab::Logs => "运行日志",
+            ActiveTab::DnsSettings => "DNS 与系统",
+            ActiveTab::Appearance => "个性外观与菜单",
+        };
+        let collapsed = self.config.ui.sidebar_collapsed;
+        let wp_path = self.active_wallpaper_path();
+        let sidebar_items = self.config.ui.sidebar_items.clone();
+        let nodes_count = self.config.nodes.len();
+        let apps_count = self.config.app_rules.len();
+        let rules_count = self.config.route_rules.len();
+        let mods_count = self.config.modules.iter().filter(|m| m.enabled).count();
+        let log_count = self.log_hub.len();
+        let mut nav_els = Vec::new();
+        for it in sidebar_items
+            .into_iter()
+            .filter(|it| it.visible || it.key == "overview" || it.key == "appearance")
+        {
+            let tab = match it.key.as_str() {
+                "overview" => ActiveTab::Overview,
+                "activity" => ActiveTab::Activity,
+                "nodes" => ActiveTab::Nodes,
+                "apps" => ActiveTab::Apps,
+                "rules" => ActiveTab::Rules,
+                "modules" => ActiveTab::Modules,
+                "capture" => ActiveTab::Capture,
+                "toolkit" => ActiveTab::Toolkit,
+                "logs" => ActiveTab::Logs,
+                "dns" => ActiveTab::DnsSettings,
+                _ => ActiveTab::Appearance,
+            };
+            let (label, ico) = views::appearance::sidebar_item_label(&it.key);
+            let (badge, alert) = match tab {
+                ActiveTab::Activity => (Some(format!("{}", active_conns)), false),
+                ActiveTab::Nodes => (Some(format!("{}", nodes_count)), false),
+                ActiveTab::Apps => (Some(format!("{}", apps_count)), false),
+                ActiveTab::Rules => (Some(format!("{}", rules_count)), false),
+                ActiveTab::Modules => (Some(format!("{}", mods_count)), false),
+                ActiveTab::Capture => (
+                    Some(if bp_count > 0 {
+                        format!("{} 断点", bp_count)
+                    } else {
+                        format!("{}", capture_count)
+                    }),
+                    bp_count > 0,
+                ),
+                ActiveTab::Logs => (Some(format!("{}", log_count)), false),
+                _ => (None, false),
+            };
+            nav_els.push(nav_item_custom(
+                SharedString::from(format!("nav-{}", it.key)),
+                ico,
+                label,
+                badge,
+                alert,
+                collapsed,
+                tab,
+                active,
+                cx,
+            ));
+        }
+
+        let root_has_overlay = self.active_picker.is_some()
+            || self.active_modal.is_some()
+            || self.show_profile_menu
+            || self.context_menu.is_some()
+            || self.show_command_palette;
+
+        let light_mode = theme::is_light_theme();
+
+        div()
+            .id("netprism-root")
+            .relative()
+            .size_full()
+            .font_family(theme::ui_font())
+            .flex()
+            .flex_row()
+            .bg(theme::bg_window())
+            .text_color(theme::text_primary())
+            // Optional full-bleed custom / anime / comic wallpaper backdrop + readable scrim
+            .children(wp_path.into_iter().map(|p| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .child(gpui::img(p).object_fit(gpui::ObjectFit::Cover).size_full())
+                    .child(div().absolute().inset_0().bg(theme::wallpaper_scrim()))
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.dragging_capture_split {
+                    let side_w = if this.config.ui.sidebar_collapsed {
+                        66.0
+                    } else {
+                        222.0
+                    };
+                    let win_w = f32::from(window.bounds().size.width);
+                    let content_w = (win_w - side_w - 40.0).max(400.0);
+                    let rel_x = f32::from(ev.position.x) - side_w - 20.0;
+                    this.capture_split_ratio = (rel_x / content_w).clamp(0.30, 0.75);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_capture_split {
+                        this.dragging_capture_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+                if key == "escape" {
+                    this.close_overlays();
+                    cx.notify();
+                } else if key == "enter" && this.show_command_palette {
+                    let q = this
+                        .cmd_palette_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+                    if let Some(top_id) = command_palette_items(&q).first().map(|it| it.id) {
+                        execute_command_palette_item(this, top_id, cx);
+                    }
+                    cx.notify();
+                } else if cmd && key == "k" {
+                    this.toggle_command_palette(window, cx);
+                    cx.notify();
+                } else if cmd && key == "f" {
+                    let fh = match this.active_tab {
+                        ActiveTab::Apps => this.app_search_input.read(cx).focus_handle(cx),
+                        ActiveTab::Rules => this.rule_search_input.read(cx).focus_handle(cx),
+                        ActiveTab::Activity => this.activity_filter_input.read(cx).focus_handle(cx),
+                        ActiveTab::Capture => this.capture_filter_input.read(cx).focus_handle(cx),
+                        _ => this.picker_search_input.read(cx).focus_handle(cx),
+                    };
+                    window.focus(&fh, cx);
+                    cx.notify();
+                }
+            }))
+            // Left customizable sidebar (supports custom order, hide/show & compact Icon Rail)
+            .child(
+                div()
+                    .w(px(if collapsed { 66.0 } else { 222.0 }))
+                    .h_full()
+                    .bg(theme::bg_sidebar())
+                    .border_r_1()
+                    .border_color(theme::border_hairline())
+                    .pt(px(if cfg!(target_os = "macos") { 38.0 } else { 12.0 }))
+                    .px(px(if collapsed { 8.0 } else { 12.0 }))
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            // Profile Switcher + Collapse Toggle
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if collapsed {
+                                        div()
+                                            .id("btn-sidebar-unfold")
+                                            .flex_1()
+                                            .h(px(36.0))
+                                            .rounded_lg()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_sidebar_collapsed();
+                                                cx.notify();
+                                            }))
+                                            .child(icon(IconKind::SidebarToggle, 16.0, theme::text_primary()))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("btn-profile-switcher")
+                                            .flex_1()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .bg(theme::bg_group())
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .border_1()
+                                            .border_color(if self.show_profile_menu {
+                                                theme::border_focus()
+                                            } else {
+                                                theme::border_hairline()
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_picker = None;
+                                                this.context_menu = None;
+                                                this.show_profile_menu = !this.show_profile_menu;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded_full()
+                                                            .bg(if proxy_on {
+                                                                theme::sys_green()
+                                                            } else {
+                                                                theme::sys_blue()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(icon(IconKind::Shield, 13.0, rgb(0xffffff))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(theme::text_primary())
+                                                                    .child("NetPrism"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .truncate()
+                                                                    .text_color(theme::text_tertiary())
+                                                                    .child(profile_name),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(icon(
+                                                IconKind::ChevronDown,
+                                                12.0,
+                                                theme::text_tertiary(),
+                                            ))
+                                            .into_any_element()
+                                    }),
+                            )
+                            // User-customized ordered navigation menu
+                            .child(
+                                div()
+                                    .id("sidebar-nav-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .children(nav_els),
+                            ),
+                    )
+                    // Surge 5 Bottom Live Speed & Master Power Dock
+                    .child(if collapsed {
+                        div()
+                            .p_2()
+                            .rounded_xl()
+                            .bg(theme::bg_group())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(if proxy_on {
+                                        theme::sys_green()
+                                    } else {
+                                        theme::text_tertiary()
+                                    }),
+                            )
+                            .child(components::toggle_switch(
+                                "sidebar-master-switch",
+                                proxy_on,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_proxy();
+                                    cx.notify();
+                                }),
+                            ))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .p_2p5()
+                            .rounded_xl()
+                            .bg(theme::bg_group())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if proxy_on {
+                                                        theme::sys_green()
+                                                    } else {
+                                                        theme::text_tertiary()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child(if proxy_on { "代理运行中" } else { "已停止" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!(
+                                                "↓ {}  ↑ {}",
+                                                format_rate(self.down_speed_bps),
+                                                format_rate(self.up_speed_bps)
+                                            )),
+                                    ),
+                            )
+                            .child(components::toggle_switch(
+                                "sidebar-master-switch",
+                                proxy_on,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_proxy();
+                                    cx.notify();
+                                }),
+                            ))
+                            .into_any_element()
+                    }),
+            )
+            // Right column: Top Bar + Content + Bottom Status Bar
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Unified Seamless Surge 5 Titlebar (48px — clean, zero clutter)
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .px_6()
+                            .bg(theme::bg_topbar())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            // Left: Sidebar toggle + Bold macOS page title + subtle status hint
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id("btn-topbar-sidebar-toggle")
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_lg()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_sidebar_collapsed();
+                                                cx.notify();
+                                            }))
+                                            .child(icon(IconKind::SidebarToggle, 14.0, theme::text_secondary())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(page_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(self.status_banner.clone()),
+                                    ),
+                            )
+                            // Right: Only 3 sleek Apple controls (⌘K Search, Mode Pill, Theme)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-cmd-palette")
+                                            .w(px(196.0))
+                                            .h(px(28.0))
+                                            .px_2p5()
+                                            .rounded_lg()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_command_palette(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(icon(IconKind::Search, 12.0, theme::text_tertiary()))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_tertiary())
+                                                            .child("搜索或命令..."),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(theme::bg_pill())
+                                                    .font_family(mono_font())
+                                                    .text_xs()
+                                                    .text_color(theme::text_tertiary())
+                                                    .child("⌘K"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("topbar-mode-cycle")
+                                            .h(px(28.0))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(theme::tint_blue())
+                                            .border_1()
+                                            .border_color(theme::tile_border(theme::sys_blue()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::sys_blue())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_mode(mode.next());
+                                                cx.notify();
+                                            }))
+                                            .child(mode.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-appearance")
+                                            .h(px(28.0))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = ActiveTab::Appearance;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(IconKind::Palette, 13.0, theme::sys_indigo()))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child(self.config.ui.theme_preset.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-theme-toggle")
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_theme();
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                if light_mode {
+                                                    IconKind::Moon
+                                                } else {
+                                                    IconKind::Sun
+                                                },
+                                                14.0,
+                                                theme::text_secondary(),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // Main scrollable view
+                    .child(
+                        div()
+                            .id("main-scroll-area")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p_5()
+                            .child(match active {
+                                ActiveTab::Overview => {
+                                    views::overview::render_overview(self, cx).into_any_element()
+                                }
+                                ActiveTab::Activity => {
+                                    views::activity::render_activity(self, cx).into_any_element()
+                                }
+                                ActiveTab::Nodes => {
+                                    views::nodes::render_nodes(self, cx).into_any_element()
+                                }
+                                ActiveTab::Apps => {
+                                    views::apps::render_apps(self, cx).into_any_element()
+                                }
+                                ActiveTab::Rules => {
+                                    views::rules::render_rules(self, cx).into_any_element()
+                                }
+                                ActiveTab::Modules => {
+                                    views::modules::render_modules(self, cx).into_any_element()
+                                }
+                                ActiveTab::Capture => {
+                                    views::capture::render_capture(self, cx).into_any_element()
+                                }
+                                ActiveTab::Toolkit => {
+                                    views::toolkit::render_toolkit(self, cx).into_any_element()
+                                }
+                                ActiveTab::Logs => {
+                                    views::logs::render_logs(self, cx).into_any_element()
+                                }
+                                ActiveTab::DnsSettings => {
+                                    views::dns::render_dns_settings(self, cx).into_any_element()
+                                }
+                                ActiveTab::Appearance => {
+                                    views::appearance::render_appearance(self, cx).into_any_element()
+                                }
+                            }),
+                    )
+                    // Surge-style 28px Bottom Status Bar
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px_4()
+                            .bg(theme::bg_sidebar())
+                            .border_t_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(theme::text_tertiary())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(format!(
+                                        "↑ {}  ↓ {}",
+                                        format_rate(self.up_speed_bps),
+                                        format_rate(self.down_speed_bps)
+                                    ))
+                                    .child(format!("连接 {}", active_conns))
+                                    .child(format!("MITM :{}", self.config.mitm.listen_port))
+                                    .child(format!("Mixed :{}", self.config.mixed_port)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme::text_secondary())
+                                    .child(self.status_banner.clone()),
+                            ),
+                    ),
+            )
+            // Floating overlay backdrop + modals/menus
+            .child(if root_has_overlay {
+                render_overlays(self, cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
+    }
+}
+
+fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let dim = app.active_picker.is_some()
+        || app.active_modal.is_some()
+        || app.show_command_palette;
+
+    // Dedicated full-screen backdrop layer BEHIND every modal/dropdown/menu so clicks
+    // inside cards NEVER accidentally bubble to close the modal!
+    let mut root = div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .id("overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(hsla(0.0, 0.0, 0.0, if dim { 0.45 } else { 0.02 }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // If a sub-picker is open above a modal, ONLY close the sub-picker!
+                    if this.active_picker.is_some() && this.active_modal.is_some() {
+                        this.active_picker = None;
+                    } else {
+                        this.close_overlays();
+                    }
+                    cx.notify();
+                })),
+        );
+
+    if app.show_profile_menu {
+        root = root.child(render_profile_dropdown(app, cx));
+    }
+    if let Some(modal) = app.active_modal.clone() {
+        root = root.child(render_modal_sheet(app, modal, cx));
+    }
+    if app.active_picker.is_some() {
+        root = root.child(render_policy_picker_modal(app, cx));
+    }
+    if app.show_command_palette {
+        root = root.child(render_command_palette_modal(app, cx));
+    }
+    if let Some(menu) = &app.context_menu {
+        root = root.child(render_context_menu(menu, cx));
+    }
+    root
+}
+
+struct CmdPaletteItem {
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    group: &'static str,
+}
+
+fn command_palette_items(q: &str) -> Vec<CmdPaletteItem> {
+    vec![
+        CmdPaletteItem { id: "toggle-proxy", title: "切换代理总开关 (TUN / 系统代理)", desc: "启动或停止 sing-box 核心", group: "快捷操作" },
+        CmdPaletteItem { id: "toggle-mitm", title: "切换全协议 MITM 抓包引擎", desc: "HTTP/HTTPS/WS/SOCKS5/DNS", group: "快捷操作" },
+        CmdPaletteItem { id: "copy-env", title: "复制终端代理环境变量 (HTTP_PROXY / ALL_PROXY)", desc: "含完整内网 NO_PROXY 白名单", group: "快捷操作" },
+        CmdPaletteItem { id: "toggle-theme", title: "切换深色 / 浅色外观 (Surge Theme)", desc: "Dark Graphite / Crisp Light", group: "快捷操作" },
+        CmdPaletteItem { id: "go-radar", title: "端口与路由雷达 (lsof / 冲突自检)", desc: "查看监听端口、一键 Kill 占用进程", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-dns-lab", title: "多源并行 DNS 实验室 (dig 防污染)", desc: "对比 OS / 本地 / 1.1.1.1 / 8.8.8.8", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-tls", title: "TLS / SSL 证书与握手体检 (testssl)", desc: "协议版本、ALPN、SAN 与过期时间", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-scan", title: "并发端口与服务 Banner 探测 (Nmap)", desc: "读取 SSH/HTTP/DB 服务指纹", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-sock", title: "Raw Socket 终端 & 端口转发 (nc / ssh -L)", desc: "TCP/UDP/TLS 原始包收发", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-dec", title: "极客编解码与 Diff 对比器 (Decoder)", desc: "Base64 / URL / JWT / SHA-256 / MD5", group: "瑞士军刀" },
+        CmdPaletteItem { id: "go-wireshark", title: "Wireshark 实时虚拟网卡抓包", desc: "分层协议剖析 + .pcap 导出", group: "抓包逆向" },
+        CmdPaletteItem { id: "go-repeater", title: "Repeater HTTP 请求重放编辑器", desc: "修改重发并高亮对比 Diff", group: "抓包逆向" },
+        CmdPaletteItem { id: "go-chaos", title: "弱网与混沌模拟 (延迟 / 限速 / 丢包)", desc: "前端/App 弱网联调测试", group: "抓包逆向" },
+        CmdPaletteItem { id: "go-dns-sys", title: "零坑 TUN 与防死锁保护设置 (Termius/SSH)", desc: "免 Sniff 端口、路由排除、MTU", group: "系统设置" },
+        CmdPaletteItem { id: "go-appearance", title: "个性外观与菜单定制 (漫画/二次元/壁纸/菜单)", desc: "5 套主题、背景壁纸、字体与托盘定制", group: "个性定制" },
+    ]
+    .into_iter()
+    .filter(|it| {
+        q.is_empty()
+            || it.title.to_ascii_lowercase().contains(q)
+            || it.desc.to_ascii_lowercase().contains(q)
+            || it.group.to_ascii_lowercase().contains(q)
+    })
+    .collect()
+}
+
+fn execute_command_palette_item(this: &mut NetPrismApp, cid: &str, cx: &mut Context<NetPrismApp>) {
+    this.show_command_palette = false;
+    match cid {
+        "toggle-proxy" => this.toggle_proxy(),
+        "toggle-mitm" => this.toggle_mitm(),
+        "copy-env" => this.copy_terminal_proxy_env(cx),
+        "toggle-theme" => this.toggle_theme(),
+        "go-radar" => {
+            this.active_tab = ActiveTab::Toolkit;
+            this.toolkit_sub_tab = ToolkitSubTab::Radar;
+            this.refresh_network_radar();
+        }
+        "go-dns-lab" | "go-tls" => {
+            this.active_tab = ActiveTab::Toolkit;
+            this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
+        }
+        "go-scan" => {
+            this.active_tab = ActiveTab::Toolkit;
+            this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
+        }
+        "go-sock" => {
+            this.active_tab = ActiveTab::Toolkit;
+            this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
+        }
+        "go-dec" => {
+            this.active_tab = ActiveTab::Toolkit;
+            this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
+        }
+        "go-wireshark" => {
+            this.active_tab = ActiveTab::Capture;
+            this.capture_sub_tab = state::CaptureSubTab::Packets;
+        }
+        "go-repeater" => {
+            this.active_tab = ActiveTab::Capture;
+            this.capture_sub_tab = state::CaptureSubTab::Repeater;
+        }
+        "go-chaos" => {
+            this.active_tab = ActiveTab::Capture;
+            this.capture_sub_tab = state::CaptureSubTab::Rewrites;
+        }
+        "go-dns-sys" => {
+            this.active_tab = ActiveTab::DnsSettings;
+        }
+        "go-appearance" => {
+            this.active_tab = ActiveTab::Appearance;
+        }
+        _ => {}
+    }
+}
+
+fn render_command_palette_modal(
+    app: &NetPrismApp,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let q = app
+        .cmd_palette_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let items = command_palette_items(&q);
+
+    div()
+        .id("cmd-palette-wrap")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(88.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_command_palette = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("cmd-palette-card")
+                .w(px(560.0))
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .p_3()
+                        .border_b_1()
+                        .border_color(theme::border_hairline())
+                        .child(app.cmd_palette_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("cmd-palette-list")
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(items.into_iter().map(|it| {
+                            let cid = it.id;
+                            div()
+                                .id(SharedString::from(format!("cmd-{}", cid)))
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    execute_command_palette_item(this, cid, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(it.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_tertiary())
+                                                .child(it.desc),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child(it.group),
+                                )
+                        })),
+                ),
+        )
+}
+
+fn render_modal_sheet(
+    app: &NetPrismApp,
+    modal: ActiveModal,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let (title, body, on_submit_label, modal_action): (
+        &'static str,
+        gpui::AnyElement,
+        &'static str,
+        ActiveModal,
+    ) = match modal.clone() {
+        ActiveModal::AddRouteRule => {
+            let kind_hint = match app.new_rule_kind {
+                RuleKind::GeoSite => "示例：youtube、google、openai、github、telegram、netflix、category-ads-all、cn",
+                RuleKind::GeoIp => "示例：cn、private、us、jp",
+                RuleKind::DomainSuffix => "示例：google.com、youtube.com、openai.com",
+                RuleKind::Domain => "示例：api.openai.com",
+                RuleKind::DomainKeyword => "示例：steamcontent、googlevideo",
+                RuleKind::IpCidr => "示例：192.168.0.0/16、10.0.0.0/8",
+                RuleKind::Port => "示例：22 或 22, 2222 或 6443",
+            };
+            (
+                "新增分流规则",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .child("1. 选择规则类型"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(RuleKind::all().into_iter().map(|kind| {
+                                        let active = app.new_rule_kind == kind;
+                                        div()
+                                            .id(SharedString::from(format!("m-rk-{}", kind.badge())))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(if active {
+                                                theme::sys_blue()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                theme::text_on_accent()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.new_rule_kind = kind;
+                                                cx.notify();
+                                            }))
+                                            .child(kind.label())
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(app.rule_pattern_input.clone())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_tertiary())
+                                    .child(kind_hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("常用模板:"),
+                            )
+                            .children(
+                                [
+                                    ("mt-yt", "YouTube", RuleKind::GeoSite, "youtube", "Proxy"),
+                                    ("mt-gg", "Google", RuleKind::GeoSite, "google", "Proxy"),
+                                    ("mt-oai", "OpenAI", RuleKind::GeoSite, "openai", "Proxy"),
+                                    ("mt-gh", "GitHub", RuleKind::GeoSite, "github", "Proxy"),
+                                    ("mt-tg", "Telegram", RuleKind::GeoSite, "telegram", "Proxy"),
+                                    ("mt-ads", "广告拦截", RuleKind::GeoSite, "category-ads-all", "BLOCK"),
+                                    ("mt-ssh", "SSH :22", RuleKind::Port, "22", "DIRECT"),
+                                ]
+                                .into_iter()
+                                .map(|(id, lbl, k, pat, out)| {
+                                    button_subtle(
+                                        id,
+                                        lbl,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.new_rule_kind = k;
+                                            this.new_rule_target = out.to_string();
+                                            this.rule_pattern_input
+                                                .update(cx, |tf, cx| tf.set_value(pat, cx));
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("目标出站:"),
+                            )
+                            .children(["Proxy", "DIRECT", "BLOCK"].into_iter().map(|t| {
+                                let is_sel = app.new_rule_target == t;
+                                div()
+                                    .id(SharedString::from(format!("m-rt-{}", t)))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if is_sel {
+                                        match t {
+                                            "DIRECT" => theme::sys_green(),
+                                            "BLOCK" => theme::sys_red(),
+                                            _ => theme::sys_blue(),
+                                        }
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_sel {
+                                        if matches!(t, "DIRECT" | "BLOCK") {
+                                            rgb(0xffffff)
+                                        } else {
+                                            theme::text_on_accent()
+                                        }
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.new_rule_target = t.to_string();
+                                        cx.notify();
+                                    }))
+                                    .child(t)
+                            }))
+                            .child(outbound_selector_pill(
+                                "modal-new-rule-target",
+                                format!("更多: {}", app.new_rule_target),
+                                theme::sys_blue(),
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_picker(PickerTarget::NewRuleTarget, window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+                "添加规则",
+                ActiveModal::AddRouteRule,
+            )
+        }
+        ActiveModal::AddRewriteRule => (
+            "新增改包规则 (Rewrite / Map / Script)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(app.rw_name_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().flex_1().child(app.rw_host_input.clone()))
+                        .child(div().flex_1().child(app.rw_path_input.clone())),
+                )
+                .child(app.rw_body_input.clone())
+                .child(app.rw_map_remote_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().flex_1().child(app.rw_replace_from_input.clone()))
+                        .child(div().flex_1().child(app.rw_replace_to_input.clone())),
+                )
+                .child(app.rw_script_input.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("支持完整 Surge JS ($request/$response/$done/console.log) 或精简 DSL (resp.json_set)"),
+                )
+                .into_any_element(),
+            "添加改包规则",
+            ActiveModal::AddRewriteRule,
+        ),
+        ActiveModal::AddBreakpointRule => (
+            "新增断点拦截规则",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(app.bp_host_input.clone())
+                .child(app.bp_path_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("拦截阶段:"),
+                        )
+                        .child(button_subtle(
+                            "modal-bp-phase",
+                            if app.new_bp_response {
+                                "RESPONSE (响应阶段)"
+                            } else {
+                                "REQUEST (请求阶段 · 可改写转发)"
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.new_bp_response = !this.new_bp_response;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+            "添加断点",
+            ActiveModal::AddBreakpointRule,
+        ),
+        ActiveModal::AddModule => (
+            "创建自定义模块 (Surge Module)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(app.mod_name_input.clone())
+                .child(app.mod_domain_input.clone())
+                .into_any_element(),
+            "创建模块",
+            ActiveModal::AddModule,
+        ),
+        ActiveModal::ImportSgModule => (
+            "导入 Surge .sgmodule 模块 (支持本地文本或 https:// URL)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child("粘贴 .sgmodule 内容或远程订阅 URL，将自动下载并解析 script-path=https://... 中的 JS 脚本"),
+                )
+                .child(app.sgmodule_input.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("留空直接点「导入模块」将载入内置演示 .sgmodule 模块。"),
+                )
+                .into_any_element(),
+            "导入模块",
+            ActiveModal::ImportSgModule,
+        ),
+        ActiveModal::AddCronScript => (
+            "新建定时脚本 (Surge Cron Script)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(app.cron_name_input.clone())
+                .child(app.cron_script_input.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("支持 $persistentStore.read/write、$notification.post 与 console.log，默认每 300s 执行一次"),
+                )
+                .into_any_element(),
+            "创建定时脚本",
+            ActiveModal::AddCronScript,
+        ),
+        ActiveModal::AttachExtraMatcher(rule_id) => {
+            let rname = app
+                .config
+                .app_rules
+                .iter()
+                .find(|r| r.id == rule_id)
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| "应用规则".into());
+            (
+                "附加子进程 / 目录",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(format!("归入分组: {}（与主程序共用同一代理节点）", rname)),
+                    )
+                    .child(app.app_extra_matcher_input.clone())
+                    .into_any_element(),
+                "附加到分组",
+                ActiveModal::AttachExtraMatcher(rule_id),
+            )
+        }
+    };
+
+    div()
+        .id("modal-sheet-wrap")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.active_modal = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("surge-modal-sheet")
+                .w(px(520.0))
+                .p_4()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .child(button_subtle(
+                            "btn-modal-close",
+                            "取消",
+                            cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(button_subtle(
+                            "btn-modal-cancel",
+                            "取消",
+                            cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_primary(
+                            "btn-modal-confirm",
+                            on_submit_label,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let should_close = match &modal_action {
+                                    ActiveModal::AddRouteRule => this.add_route_rule(cx),
+                                    ActiveModal::AddRewriteRule => this.add_rewrite_rule(cx),
+                                    ActiveModal::AddBreakpointRule => this.add_breakpoint_rule(cx),
+                                    ActiveModal::AddModule => this.add_custom_module(cx),
+                                    ActiveModal::ImportSgModule => {
+                                        this.import_sgmodule_input(cx);
+                                        true
+                                    }
+                                    ActiveModal::AddCronScript => this.add_cron_script(cx),
+                                    ActiveModal::AttachExtraMatcher(id) => {
+                                        this.selected_app_rule_id = Some(id.clone());
+                                        this.attach_extra_matcher_to_selected(cx)
+                                    }
+                                };
+                                if should_close {
+                                    this.active_modal = None;
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+}
+
+fn render_profile_dropdown(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let profiles = app.profile_store.profiles.clone();
+    let active_id = app.profile_store.active_id.clone();
+
+    div()
+        .id("profile-dropdown-panel")
+        .absolute()
+        .top(px(86.0))
+        .left(px(12.0))
+        .w(px(280.0))
+        .p_2p5()
+        .rounded_xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .px_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child("配置 Profile 切换"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(profiles.into_iter().map(|p| {
+                    let is_act = p.id == active_id;
+                    let pid_sw = p.id.clone();
+                    let pid_del = p.id.clone();
+                    div()
+                        .id(SharedString::from(format!("prof-item-{}", p.id)))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(if is_act {
+                            theme::bg_nav_selected()
+                        } else {
+                            theme::bg_group()
+                        })
+                        .hover(|s| {
+                            s.bg(if is_act {
+                                theme::sys_blue_hover()
+                            } else {
+                                theme::bg_row_hover()
+                            })
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.switch_profile(&pid_sw, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(if is_act {
+                                    icon(IconKind::Check, 13.0, theme::text_on_accent())
+                                        .into_any_element()
+                                } else {
+                                    div().w(px(13.0)).into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if is_act {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_act {
+                                            theme::text_on_accent()
+                                        } else {
+                                            theme::text_primary()
+                                        })
+                                        .child(p.name),
+                                ),
+                        )
+                        .child(if app.profile_store.profiles.len() > 1 {
+                            button_danger_ghost(
+                                SharedString::from(format!("prof-del-{}", p.id)),
+                                "删",
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_profile(&pid_del, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
+                })),
+        )
+        .child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_row()
+                .gap_1p5()
+                .child(div().flex_1().child(app.new_profile_input.clone()))
+                .child(button_primary(
+                    "btn-prof-create",
+                    "新建",
+                    cx.listener(|this, _, _, cx| {
+                        this.create_new_profile(cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(icon(IconKind::Plus, 12.0, theme::text_tertiary())),
+        )
+}
+
+fn render_policy_picker_modal(
+    app: &NetPrismApp,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let q = app
+        .picker_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let tags: Vec<String> = app
+        .config
+        .outbound_tags()
+        .into_iter()
+        .filter(|t| q.is_empty() || t.to_ascii_lowercase().contains(&q))
+        .collect();
+
+    div()
+        .id("policy-picker-wrap")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.active_picker = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("policy-picker-card")
+                .w(px(380.0))
+                .max_h(px(440.0))
+                .p_3p5()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(IconKind::Search, 13.0, theme::text_tertiary()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("选择策略组 / 出站节点"),
+                        ),
+                )
+                .child(app.picker_search_input.clone())
+                .child(
+                    div()
+                        .id("picker-scroll-list")
+                        .max_h(px(310.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(tags.into_iter().map(|tag| {
+                            let is_grp = app.config.policy_groups.iter().any(|g| g.tag == tag);
+                            let tag_pick = tag.clone();
+                            div()
+                                .id(SharedString::from(format!("pick-opt-{}", tag)))
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_picker_choice(&tag_pick);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(
+                                            if is_grp {
+                                                IconKind::Policy
+                                            } else {
+                                                IconKind::Zap
+                                            },
+                                            13.0,
+                                            if is_grp {
+                                                theme::sys_teal()
+                                            } else {
+                                                theme::sys_blue()
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme::text_primary())
+                                                .child(tag),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child(if is_grp { "策略组" } else { "节点" }),
+                                )
+                        })),
+                ),
+        )
+}
+
+fn render_context_menu(
+    menu: &ContextMenuState,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let left = px(f32::from(menu.position.x).clamp(12.0, 1020.0));
+    let top = px(f32::from(menu.position.y).clamp(12.0, 580.0));
+
+    let items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> =
+        match &menu.target {
+            ContextMenuTarget::CaptureFlow(ex) => {
+                let host = ex.host.clone();
+                let host_d = ex.host.clone();
+                let host_b = ex.host.clone();
+                let host_bp = ex.host.clone();
+                let path_bp = ex.path.clone();
+                let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
+                let curl = netprism_mitm::format_curl(ex);
+                vec![
+                    (
+                        "cm-add-proxy",
+                        format!("域名 {} → Proxy", host),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host, "Proxy")),
+                    ),
+                    (
+                        "cm-add-direct",
+                        format!("域名 {} → DIRECT", host_d),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host_d, "DIRECT")),
+                    ),
+                    (
+                        "cm-add-block",
+                        format!("域名 {} → BLOCK", host_b),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host_b, "BLOCK")),
+                    ),
+                    (
+                        "cm-add-bp",
+                        "为此路径添加断点拦截".into(),
+                        Box::new(move |app, _| app.quick_add_breakpoint(&host_bp, &path_bp)),
+                    ),
+                    (
+                        "cm-replay",
+                        "重放此请求 (Replay)".into(),
+                        Box::new(|app, _| app.replay_selected_capture()),
+                    ),
+                    (
+                        "cm-copy-url",
+                        "复制完整 URL".into(),
+                        Box::new(move |app, cx| app.copy_text(url.clone(), "URL", cx)),
+                    ),
+                    (
+                        "cm-copy-curl",
+                        "复制 cURL 命令".into(),
+                        Box::new(move |app, cx| app.copy_text(curl.clone(), "cURL", cx)),
+                    ),
+                ]
+            }
+            ContextMenuTarget::ActiveConn(conn) => {
+                let host = conn.host.clone();
+                let host_d = conn.host.clone();
+                let host_b = conn.host.clone();
+                let cid = conn.id.clone();
+                vec![
+                    (
+                        "cm-c-proxy",
+                        format!("域名 {} → Proxy", host),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host, "Proxy")),
+                    ),
+                    (
+                        "cm-c-direct",
+                        format!("域名 {} → DIRECT", host_d),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host_d, "DIRECT")),
+                    ),
+                    (
+                        "cm-c-block",
+                        format!("域名 {} → BLOCK", host_b),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&host_b, "BLOCK")),
+                    ),
+                    (
+                        "cm-c-kill",
+                        "立即断开此连接".into(),
+                        Box::new(move |app, _| app.kill_connection(&cid)),
+                    ),
+                ]
+            }
+        };
+
+    div()
+        .id("context-menu-panel")
+        .absolute()
+        .left(left)
+        .top(top)
+        .w(px(230.0))
+        .p_1p5()
+        .rounded_xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .children(items.into_iter().map(|(id, label, action)| {
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .hover(|s| s.bg(theme::sys_blue()).text_color(rgb(0xffffff)))
+                .text_xs()
+                .text_color(theme::text_primary())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    action(this, cx);
+                    cx.notify();
+                }))
+                .child(label)
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_item_custom(
+    id: SharedString,
+    ico: IconKind,
+    label: &'static str,
+    badge: Option<String>,
+    alert: bool,
+    collapsed: bool,
+    tab: ActiveTab,
+    active: ActiveTab,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement + use<> {
+    let selected = tab == active;
+    let fg = if selected {
+        theme::text_on_accent()
+    } else {
+        theme::text_primary()
+    };
+    let ico_color = if selected {
+        theme::text_on_accent()
+    } else {
+        theme::text_secondary()
+    };
+    div()
+        .id(id)
+        .px(px(if collapsed { 0.0 } else { 10.0 }))
+        .py_1p5()
+        .rounded_lg()
+        .bg(if selected {
+            theme::bg_nav_selected()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .hover(|s| {
+            s.bg(if selected {
+                theme::bg_nav_selected()
+            } else {
+                theme::bg_row_hover()
+            })
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .text_sm()
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.active_tab = tab;
+            if tab == ActiveTab::Toolkit
+                && this.listening_ports.is_empty()
+                && !this.radar_loading
+            {
+                this.refresh_network_radar();
+            }
+            cx.notify();
+        }))
+        .child(if collapsed {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(ico, 17.0, ico_color))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon(ico, 15.0, ico_color))
+                .child(label)
+                .into_any_element()
+        })
+        .children((!collapsed).then(|| badge).flatten().map(|b| {
+            div()
+                .px_1p5()
+                .py(px(1.0))
+                .rounded_full()
+                .bg(if selected {
+                    gpui::rgba(0xffffff33)
+                } else if alert {
+                    theme::tint_amber()
+                } else {
+                    theme::bg_pill()
+                })
+                .font_family(mono_font())
+                .text_xs()
+                .text_color(if selected {
+                    theme::text_on_accent()
+                } else if alert {
+                    theme::sys_amber()
+                } else {
+                    theme::text_tertiary()
+                })
+                .child(b)
+        }))
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "netprism_app=info,netprism_mitm=info".into()),
+        )
+        .init();
+
+    let app = application().with_quit_mode(gpui::QuitMode::Default);
+    app.on_reopen(|cx: &mut App| {
+        if cx.windows().is_empty() {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                open_main_window(cx, entity);
+            }
+        } else {
+            cx.activate(true);
+        }
+    });
+    app.run(|cx: &mut App| {
+            cx.on_action(|_: &QuitApp, cx| cx.quit());
+            cx.set_menus(vec![Menu {
+                name: "NetPrism".into(),
+                items: vec![MenuItem::action("退出 NetPrism", QuitApp)],
+                disabled: false,
+            }]);
+
+            let app_entity = cx.new(|cx| NetPrismApp::new(cx));
+            cx.set_global(SharedAppState(app_entity.clone()));
+
+            open_main_window(cx, app_entity);
+        });
+}

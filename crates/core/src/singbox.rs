@@ -1,0 +1,1153 @@
+use crate::model::{
+    AppConfig, AppMatcher, InboundMode, PolicyGroup, PolicyGroupKind, ProxyMode, ProxyNode,
+    ProxyProtocol, RuleKind,
+};
+use serde_json::{Map, Value, json};
+
+pub struct SingBoxCompiler;
+
+impl SingBoxCompiler {
+    /// Compiles `AppConfig` into a **sing-box 1.12–1.14 native JSON configuration**
+    /// with zero legacy/deprecated fields:
+    /// - Typed DNS servers (`https`, `tls`, `udp`, `local`, `fakeip`)
+    /// - Custom Hosts via DNS rule `action: "predefined"` + `answer`
+    /// - Route actions (`sniff`, `hijack-dns`, `reject`)
+    /// - Policy groups (`selector` / `urltest`)
+    /// - Multi-process gaming bypass & MITM `auth_user` SOCKS5 egress return
+    pub fn compile(config: &AppConfig) -> Value {
+        let valid_outbounds = valid_outbound_tags(config);
+        let raw_final = match config.mode {
+            ProxyMode::Direct => "DIRECT".to_string(),
+            ProxyMode::Global | ProxyMode::Rule => config.default_outbound.clone(),
+        };
+        let final_outbound = if valid_outbounds.contains(&raw_final) {
+            raw_final
+        } else {
+            "DIRECT".to_string()
+        };
+
+        let dns = build_dns(config, &final_outbound);
+        let inbounds = build_inbounds(config, &valid_outbounds);
+        let outbounds = build_outbounds(config, &valid_outbounds);
+        let (rules, rule_sets) = build_route_rules(config, &valid_outbounds, &final_outbound);
+
+        let mut route = Map::new();
+        route.insert("default_domain_resolver".into(), json!("dns-local"));
+        route.insert("auto_detect_interface".into(), json!(true));
+        if !rule_sets.is_empty() {
+            route.insert("rule_set".into(), json!(rule_sets));
+        }
+        route.insert("rules".into(), json!(rules));
+        route.insert("final".into(), json!(final_outbound));
+
+        json!({
+            "log": {
+                "level": "info",
+                "timestamp": true
+            },
+            "dns": dns,
+            "inbounds": inbounds,
+            "outbounds": outbounds,
+            "route": Value::Object(route),
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:9090"
+                }
+            }
+        })
+    }
+}
+
+/// Outbound tags excluding virtual action target `BLOCK` (which compiles to `action: "reject"`).
+fn valid_outbound_tags(config: &AppConfig) -> Vec<String> {
+    let mut tags: Vec<String> = config
+        .outbound_tags()
+        .into_iter()
+        .filter(|t| t != "BLOCK")
+        .collect();
+    if !tags.iter().any(|t| t == "DIRECT") {
+        tags.push("DIRECT".to_string());
+    }
+    tags
+}
+
+fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
+    let local_detour = "DIRECT";
+    let remote_detour = if final_outbound == "DIRECT" {
+        None
+    } else {
+        Some(final_outbound)
+    };
+
+    let mut servers = vec![
+        parse_dns_server("dns-local", &config.dns.local_dns, Some(local_detour)),
+        parse_dns_server("dns-remote", &config.dns.remote_dns, remote_detour),
+        parse_dns_server("dns-fallback", &config.dns.fallback_dns, remote_detour),
+    ];
+
+    if config.dns.fake_ip_enabled {
+        servers.push(json!({
+            "tag": "dns-fakeip",
+            "type": "fakeip",
+            "inet4_range": config.dns.fake_ip_inet4_range
+        }));
+    }
+
+    let mut dns_rules = Vec::new();
+
+    // Custom Hosts mapped cleanly via sing-box 1.12+ DNS rule `action: "predefined"`.
+    let active_hosts: Vec<_> = config
+        .dns
+        .hosts
+        .iter()
+        .filter(|h| h.enabled && !h.domain.trim().is_empty() && !h.ip.trim().is_empty())
+        .collect();
+    if !active_hosts.is_empty() {
+        let domains: Vec<String> = active_hosts.iter().map(|h| h.domain.trim().to_string()).collect();
+        let answers: Vec<String> = active_hosts
+            .iter()
+            .map(|h| {
+                let d = h.domain.trim().trim_end_matches('.');
+                format!("{}. 300 IN A {}", d, h.ip.trim())
+            })
+            .collect();
+        dns_rules.push(json!({
+            "domain": domains,
+            "action": "predefined",
+            "answer": answers
+        }));
+    }
+
+    if config.dns.bypass_cn_dns {
+        dns_rules.push(json!({
+            "domain_suffix": ["cn"],
+            "server": "dns-local"
+        }));
+    }
+
+    if config.dns.fake_ip_enabled {
+        let excludes: Vec<&str> = config
+            .dns
+            .fake_ip_exclude
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !excludes.is_empty() {
+            dns_rules.push(json!({
+                "domain_suffix": excludes,
+                "server": "dns-local"
+            }));
+        }
+        dns_rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "server": "dns-fakeip"
+        }));
+    }
+
+    json!({
+        "servers": servers,
+        "rules": dns_rules,
+        "final": "dns-remote",
+        "strategy": config.dns.strategy.as_singbox_str()
+    })
+}
+
+fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("local") || trimmed.is_empty() {
+        return json!({
+            "tag": tag,
+            "type": "local"
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let (hostport, path) = match rest.split_once('/') {
+            Some((h, p)) => (h, format!("/{}", p)),
+            None => (rest, "/dns-query".to_string()),
+        };
+        let (server, port) = split_host_port(hostport, 443);
+        let mut obj = Map::new();
+        obj.insert("tag".into(), json!(tag));
+        obj.insert("type".into(), json!("https"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        obj.insert("path".into(), json!(path));
+        if server.parse::<std::net::IpAddr>().is_err() {
+            obj.insert("domain_resolver".into(), json!("dns-local"));
+        }
+        if let Some(d) = detour {
+            if d != "DIRECT" {
+                obj.insert("detour".into(), json!(d));
+            }
+        }
+        return Value::Object(obj);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let (server, port) = split_host_port(rest, 853);
+        let mut obj = Map::new();
+        obj.insert("tag".into(), json!(tag));
+        obj.insert("type".into(), json!("tls"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        if server.parse::<std::net::IpAddr>().is_err() {
+            obj.insert("domain_resolver".into(), json!("dns-local"));
+        }
+        if let Some(d) = detour {
+            if d != "DIRECT" {
+                obj.insert("detour".into(), json!(d));
+            }
+        }
+        return Value::Object(obj);
+    }
+
+    let bare = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
+    let (server, port) = split_host_port(bare, 53);
+    json!({
+        "tag": tag,
+        "type": "udp",
+        "server": server,
+        "server_port": port
+    })
+}
+
+fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
+    if let Some((h, p)) = input.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.trim_matches(['[', ']']).to_string(), port);
+        }
+    }
+    (input.trim_matches(['[', ']']).to_string(), default_port)
+}
+
+fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
+    let mut inbounds = Vec::new();
+
+    if matches!(config.inbound_mode, InboundMode::Tun | InboundMode::Mixed) {
+        let mut tun = Map::new();
+        tun.insert("type".into(), json!("tun"));
+        tun.insert("tag".into(), json!("tun-in"));
+        tun.insert("interface_name".into(), json!("utun-netprism"));
+        tun.insert("address".into(), json!(["172.19.0.1/30"]));
+        tun.insert("mtu".into(), json!(config.tun.mtu.clamp(1280, 9000)));
+        tun.insert("auto_route".into(), json!(true));
+        tun.insert("strict_route".into(), json!(config.tun.strict_route));
+        tun.insert(
+            "stack".into(),
+            json!(match config.tun.stack.as_str() {
+                "system" => "system",
+                "gvisor" => "gvisor",
+                _ => "mixed",
+            }),
+        );
+        let excludes: Vec<String> = config
+            .tun
+            .route_exclude_address
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !excludes.is_empty() {
+            tun.insert("route_exclude_address".into(), json!(excludes));
+        }
+        inbounds.push(Value::Object(tun));
+    }
+
+    if matches!(
+        config.inbound_mode,
+        InboundMode::SystemProxy | InboundMode::Mixed
+    ) {
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+            "listen_port": config.mixed_port
+        }));
+    }
+
+    let users: Vec<Value> = valid_outbounds
+        .iter()
+        .map(|tag| {
+            json!({
+                "username": tag,
+                "password": "np"
+            })
+        })
+        .collect();
+
+    inbounds.push(json!({
+        "type": "socks",
+        "tag": "mitm-egress-in",
+        "listen": "127.0.0.1",
+        "listen_port": config.mitm.egress_socks_port,
+        "users": users
+    }));
+
+    inbounds
+}
+
+fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
+    let mut outbounds = vec![json!({
+        "type": "http",
+        "tag": "mitm-in",
+        "server": "127.0.0.1",
+        "server_port": config.mitm.listen_port
+    })];
+
+    for group in &config.policy_groups {
+        outbounds.push(compile_policy_group(group, valid_outbounds));
+    }
+
+    for node in &config.nodes {
+        if node.protocol == ProxyProtocol::Block {
+            continue;
+        }
+        outbounds.push(compile_node(node));
+    }
+
+    if !config.nodes.iter().any(|n| n.tag == "DIRECT") {
+        outbounds.push(json!({ "type": "direct", "tag": "DIRECT" }));
+    }
+
+    outbounds
+}
+
+fn compile_policy_group(group: &PolicyGroup, valid_outbounds: &[String]) -> Value {
+    let members: Vec<String> = group
+        .members
+        .iter()
+        .filter(|m| *m != "BLOCK" && **m != group.tag && valid_outbounds.contains(m))
+        .cloned()
+        .collect();
+    let members = if members.is_empty() {
+        vec!["DIRECT".to_string()]
+    } else {
+        members
+    };
+    let default_sel = if members.contains(&group.selected) {
+        group.selected.clone()
+    } else {
+        members[0].clone()
+    };
+
+    match group.kind {
+        PolicyGroupKind::Select => json!({
+            "type": "selector",
+            "tag": group.tag,
+            "outbounds": members,
+            "default": default_sel
+        }),
+        PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback => json!({
+            "type": "urltest",
+            "tag": group.tag,
+            "outbounds": members,
+            "url": group.test_url,
+            "interval": "3m",
+            "tolerance": 50
+        }),
+    }
+}
+
+fn compile_node(node: &ProxyNode) -> Value {
+    match node.protocol {
+        ProxyProtocol::Direct => json!({ "type": "direct", "tag": node.tag }),
+        ProxyProtocol::Block => json!({ "type": "direct", "tag": node.tag }),
+        ProxyProtocol::Shadowsocks => json!({
+            "type": "shadowsocks",
+            "tag": node.tag,
+            "server": node.server,
+            "server_port": node.port,
+            "method": node.method_or_flow,
+            "password": node.password_or_uuid
+        }),
+        ProxyProtocol::Trojan => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("trojan"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("password".into(), json!(node.password_or_uuid));
+            if node.tls {
+                obj.insert("tls".into(), build_tls_object(node));
+            }
+            Value::Object(obj)
+        }
+        ProxyProtocol::Vless => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("vless"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("uuid".into(), json!(node.password_or_uuid));
+            if !node.method_or_flow.is_empty() {
+                obj.insert("flow".into(), json!(node.method_or_flow));
+            }
+            if node.tls {
+                obj.insert("tls".into(), build_tls_object(node));
+            }
+            Value::Object(obj)
+        }
+        ProxyProtocol::Vmess => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("vmess"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("uuid".into(), json!(node.password_or_uuid));
+            if node.tls {
+                obj.insert("tls".into(), build_tls_object(node));
+            }
+            Value::Object(obj)
+        }
+        ProxyProtocol::Hysteria2 => json!({
+            "type": "hysteria2",
+            "tag": node.tag,
+            "server": node.server,
+            "server_port": node.port,
+            "password": node.password_or_uuid,
+            "tls": build_tls_object(node)
+        }),
+        ProxyProtocol::Tuic => json!({
+            "type": "tuic",
+            "tag": node.tag,
+            "server": node.server,
+            "server_port": node.port,
+            "uuid": node.password_or_uuid,
+            "password": node.method_or_flow,
+            "tls": build_tls_object(node)
+        }),
+        ProxyProtocol::Socks5 => json!({
+            "type": "socks",
+            "tag": node.tag,
+            "server": node.server,
+            "server_port": node.port,
+            "version": "5"
+        }),
+        ProxyProtocol::Http => json!({
+            "type": "http",
+            "tag": node.tag,
+            "server": node.server,
+            "server_port": node.port
+        }),
+    }
+}
+
+fn build_tls_object(node: &ProxyNode) -> Value {
+    let mut tls = Map::new();
+    tls.insert("enabled".into(), json!(true));
+    if let Some(sni) = &node.sni {
+        tls.insert("server_name".into(), json!(sni));
+    }
+    if let Some(pbk) = &node.reality_public_key {
+        let mut reality = Map::new();
+        reality.insert("enabled".into(), json!(true));
+        reality.insert("public_key".into(), json!(pbk));
+        if let Some(sid) = &node.reality_short_id {
+            reality.insert("short_id".into(), json!(sid));
+        }
+        tls.insert("reality".into(), Value::Object(reality));
+        // sing-box requires uTLS enabled for Reality clients.
+        tls.insert(
+            "utls".into(),
+            json!({
+                "enabled": true,
+                "fingerprint": "chrome"
+            }),
+        );
+    }
+    Value::Object(tls)
+}
+
+fn build_route_rules(
+    config: &AppConfig,
+    valid_outbounds: &[String],
+    final_outbound: &str,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut rules = vec![
+        // 1. Hijack DNS traffic action first (replaces deprecated `dns-out` outbound).
+        json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }),
+    ];
+
+    // 2. Private IP direct bypass before sniffing so LAN SSH / databases / AirDrop never stall.
+    if config.tun.direct_private_ip {
+        rules.push(json!({
+            "ip_is_private": true,
+            "outbound": "DIRECT"
+        }));
+    }
+
+    // 3. Anti-deadlock protocol sniffing: skip blocking sniff on server-speaks-first
+    //    protocols (SSH/Termius/MySQL/PostgreSQL/Redis/SMTP/RDP/VNC) so they never hang.
+    if config.tun.bypass_sniff_server_first
+        && (!config.tun.bypass_sniff_ports.is_empty()
+            || !config.tun.bypass_sniff_processes.is_empty())
+    {
+        let mut sub_rules = Vec::new();
+        if !config.tun.bypass_sniff_ports.is_empty() {
+            sub_rules.push(json!({
+                "port": config.tun.bypass_sniff_ports,
+                "invert": true
+            }));
+        }
+        let procs: Vec<&str> = config
+            .tun
+            .bypass_sniff_processes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !procs.is_empty() {
+            sub_rules.push(json!({
+                "process_name": procs,
+                "invert": true
+            }));
+        }
+        rules.push(json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": sub_rules,
+            "action": "sniff",
+            "timeout": "300ms"
+        }));
+    } else {
+        rules.push(json!({
+            "action": "sniff",
+            "timeout": "300ms"
+        }));
+    }
+    let mut rule_sets: Vec<Value> = Vec::new();
+    let mut seen_rule_sets: Vec<String> = Vec::new();
+
+    // 3. MITM egress return rules: route traffic coming back from `netprism-mitm`
+    //    directly to the outbound specified by SOCKS5 `auth_user`.
+    for tag in valid_outbounds {
+        rules.push(json!({
+            "inbound": ["mitm-egress-in"],
+            "auth_user": [tag],
+            "outbound": tag
+        }));
+    }
+
+    if config.mode == ProxyMode::Rule {
+        // 4. Per-app and multi-process rules (highest priority after DNS/egress).
+        for app_rule in config.app_rules.iter().filter(|r| r.enabled) {
+            let mut all_matchers = vec![&app_rule.matcher];
+            all_matchers.extend(app_rule.extra_matchers.iter());
+
+            for matcher in all_matchers {
+                let (match_key, match_val) = matcher_to_singbox_field(matcher);
+
+                if app_rule.target_outbound == "BLOCK" {
+                    let mut reject_rule = Map::new();
+                    reject_rule.insert(match_key.into(), match_val);
+                    reject_rule.insert("action".into(), json!("reject"));
+                    rules.push(Value::Object(reject_rule));
+                    continue;
+                }
+
+                if config.mitm.enabled && app_rule.mitm_enabled {
+                    if config.mitm.quic_downgrade {
+                        let mut quic_rule = Map::new();
+                        quic_rule.insert(match_key.into(), match_val.clone());
+                        quic_rule.insert("network".into(), json!("udp"));
+                        quic_rule.insert("port".into(), json!([443]));
+                        quic_rule.insert("action".into(), json!("reject"));
+                        rules.push(Value::Object(quic_rule));
+                    }
+
+                    let mut tcp_mitm_rule = Map::new();
+                    tcp_mitm_rule.insert(match_key.into(), match_val.clone());
+                    tcp_mitm_rule.insert("network".into(), json!("tcp"));
+                    tcp_mitm_rule.insert("outbound".into(), json!("mitm-in"));
+                    rules.push(Value::Object(tcp_mitm_rule));
+                }
+
+                let resolved_target = if valid_outbounds.contains(&app_rule.target_outbound) {
+                    app_rule.target_outbound.as_str()
+                } else {
+                    final_outbound
+                };
+                let mut direct_outbound_rule = Map::new();
+                direct_outbound_rule.insert(match_key.into(), match_val);
+                direct_outbound_rule.insert("outbound".into(), json!(resolved_target));
+                rules.push(Value::Object(direct_outbound_rule));
+            }
+        }
+
+        // 5. Rules contributed by enabled Surge Modules.
+        for module in config.modules.iter().filter(|m| m.enabled) {
+            for rr in module.rules.iter().filter(|r| r.enabled) {
+                if let Some(val) = compile_route_rule(
+                    rr.kind,
+                    &rr.pattern,
+                    &rr.target_outbound,
+                    valid_outbounds,
+                    final_outbound,
+                    &mut rule_sets,
+                    &mut seen_rule_sets,
+                ) {
+                    rules.push(val);
+                }
+            }
+        }
+
+        // 6. Domain / IP / Geo rules in user-defined priority order.
+        for rr in config.route_rules.iter().filter(|r| r.enabled) {
+            if let Some(val) = compile_route_rule(
+                rr.kind,
+                &rr.pattern,
+                &rr.target_outbound,
+                valid_outbounds,
+                final_outbound,
+                &mut rule_sets,
+                &mut seen_rule_sets,
+            ) {
+                rules.push(val);
+            }
+        }
+    }
+
+    (rules, rule_sets)
+}
+
+fn push_remote_rule_set(
+    tag: &str,
+    url: &str,
+    final_outbound: &str,
+    rule_sets: &mut Vec<Value>,
+    seen: &mut Vec<String>,
+) {
+    if seen.iter().any(|s| s == tag) {
+        return;
+    }
+    seen.push(tag.to_string());
+    let mut rs = Map::new();
+    rs.insert("tag".into(), json!(tag));
+    rs.insert("type".into(), json!("remote"));
+    rs.insert("format".into(), json!("binary"));
+    rs.insert("url".into(), json!(url));
+    rs.insert("update_interval".into(), json!("1d"));
+    if final_outbound != "DIRECT" {
+        rs.insert("download_detour".into(), json!(final_outbound));
+    }
+    rule_sets.push(Value::Object(rs));
+}
+
+fn compile_route_rule(
+    kind: RuleKind,
+    raw_pattern: &str,
+    target: &str,
+    valid_outbounds: &[String],
+    final_outbound: &str,
+    rule_sets: &mut Vec<Value>,
+    seen_rule_sets: &mut Vec<String>,
+) -> Option<Value> {
+    let pattern = raw_pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+
+    let mut obj = Map::new();
+    match kind {
+        RuleKind::Domain => {
+            obj.insert("domain".into(), json!([pattern]));
+        }
+        RuleKind::DomainSuffix => {
+            obj.insert("domain_suffix".into(), json!([pattern]));
+        }
+        RuleKind::DomainKeyword => {
+            obj.insert("domain_keyword".into(), json!([pattern]));
+        }
+        RuleKind::IpCidr => {
+            obj.insert("ip_cidr".into(), json!([pattern]));
+        }
+        RuleKind::Port => {
+            let ports: Vec<u16> = pattern
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u16>().ok())
+                .collect();
+            if ports.is_empty() {
+                return None;
+            }
+            obj.insert("port".into(), json!(ports));
+        }
+        RuleKind::GeoSite => {
+            let norm = pattern.to_ascii_lowercase();
+            let tag = format!("geosite-{}", norm);
+            let url = format!(
+                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs",
+                norm
+            );
+            push_remote_rule_set(&tag, &url, final_outbound, rule_sets, seen_rule_sets);
+            obj.insert("rule_set".into(), json!([tag]));
+        }
+        RuleKind::GeoIp => {
+            let norm = pattern.to_ascii_lowercase();
+            match norm.as_str() {
+                "private" | "lan" => {
+                    obj.insert("ip_is_private".into(), json!(true));
+                }
+                _ => {
+                    let tag = format!("geoip-{}", norm);
+                    let url = format!(
+                        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{}.srs",
+                        norm
+                    );
+                    push_remote_rule_set(&tag, &url, final_outbound, rule_sets, seen_rule_sets);
+                    obj.insert("rule_set".into(), json!([tag]));
+                }
+            }
+        }
+    }
+
+    if target == "BLOCK" {
+        obj.insert("action".into(), json!("reject"));
+    } else {
+        let resolved = if valid_outbounds.iter().any(|t| t == target) {
+            target
+        } else {
+            final_outbound
+        };
+        obj.insert("outbound".into(), json!(resolved));
+    }
+
+    Some(Value::Object(obj))
+}
+
+fn matcher_to_singbox_field(matcher: &AppMatcher) -> (&'static str, Value) {
+    match matcher {
+        AppMatcher::ProcessName(name) => ("process_name", json!([name])),
+        AppMatcher::ProcessPath(path) => ("process_path", json!([path])),
+        AppMatcher::DirectoryPrefix(dir) => ("process_path_regex", json!([directory_to_regex(dir)])),
+    }
+}
+
+fn directory_to_regex(dir: &str) -> String {
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let escaped = escape_regex(trimmed);
+    if trimmed.contains('\\') {
+        format!("^{}[\\\\/].*", escaped)
+    } else {
+        format!("^{}/.*", escaped)
+    }
+}
+
+fn escape_regex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AppRule;
+
+    #[test]
+    fn multi_game_rules_bypass_mitm() {
+        let mut config = AppConfig::sample_default();
+        config.mitm.enabled = true;
+        config.app_rules = vec![
+            AppRule {
+                id: "g1".into(),
+                display_name: "Game A".into(),
+                matcher: AppMatcher::DirectoryPrefix("/Applications/GameA.app".into()),
+                extra_matchers: vec![AppMatcher::ProcessName("GameALauncher".into())],
+                target_outbound: "JP-Game-HY2".into(),
+                mitm_enabled: false,
+                enabled: true,
+            },
+            AppRule {
+                id: "g2".into(),
+                display_name: "Game B".into(),
+                matcher: AppMatcher::DirectoryPrefix(r"C:\Games\GameB".into()),
+                extra_matchers: Vec::new(),
+                target_outbound: "SG-LowLatency-VLESS".into(),
+                mitm_enabled: false,
+                enabled: true,
+            },
+        ];
+
+        let compiled = SingBoxCompiler::compile(&config);
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+
+        let game_a_rule = rules
+            .iter()
+            .find(|r| r["process_path_regex"][0].as_str() == Some("^/Applications/GameA\\.app/.*"))
+            .unwrap();
+        assert_eq!(game_a_rule["outbound"], "JP-Game-HY2");
+
+        let game_b_rule = rules
+            .iter()
+            .find(|r| {
+                r["process_path_regex"][0]
+                    .as_str()
+                    .map(|s| s.contains("GameB"))
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        assert_eq!(game_b_rule["outbound"], "SG-LowLatency-VLESS");
+
+        assert!(!rules.iter().any(|r| r["outbound"] == "mitm-in"));
+    }
+
+    #[test]
+    fn mitm_enabled_app_compiles_quic_reject_and_egress_bypass() {
+        let mut config = AppConfig::sample_default();
+        config.mitm.enabled = true;
+        config.mitm.quic_downgrade = true;
+        config.app_rules = vec![AppRule {
+            id: "dev".into(),
+            display_name: "Dev Chrome".into(),
+            matcher: AppMatcher::ProcessName("Google Chrome".into()),
+            extra_matchers: Vec::new(),
+            target_outbound: "US-General-Trojan".into(),
+            mitm_enabled: true,
+            enabled: true,
+        }];
+
+        let compiled = SingBoxCompiler::compile(&config);
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+
+        assert!(rules.iter().any(|r| {
+            r["inbound"][0] == "mitm-egress-in"
+                && r["auth_user"][0] == "US-General-Trojan"
+                && r["outbound"] == "US-General-Trojan"
+        }));
+
+        assert!(rules.iter().any(|r| {
+            r["process_name"][0] == "Google Chrome"
+                && r["network"] == "udp"
+                && r["port"][0] == 443
+                && r["action"] == "reject"
+        }));
+
+        assert!(rules.iter().any(|r| {
+            r["process_name"][0] == "Google Chrome"
+                && r["network"] == "tcp"
+                && r["outbound"] == "mitm-in"
+        }));
+    }
+
+    #[test]
+    fn compiles_singbox_114_dns_fakeip_hosts_policy_groups_and_route_rules() {
+        let config = AppConfig::sample_default();
+        let compiled = SingBoxCompiler::compile(&config);
+
+        assert_eq!(compiled["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(compiled["dns"]["final"], "dns-remote");
+        assert_eq!(compiled["route"]["default_domain_resolver"], "dns-local");
+
+        let dns_servers = compiled["dns"]["servers"].as_array().unwrap();
+        assert!(
+            dns_servers
+                .iter()
+                .any(|s| s["tag"] == "dns-fakeip" && s["type"] == "fakeip" && s["inet4_range"] == "198.18.0.0/15")
+        );
+        assert!(
+            dns_servers
+                .iter()
+                .any(|s| s["tag"] == "dns-remote" && s["type"] == "https" && s["server"] == "1.1.1.1")
+        );
+        let dns_rules = compiled["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["action"] == "predefined"
+                && r["answer"][0].as_str() == Some("dev.local. 300 IN A 127.0.0.1")
+        }));
+
+        let outbounds = compiled["outbounds"].as_array().unwrap();
+        assert!(
+            outbounds
+                .iter()
+                .any(|o| o["tag"] == "Proxy" && o["type"] == "selector")
+        );
+        assert!(
+            outbounds
+                .iter()
+                .any(|o| o["tag"] == "Auto-Fastest" && o["type"] == "urltest")
+        );
+        // No legacy block/dns outbounds
+        assert!(!outbounds.iter().any(|o| o["type"] == "block" || o["type"] == "dns"));
+
+        let route_rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| {
+            r["action"] == "sniff"
+                || r["rules"]
+                    .as_array()
+                    .map(|_| r["action"] == "sniff")
+                    .unwrap_or(false)
+        }));
+        assert!(route_rules.iter().any(|r| r["protocol"] == "dns" && r["action"] == "hijack-dns"));
+        assert!(route_rules.iter().any(|r| r["action"] == "reject"));
+        assert!(
+            route_rules
+                .iter()
+                .any(|r| r["ip_cidr"][0] == "192.168.0.0/16" && r["outbound"] == "DIRECT")
+        );
+        let rule_sets = compiled["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-cn" && rs["type"] == "remote"));
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geoip-cn" && rs["type"] == "remote"));
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-category-ads-all"));
+        assert!(route_rules.iter().any(|r| r["rule_set"][0] == "geosite-cn" && r["outbound"] == "DIRECT"));
+        assert!(route_rules.iter().any(|r| r["rule_set"][0] == "geoip-cn" && r["outbound"] == "DIRECT"));
+        assert_eq!(
+            compiled["experimental"]["clash_api"]["external_controller"],
+            "127.0.0.1:9090"
+        );
+    }
+
+    #[test]
+    fn evaluates_domain_cidr_app_and_policy_chain() {
+        let mut config = AppConfig::sample_default();
+        for m in &mut config.modules {
+            m.enabled = false;
+        }
+
+        let res_domain = crate::evaluate_route(&config, "api.openai.com");
+        assert_eq!(res_domain.matched_kind, "DOMAIN-SUFFIX");
+        assert_eq!(res_domain.outbound, "Proxy");
+        assert_eq!(
+            res_domain.resolved_chain,
+            vec!["Proxy", "Auto-Fastest", "JP-Game-HY2"]
+        );
+
+        let res_ip = crate::evaluate_route(&config, "192.168.1.42");
+        assert_eq!(res_ip.matched_kind, "IP-CIDR");
+        assert_eq!(res_ip.outbound, "DIRECT");
+
+        let res_game = crate::evaluate_route(&config, "GameALauncher");
+        assert_eq!(res_game.matched_kind, "APP");
+        assert_eq!(res_game.outbound, "JP-Game-HY2");
+    }
+
+    #[test]
+    fn compiles_and_evaluates_enabled_modules() {
+        let mut config = AppConfig::sample_default();
+        let res_on = crate::evaluate_route(&config, "api.anthropic.com");
+        assert_eq!(res_on.matched_kind, "MODULE");
+        assert_eq!(res_on.outbound, "Proxy");
+
+        let compiled = SingBoxCompiler::compile(&config);
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["domain_suffix"][0] == "claude.ai"));
+
+        for m in &mut config.modules {
+            if m.id == "mod-ai" {
+                m.enabled = false;
+            }
+        }
+        let res_off = crate::evaluate_route(&config, "api.anthropic.com");
+        assert_eq!(res_off.matched_kind, "FINAL");
+    }
+
+    #[test]
+    fn compiles_extra_matchers_for_multi_process_game() {
+        let config = AppConfig::sample_default();
+        let compiled = SingBoxCompiler::compile(&config);
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["process_name"][0] == "GameALauncher" && r["outbound"] == "JP-Game-HY2"
+        }));
+    }
+
+    #[test]
+    fn profile_store_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("netprism-prof-test-{}", std::process::id()));
+        let mut store = crate::ProfileStore::load_or_init(&dir);
+        assert_eq!(store.profiles.len(), 1);
+
+        let mut gaming = AppConfig::sample_default();
+        gaming.default_outbound = "JP-Game-HY2".into();
+        let entry = store.create_profile(&dir, "游戏专线", &gaming).unwrap();
+        assert_eq!(store.active_id, entry.id);
+
+        let reloaded = crate::ProfileStore::load_or_init(&dir);
+        assert_eq!(reloaded.profiles.len(), 2);
+        let loaded_cfg = reloaded.load_profile(&dir, &entry.id);
+        assert_eq!(loaded_cfg.default_outbound, "JP-Game-HY2");
+
+        let mut store2 = reloaded;
+        assert!(store2.delete_profile(&dir, &entry.id));
+        assert_eq!(store2.profiles.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_zero_deadlock_tun_for_ssh_and_lan_coexistence() {
+        let mut cfg = AppConfig::sample_default();
+        cfg.route_rules.push(crate::model::RouteRule {
+            id: "rr-ssh-port".into(),
+            kind: RuleKind::Port,
+            pattern: "22, 2222".into(),
+            target_outbound: "DIRECT".into(),
+            note: "SSH 直连".into(),
+            enabled: true,
+        });
+
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let tun = compiled["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["strict_route"], false);
+        assert!(tun["route_exclude_address"].as_array().unwrap().len() >= 4);
+
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["ip_is_private"] == true && r["outbound"] == "DIRECT"));
+        assert!(rules.iter().any(|r| {
+            r["type"] == "logical"
+                && r["action"] == "sniff"
+                && r["rules"].as_array().map(|a| a.len() == 2).unwrap_or(false)
+        }));
+        assert!(rules.iter().any(|r| {
+            r["port"][0] == 22 && r["port"][1] == 2222 && r["outbound"] == "DIRECT"
+        }));
+
+        let ev = crate::evaluate_route(&cfg, "my-server.com:22");
+        assert_eq!(ev.matched_kind, "PORT");
+        assert_eq!(ev.outbound, "DIRECT");
+
+        // Verify clean_default ships practical Google/YouTube/AI/GitHub/SSH/Ads rules & validates in sing-box.
+        let clean = AppConfig::clean_default();
+        assert_eq!(crate::evaluate_route(&clean, "www.youtube.com").outbound, "Proxy");
+        assert_eq!(crate::evaluate_route(&clean, "www.youtube.com").matched_pattern, "youtube");
+        assert_eq!(crate::evaluate_route(&clean, "www.google.com").outbound, "Proxy");
+        assert_eq!(crate::evaluate_route(&clean, "www.google.com").matched_pattern, "google");
+        assert_eq!(crate::evaluate_route(&clean, "api.openai.com").outbound, "Proxy");
+        assert_eq!(crate::evaluate_route(&clean, "github.com").outbound, "Proxy");
+        assert_eq!(crate::evaluate_route(&clean, "doubleclick.net").outbound, "BLOCK");
+        assert_eq!(crate::evaluate_route(&clean, "my-vps.com:22").outbound, "DIRECT");
+        let clean_compiled = SingBoxCompiler::compile(&clean);
+
+        if let Some(bin) = ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
+            for (tag, val) in [("zero-deadlock", compiled), ("clean-builtins", clean_compiled)] {
+                let path = std::env::temp_dir().join(format!("netprism-check-{}.json", tag));
+                std::fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+                let out = std::process::Command::new(bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&path);
+                assert!(
+                    out.status.success(),
+                    "sing-box check failed for {}: {}",
+                    tag,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validates_compiled_configs_with_real_singbox_if_present() {
+        let singbox = ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        let Some(bin) = singbox else {
+            return;
+        };
+
+        for (name, inbound, mitm) in [
+            ("default-tun", InboundMode::Tun, false),
+            ("mixed-mitm", InboundMode::Mixed, true),
+            ("sysproxy-only", InboundMode::SystemProxy, false),
+        ] {
+            let mut cfg = AppConfig::sample_default();
+            cfg.inbound_mode = inbound;
+            cfg.mitm.enabled = mitm;
+            let compiled = SingBoxCompiler::compile(&cfg);
+            let path = std::env::temp_dir().join(format!("netprism-check-{}.json", name));
+            std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+            let output = std::process::Command::new(bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                output.status.success(),
+                "sing-box check failed for {}: {}",
+                name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn dangling_outbound_tags_fallback_safely_and_geoip_private_matches() {
+        let mut cfg = AppConfig::sample_default();
+        cfg.app_rules.push(AppRule {
+            id: "stale-app".into(),
+            display_name: "Stale App".into(),
+            matcher: AppMatcher::ProcessName("StaleApp".into()),
+            extra_matchers: Vec::new(),
+            target_outbound: "DELETED-NODE-TAG".into(),
+            mitm_enabled: false,
+            enabled: true,
+        });
+        cfg.route_rules.push(crate::model::RouteRule {
+            id: "stale-route".into(),
+            kind: RuleKind::DomainSuffix,
+            pattern: "stale.example.org".into(),
+            target_outbound: "MISSING-NODE".into(),
+            note: "stale".into(),
+            enabled: true,
+        });
+
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        let app_r = rules
+            .iter()
+            .find(|r| r["process_name"][0] == "StaleApp")
+            .unwrap();
+        assert_eq!(app_r["outbound"], "Proxy");
+        let route_r = rules
+            .iter()
+            .find(|r| r["domain_suffix"][0] == "stale.example.org")
+            .unwrap();
+        assert_eq!(route_r["outbound"], "Proxy");
+
+        if let Some(bin) = ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
+            let path = std::env::temp_dir().join("netprism-check-dangling-fallback.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+            let output = std::process::Command::new(bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                output.status.success(),
+                "sing-box check failed for dangling-fallback: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let clean = AppConfig::clean_default();
+        let ev = crate::evaluate_route(&clean, "192.168.1.1");
+        assert_eq!(ev.matched_kind, "GEOIP");
+        assert_eq!(ev.outbound, "DIRECT");
+    }
+}

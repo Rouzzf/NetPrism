@@ -1,0 +1,598 @@
+use crate::charts::throughput_chart;
+use crate::clash_api::format_rate;
+use crate::components::{
+    button_subtle, control_center_tile, inset_group, mono_font, outbound_selector_pill,
+    pill_badge, toggle_switch,
+};
+use crate::icons::IconKind;
+use crate::state::{ActiveTab, NetPrismApp, PickerTarget};
+use crate::theme;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
+};
+use netprism_core::{InboundMode, ProxyMode};
+use std::collections::HashMap;
+
+pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let proxy_on = app.config.proxy_enabled;
+    let mode = app.config.mode;
+    let tun_on = matches!(
+        app.config.inbound_mode,
+        InboundMode::Tun | InboundMode::Mixed
+    );
+    let sys_proxy_on = app.system_proxy_applied;
+    let mitm_on = app.mitm_handle.is_some();
+    let rewrite_on = app.config.rewrite_enabled;
+    let fake_ip_on = app.config.dns.fake_ip_enabled;
+    let bypass_sniff_on = app.config.tun.bypass_sniff_server_first;
+    let samples = app.traffic_history.snapshot();
+    let active_conns = app.active_connections.len();
+
+    let latency_map: HashMap<String, Option<u32>> = app
+        .config
+        .nodes
+        .iter()
+        .map(|n| (n.tag.clone(), n.latency_ms))
+        .collect();
+    let groups = app.config.policy_groups.clone();
+
+    let singbox_status = app
+        .singbox_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "未检测到 sing-box 内核".into());
+
+    let preview_text: String = app
+        .compiled_json
+        .lines()
+        .take(36)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Row 1: Asymmetric Surge for Mac 5 Bento Grid (56% Telemetry & Mode / 44% 2×2 Control Center)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap_4()
+                // Left: Live Telemetry & Outbound Mode Card
+                .child(
+                    div()
+                        .w(relative(0.56))
+                        .p_4()
+                        .rounded_2xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(9.0))
+                                                .h(px(9.0))
+                                                .rounded_full()
+                                                .bg(if proxy_on {
+                                                    theme::sys_green()
+                                                } else {
+                                                    theme::text_tertiary()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .child(if proxy_on {
+                                                    "代理核心运行中"
+                                                } else {
+                                                    "NetPrism 已就绪"
+                                                }),
+                                        ),
+                                )
+                                .child(outbound_selector_pill(
+                                    "hero-default-out",
+                                    format!("默认出站: {}", app.config.default_outbound),
+                                    theme::text_primary(),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_picker(
+                                            PickerTarget::DefaultOutbound,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        // Big Tabular Telemetry Strip
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_end()
+                                .gap_6()
+                                .child(speed_stat("下行速率", format_rate(app.down_speed_bps), theme::sys_blue()))
+                                .child(speed_stat("上行速率", format_rate(app.up_speed_bps), theme::sys_green()))
+                                .child(speed_stat(
+                                    "活动连接",
+                                    active_conns.to_string(),
+                                    theme::text_primary(),
+                                )),
+                        )
+                        // Live Dual-Area Waveform Chart
+                        .child(throughput_chart(samples, 108.0))
+                        // Outbound Mode Segmented Control (Direct / Rule / Global)
+                        .child(
+                            div()
+                                .p(px(3.0))
+                                .rounded_lg()
+                                .bg(theme::bg_segmented_track())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(ov_mode_seg("ov-m-direct", "直接连接", ProxyMode::Direct, mode, cx))
+                                .child(ov_mode_seg("ov-m-rule", "规则模式", ProxyMode::Rule, mode, cx))
+                                .child(ov_mode_seg("ov-m-global", "全局代理", ProxyMode::Global, mode, cx)),
+                        ),
+                )
+                // Right: 2×2 Surge 5 Control Center Grid
+                .child(
+                    div()
+                        .w(relative(0.44))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .gap_3()
+                                .child(control_center_tile(
+                                    "ov-tile-sys",
+                                    IconKind::Dns,
+                                    "系统代理",
+                                    format!("混合端口 :{}", app.config.mixed_port),
+                                    sys_proxy_on,
+                                    theme::sys_blue(),
+                                    theme::tint_blue(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_system_proxy_os();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(control_center_tile(
+                                    "ov-tile-tun",
+                                    IconKind::Zap,
+                                    "增强模式 (TUN)",
+                                    "零死锁虚拟网卡接管",
+                                    tun_on,
+                                    theme::sys_green(),
+                                    theme::tint_green(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_tun();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .gap_3()
+                                .child(control_center_tile(
+                                    "ov-tile-mitm",
+                                    IconKind::Capture,
+                                    "MITM 抓包",
+                                    format!(
+                                        ":{} · CA {}",
+                                        app.config.mitm.listen_port,
+                                        if app.ca_trusted { "已信任" } else { "待信任" }
+                                    ),
+                                    mitm_on,
+                                    theme::sys_amber(),
+                                    theme::tint_amber(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_mitm();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(control_center_tile(
+                                    "ov-tile-rw",
+                                    IconKind::Modules,
+                                    "Rewrite 改写",
+                                    format!(
+                                        "{} 条规则生效",
+                                        app.config.rewrite_rules.iter().filter(|r| r.enabled).count()
+                                    ),
+                                    rewrite_on,
+                                    theme::sys_indigo(),
+                                    theme::tint_indigo(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_rewrite_global();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+        )
+        // Row 2: Inline Policy Group Quick Switcher (Surge 5 signature!)
+        .child(inset_group(
+            "策略组快速切换",
+            Some(format!("{} 个策略组 · {} 个节点", groups.len(), app.config.nodes.len()).into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(groups.into_iter().map(|grp| {
+                    let gid = grp.id.clone();
+                    let sel = grp.selected.clone();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(110.0))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child(grp.tag),
+                                )
+                                .children(grp.members.into_iter().take(8).map(|m| {
+                                    let is_active = m == sel;
+                                    let lat = latency_map.get(&m).copied().flatten();
+                                    let gid_c = gid.clone();
+                                    let m_c = m.clone();
+                                    let label = match lat {
+                                        Some(ms) => format!("{}  {}ms", m, ms),
+                                        None => m.clone(),
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("ov-grp-{}-{}", gid, m)))
+                                        .h(px(28.0))
+                                        .px_2p5()
+                                        .rounded_lg()
+                                        .bg(if is_active {
+                                            theme::sys_blue()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_active {
+                                                theme::sys_blue_hover()
+                                            } else {
+                                                theme::bg_pill_hover()
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            theme::text_on_accent()
+                                        } else {
+                                            theme::text_primary()
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_group_member(&gid_c, &m_c);
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                })),
+                        )
+                }))
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("切换节点通过 Clash API 零断流生效；支持 Surge / Clash YAML / URI 订阅导入"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(button_subtle(
+                                    "ov-btn-latency",
+                                    if app.testing_latency { "测速中..." } else { "一键测速" },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.run_latency_test();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "ov-btn-go-nodes",
+                                    "节点与订阅",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ActiveTab::Nodes;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+        ))
+        // Row 3: Clean 3-Card System Protection & Engine Strip
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_3()
+                .child(compact_toggle_card(
+                    "ov-c-ssh",
+                    "SSH / Termius 防死锁",
+                    "服务端先发包协议免 Sniff",
+                    bypass_sniff_on,
+                    theme::sys_green(),
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_tun_bypass_sniff();
+                        cx.notify();
+                    }),
+                ))
+                .child(compact_toggle_card(
+                    "ov-c-fakeip",
+                    "Fake-IP 极速解析",
+                    app.config.dns.fake_ip_inet4_range.clone(),
+                    fake_ip_on,
+                    theme::sys_blue(),
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_fake_ip();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .p_3p5()
+                        .rounded_2xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("sing-box 核心"),
+                                )
+                                .child(pill_badge(
+                                    if app.daemon_installed {
+                                        "Helper 就绪"
+                                    } else {
+                                        "标准模式"
+                                    },
+                                    if app.daemon_installed {
+                                        theme::sys_green()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
+                                    if app.daemon_installed {
+                                        theme::tint_green()
+                                    } else {
+                                        theme::bg_pill()
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1p5()
+                                .child(button_subtle(
+                                    "ov-btn-term-env",
+                                    "终端代理命令",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_terminal_proxy_env(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "btn-toggle-json",
+                                    if app.show_config_preview {
+                                        "收起 JSON"
+                                    } else {
+                                        "查看 JSON"
+                                    },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_config_preview = !this.show_config_preview;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+        )
+        // Optional expanded sing-box JSON preview
+        .children(app.show_config_preview.then(|| {
+            inset_group(
+                "已编译 sing-box 1.14 配置预览",
+                Some(singbox_status.into()),
+                div()
+                    .p_3p5()
+                    .bg(theme::bg_input())
+                    .font_family(mono_font())
+                    .text_xs()
+                    .text_color(theme::sys_teal())
+                    .child(preview_text),
+            )
+        }))
+}
+
+fn speed_stat(label: &'static str, value: String, color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_tertiary())
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(mono_font())
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(value),
+        )
+}
+
+fn ov_mode_seg(
+    id: &'static str,
+    label: &'static str,
+    target: ProxyMode,
+    current: ProxyMode,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(28.0))
+        .rounded_md()
+        .bg(if active {
+            theme::bg_segmented_active()
+        } else {
+            theme::bg_segmented_track()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_mode(target);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn compact_toggle_card(
+    id: &'static str,
+    title: &'static str,
+    desc: impl Into<SharedString>,
+    enabled: bool,
+    accent: gpui::Rgba,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .p_3p5()
+        .rounded_2xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(if enabled {
+                                    accent
+                                } else {
+                                    theme::text_tertiary()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child(desc.into()),
+                ),
+        )
+        .child(toggle_switch(id, enabled, on_toggle))
+}

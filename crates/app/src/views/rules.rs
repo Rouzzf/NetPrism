@@ -1,0 +1,358 @@
+use crate::components::{
+    button_danger_ghost, button_primary, button_subtle, inset_group, mono_font,
+    outbound_selector_pill, pill_badge, toggle_switch,
+};
+use crate::state::{ActiveModal, NetPrismApp, PickerTarget};
+use crate::theme;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div,
+};
+use netprism_core::RuleKind;
+
+pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let query = app
+        .rule_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+
+    let filtered: Vec<_> = app
+        .config
+        .route_rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            query.is_empty()
+                || r.pattern.to_ascii_lowercase().contains(&query)
+                || r.target_outbound.to_ascii_lowercase().contains(&query)
+                || r.kind.badge().to_ascii_lowercase().contains(&query)
+        })
+        .map(|(idx, r)| (idx + 1, r.clone()))
+        .collect();
+
+    let eval = app.rule_eval_result.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Surge-style Rule Tester
+        .child(inset_group(
+            "规则实时测试器 (Surge Rule Tester)",
+            Some("输入域名、IPv4 或进程名，立即验证命中的模块/规则与完整策略链".into()),
+            div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.rule_test_input.clone()))
+                        .child(button_primary(
+                            "btn-rule-test",
+                            "测试匹配",
+                            cx.listener(|this, _, _, cx| {
+                                this.run_rule_test(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(match eval {
+                    Some(res) => div()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(pill_badge(
+                                    match res.rule_index {
+                                        Some(idx) => {
+                                            format!("命中 #{} · {}", idx, res.matched_kind)
+                                        }
+                                        None => format!("命中 {}", res.matched_kind),
+                                    },
+                                    theme::sys_teal(),
+                                    theme::tint_teal(),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .text_color(theme::text_primary())
+                                        .child(res.matched_pattern),
+                                )
+                                .child(if res.mitm_intercepted {
+                                    pill_badge("MITM 解密", theme::sys_amber(), theme::tint_amber())
+                                        .into_any_element()
+                                } else {
+                                    pill_badge("直通无抓包", theme::sys_green(), theme::tint_green())
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::sys_blue())
+                                .child(format!("出站链路: {}", res.resolved_chain.join(" → "))),
+                        )
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                }),
+        ))
+        // Built-in practical rule presets (1-click add YouTube / Google / OpenAI / GitHub / etc.)
+        .child(inset_group(
+            "常用规则一键添加（Built-in Presets）",
+            Some("点击即加入上方列表并自动去重，基于 sing-box 官方 GeoSite / Port 规则库".into()),
+            div()
+                .p_3()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(
+                            [
+                                ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", "YouTube 视频与流媒体"),
+                                ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", "Google 搜索 / Gmail / Drive"),
+                                ("p-oai", "+ OpenAI", RuleKind::GeoSite, "openai", "Proxy", "OpenAI / ChatGPT"),
+                                ("p-ant", "+ Claude", RuleKind::GeoSite, "anthropic", "Proxy", "Claude / Anthropic"),
+                                ("p-gh", "+ GitHub", RuleKind::GeoSite, "github", "Proxy", "GitHub 代码与 Release"),
+                                ("p-tg", "+ Telegram", RuleKind::GeoSite, "telegram", "Proxy", "Telegram 即时通讯"),
+                                ("p-nf", "+ Netflix", RuleKind::GeoSite, "netflix", "Proxy", "Netflix 流媒体"),
+                                ("p-x", "+ X/Twitter", RuleKind::GeoSite, "twitter", "Proxy", "X / Twitter"),
+                                ("p-apple", "+ Apple 直连", RuleKind::GeoSite, "apple", "DIRECT", "Apple 服务直连"),
+                                ("p-ads", "+ 广告拦截", RuleKind::GeoSite, "category-ads-all", "BLOCK", "广告与跟踪拦截"),
+                                ("p-ssh", "+ SSH :22", RuleKind::Port, "22", "DIRECT", "SSH 默认直连"),
+                            ]
+                            .into_iter()
+                            .map(|(id, label, kind, pat, out, note)| {
+                                button_subtle(
+                                    id,
+                                    label,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.add_preset_rule(kind, pat, out, note);
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        ),
+                )
+                .child(button_primary(
+                    "btn-import-all-builtins",
+                    "一键补齐全部内置规则",
+                    cx.listener(|this, _, _, cx| {
+                        this.import_all_builtin_rules();
+                        cx.notify();
+                    }),
+                )),
+        ))
+        // Clean toolbar: Search + "+ 新增规则" modal trigger
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(app.rule_search_input.clone()))
+                .child(button_primary(
+                    "btn-open-add-rule-modal",
+                    "+ 新增规则",
+                    cx.listener(|this, _, window, cx| {
+                        this.open_modal(ActiveModal::AddRouteRule, window, cx);
+                        cx.notify();
+                    }),
+                )),
+        )
+        // Ordered rules list
+        .child(inset_group(
+            format!("分流规则列表 ({})", filtered.len()),
+            Some("优先级：应用 > 模块 > 规则 > FINAL · 点击出口切换策略 · ↑/↓ 调整顺序".into()),
+            if filtered.is_empty() {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("暂无匹配规则。")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(filtered.into_iter().enumerate().map(|(row_i, (prio, rr))| {
+                        let (fg, bg) = rule_kind_colors(rr.kind);
+                        let id_up = rr.id.clone();
+                        let id_dn = rr.id.clone();
+                        let id_pick = rr.id.clone();
+                        let id_sw = rr.id.clone();
+                        let id_del = rr.id.clone();
+
+                        div()
+                            .px_3p5()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(if row_i == 0 {
+                                theme::bg_group()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .w(gpui::px(28.0))
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!("#{}", prio)),
+                                    )
+                                    .child(pill_badge(rr.kind.badge(), fg, bg))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if rr.enabled {
+                                                theme::text_primary()
+                                            } else {
+                                                theme::text_tertiary()
+                                            })
+                                            .child(rr.pattern),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(rr.note),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(outbound_selector_pill(
+                                        SharedString::from(format!("rr-pick-{}", rr.id)),
+                                        rr.target_outbound.clone(),
+                                        target_color(&rr.target_outbound),
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_picker(
+                                                PickerTarget::RouteRule(id_pick.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("rr-up-{}", rr.id)))
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .hover(|s| s.bg(theme::bg_pill()))
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_route_rule(&id_up, -1);
+                                                cx.notify();
+                                            }))
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("rr-dn-{}", rr.id)))
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .hover(|s| s.bg(theme::bg_pill()))
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_route_rule(&id_dn, 1);
+                                                cx.notify();
+                                            }))
+                                            .child("↓"),
+                                    )
+                                    .child(toggle_switch(
+                                        SharedString::from(format!("rr-sw-{}", rr.id)),
+                                        rr.enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_route_rule(&id_sw);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_danger_ghost(
+                                        SharedString::from(format!("rr-del-{}", rr.id)),
+                                        "删除",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.delete_route_rule(&id_del);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                    }))
+                    .into_any_element()
+            },
+        ))
+}
+
+fn rule_kind_colors(kind: RuleKind) -> (gpui::Rgba, gpui::Rgba) {
+    match kind {
+        RuleKind::Domain => (theme::sys_blue(), theme::tint_blue()),
+        RuleKind::DomainSuffix => (theme::sys_teal(), theme::tint_teal()),
+        RuleKind::DomainKeyword => (theme::sys_indigo(), theme::tint_indigo()),
+        RuleKind::IpCidr => (theme::sys_green(), theme::tint_green()),
+        RuleKind::Port => (theme::sys_blue(), theme::tint_blue()),
+        RuleKind::GeoSite => (theme::sys_amber(), theme::tint_amber()),
+        RuleKind::GeoIp => (theme::sys_amber(), theme::tint_amber()),
+    }
+}
+
+fn target_color(target: &str) -> gpui::Rgba {
+    match target {
+        "DIRECT" => theme::sys_green(),
+        "BLOCK" => theme::sys_red(),
+        _ => theme::sys_blue(),
+    }
+}

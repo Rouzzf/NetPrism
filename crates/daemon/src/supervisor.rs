@@ -1,0 +1,185 @@
+use crate::ipc::DaemonStatus;
+use anyhow::{Context, Result, bail};
+use netprism_platform::locate_sing_box;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+
+pub struct SingBoxSupervisor {
+    singbox_path: Option<PathBuf>,
+    config_path: PathBuf,
+    child: Option<Child>,
+    last_error: Option<String>,
+    log_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+}
+
+impl SingBoxSupervisor {
+    pub fn new(work_dir: &Path) -> Self {
+        Self {
+            singbox_path: locate_sing_box(),
+            config_path: work_dir.join("sing-box.generated.json"),
+            child: None,
+            last_error: None,
+            log_tx: None,
+        }
+    }
+
+    /// Sets an optional sink receiving `(stream_name, log_line)` from `sing-box`.
+    pub fn set_log_sender(&mut self, tx: mpsc::UnboundedSender<(String, String)>) {
+        self.log_tx = Some(tx);
+    }
+
+    pub fn write_config(&self, config: &Value) -> Result<PathBuf> {
+        if let Some(parent) = self.config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let pretty = serde_json::to_string_pretty(config)?;
+        std::fs::write(&self.config_path, pretty)
+            .with_context(|| format!("failed to write {}", self.config_path.display()))?;
+        Ok(self.config_path.clone())
+    }
+
+    pub async fn start(&mut self, config: &Value) -> Result<()> {
+        self.stop().await;
+        let cfg_path = self.write_config(config)?;
+        let Some(bin) = self.singbox_path.clone().or_else(locate_sing_box) else {
+            let msg = "未找到 sing-box 内核二进制（可通过 brew install sing-box 或设置 NETPRISM_SINGBOX_PATH 指定）".to_string();
+            self.last_error = Some(msg.clone());
+            bail!("{}", msg);
+        };
+        self.singbox_path = Some(bin.clone());
+
+        match Command::new(&bin)
+            .arg("run")
+            .arg("-c")
+            .arg(&cfg_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let startup_errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                if let Some(stdout) = child.stdout.take() {
+                    let tx_out = self.log_tx.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stdout).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            if let Some(tx) = &tx_out {
+                                if tx.send(("stdout".into(), line)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let tx_err = self.log_tx.clone();
+                    let err_buf = std::sync::Arc::clone(&startup_errs);
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stderr).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            if let Ok(mut g) = err_buf.lock() {
+                                if g.len() < 12 {
+                                    g.push(line.clone());
+                                }
+                            }
+                            if let Some(tx) = &tx_err {
+                                let _ = tx.send(("stderr".into(), line));
+                            }
+                        }
+                    });
+                }
+
+                // Detect immediate sing-box startup failure (e.g. TUN permission denied, bad config, port in use).
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    let captured = startup_errs
+                        .lock()
+                        .map(|g| g.join(" | "))
+                        .unwrap_or_default();
+                    let lower = captured.to_ascii_lowercase();
+                    let msg = if lower.contains("operation not permitted")
+                        || lower.contains("permission denied")
+                        || lower.contains("utun")
+                    {
+                        "TUN 虚拟网卡需要管理员权限：请在「DNS 与系统」一键安装 Helper，或先切换为「系统代理」模式".to_string()
+                    } else if !captured.is_empty() {
+                        format!("sing-box 启动后退出 ({}): {}", exit_status, captured)
+                    } else {
+                        format!("sing-box 启动后立即退出 ({})", exit_status)
+                    };
+                    self.last_error = Some(msg.clone());
+                    bail!("{}", msg);
+                }
+
+                self.child = Some(child);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = format!("启动 sing-box 失败: {}", err);
+                self.last_error = Some(msg.clone());
+                bail!("{}", msg);
+            }
+        }
+    }
+
+    pub async fn reload(&mut self, config: &Value) -> Result<()> {
+        self.start(config).await
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    pub fn status(&mut self) -> DaemonStatus {
+        let mut running = false;
+        let mut pid = None;
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    running = true;
+                    pid = child.id();
+                }
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                }
+            }
+        }
+
+        DaemonStatus {
+            running,
+            pid,
+            singbox_path: self
+                .singbox_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            config_path: Some(self.config_path.display().to_string()),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netprism_core::{AppConfig, SingBoxCompiler};
+
+    #[test]
+    fn writes_compiled_singbox_config() {
+        let dir = std::env::temp_dir().join(format!("netprism-daemon-test-{}", std::process::id()));
+        let supervisor = SingBoxSupervisor::new(&dir);
+        let cfg = SingBoxCompiler::compile(&AppConfig::sample_default());
+        let written = supervisor.write_config(&cfg).unwrap();
+        assert!(written.exists());
+        let raw = std::fs::read_to_string(&written).unwrap();
+        assert!(raw.contains("mitm-egress-in"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,2029 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    Rule,
+    Global,
+    Direct,
+}
+
+impl ProxyMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProxyMode::Rule => "规则分流",
+            ProxyMode::Global => "全局代理",
+            ProxyMode::Direct => "直接连接",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            ProxyMode::Rule => ProxyMode::Global,
+            ProxyMode::Global => ProxyMode::Direct,
+            ProxyMode::Direct => ProxyMode::Rule,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundMode {
+    Tun,
+    SystemProxy,
+    Mixed,
+}
+
+impl InboundMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            InboundMode::Tun => "增强模式 (TUN)",
+            InboundMode::SystemProxy => "系统代理",
+            InboundMode::Mixed => "混合模式",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+    Direct,
+    Block,
+    Shadowsocks,
+    Trojan,
+    Vless,
+    Vmess,
+    Hysteria2,
+    Tuic,
+    Socks5,
+    Http,
+}
+
+impl ProxyProtocol {
+    pub fn supports_udp(&self) -> bool {
+        matches!(
+            self,
+            ProxyProtocol::Direct
+                | ProxyProtocol::Shadowsocks
+                | ProxyProtocol::Trojan
+                | ProxyProtocol::Vless
+                | ProxyProtocol::Vmess
+                | ProxyProtocol::Hysteria2
+                | ProxyProtocol::Tuic
+                | ProxyProtocol::Socks5
+        )
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            ProxyProtocol::Direct => "DIRECT",
+            ProxyProtocol::Block => "BLOCK",
+            ProxyProtocol::Shadowsocks => "SS",
+            ProxyProtocol::Trojan => "TROJAN",
+            ProxyProtocol::Vless => "VLESS",
+            ProxyProtocol::Vmess => "VMESS",
+            ProxyProtocol::Hysteria2 => "HY2",
+            ProxyProtocol::Tuic => "TUIC",
+            ProxyProtocol::Socks5 => "SOCKS5",
+            ProxyProtocol::Http => "HTTP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProxyNode {
+    pub id: String,
+    pub tag: String,
+    pub protocol: ProxyProtocol,
+    pub server: String,
+    pub port: u16,
+    #[serde(default)]
+    pub password_or_uuid: String,
+    #[serde(default)]
+    pub method_or_flow: String,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub reality_public_key: Option<String>,
+    #[serde(default)]
+    pub reality_short_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ProxyNode {
+    pub fn direct() -> Self {
+        Self {
+            id: "builtin-direct".into(),
+            tag: "DIRECT".into(),
+            protocol: ProxyProtocol::Direct,
+            server: String::new(),
+            port: 0,
+            password_or_uuid: String::new(),
+            method_or_flow: String::new(),
+            tls: false,
+            sni: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: true,
+            latency_ms: Some(1),
+        }
+    }
+
+    pub fn block() -> Self {
+        Self {
+            id: "builtin-block".into(),
+            tag: "BLOCK".into(),
+            protocol: ProxyProtocol::Block,
+            server: String::new(),
+            port: 0,
+            password_or_uuid: String::new(),
+            method_or_flow: String::new(),
+            tls: false,
+            sni: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: false,
+            latency_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyGroupKind {
+    Select,
+    UrlTest,
+    Fallback,
+}
+
+impl PolicyGroupKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PolicyGroupKind::Select => "手动选择",
+            PolicyGroupKind::UrlTest => "自动测速",
+            PolicyGroupKind::Fallback => "故障转移",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyGroup {
+    pub id: String,
+    pub tag: String,
+    pub kind: PolicyGroupKind,
+    pub members: Vec<String>,
+    pub selected: String,
+    #[serde(default = "default_test_url")]
+    pub test_url: String,
+}
+
+fn default_test_url() -> String {
+    "https://www.gstatic.com/generate_204".into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsStrategy {
+    #[default]
+    PreferIpv4,
+    Ipv4Only,
+    PreferIpv6,
+}
+
+impl DnsStrategy {
+    pub fn as_singbox_str(&self) -> &'static str {
+        match self {
+            DnsStrategy::PreferIpv4 => "prefer_ipv4",
+            DnsStrategy::Ipv4Only => "ipv4_only",
+            DnsStrategy::PreferIpv6 => "prefer_ipv6",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            DnsStrategy::PreferIpv4 => "IPv4 优先",
+            DnsStrategy::Ipv4Only => "仅 IPv4",
+            DnsStrategy::PreferIpv6 => "IPv6 优先",
+        }
+    }
+
+    pub fn all() -> [DnsStrategy; 3] {
+        [
+            DnsStrategy::PreferIpv4,
+            DnsStrategy::Ipv4Only,
+            DnsStrategy::PreferIpv6,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostEntry {
+    pub id: String,
+    pub domain: String,
+    pub ip: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsConfig {
+    pub local_dns: String,
+    pub remote_dns: String,
+    pub fallback_dns: String,
+    #[serde(default)]
+    pub strategy: DnsStrategy,
+    #[serde(default = "default_true")]
+    pub fake_ip_enabled: bool,
+    #[serde(default = "default_fakeip_range")]
+    pub fake_ip_inet4_range: String,
+    #[serde(default = "default_fakeip_exclude")]
+    pub fake_ip_exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    pub bypass_cn_dns: bool,
+    #[serde(default)]
+    pub hosts: Vec<HostEntry>,
+}
+
+fn default_fakeip_range() -> String {
+    "198.18.0.0/15".into()
+}
+
+fn default_fakeip_exclude() -> Vec<String> {
+    vec![
+        "localhost".into(),
+        "local".into(),
+        "lan".into(),
+        "internal".into(),
+        "orb.local".into(),
+        "ts.net".into(),
+        "home.arpa".into(),
+        "ntp.apple.com".into(),
+        "time.apple.com".into(),
+    ]
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            local_dns: "223.5.5.5".into(),
+            remote_dns: "https://1.1.1.1/dns-query".into(),
+            fallback_dns: "tls://8.8.8.8".into(),
+            strategy: DnsStrategy::PreferIpv4,
+            fake_ip_enabled: true,
+            fake_ip_inet4_range: default_fakeip_range(),
+            fake_ip_exclude: default_fakeip_exclude(),
+            bypass_cn_dns: true,
+            hosts: vec![HostEntry {
+                id: "host-dev-local".into(),
+                domain: "dev.local".into(),
+                ip: "127.0.0.1".into(),
+                enabled: true,
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+    IpCidr,
+    Port,
+    GeoSite,
+    GeoIp,
+}
+
+impl RuleKind {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            RuleKind::Domain => "DOMAIN",
+            RuleKind::DomainSuffix => "DOMAIN-SUFFIX",
+            RuleKind::DomainKeyword => "DOMAIN-KEYWORD",
+            RuleKind::IpCidr => "IP-CIDR",
+            RuleKind::Port => "PORT",
+            RuleKind::GeoSite => "GEOSITE",
+            RuleKind::GeoIp => "GEOIP",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RuleKind::Domain => "精确域名",
+            RuleKind::DomainSuffix => "域名后缀",
+            RuleKind::DomainKeyword => "域名关键词",
+            RuleKind::IpCidr => "IP 网段",
+            RuleKind::Port => "目标端口",
+            RuleKind::GeoSite => "GeoSite",
+            RuleKind::GeoIp => "GeoIP",
+        }
+    }
+
+    pub fn singbox_field(&self) -> &'static str {
+        match self {
+            RuleKind::Domain => "domain",
+            RuleKind::DomainSuffix => "domain_suffix",
+            RuleKind::DomainKeyword => "domain_keyword",
+            RuleKind::IpCidr => "ip_cidr",
+            RuleKind::Port => "port",
+            RuleKind::GeoSite => "geosite",
+            RuleKind::GeoIp => "geoip",
+        }
+    }
+
+    pub fn all() -> [RuleKind; 7] {
+        [
+            RuleKind::DomainSuffix,
+            RuleKind::Domain,
+            RuleKind::DomainKeyword,
+            RuleKind::IpCidr,
+            RuleKind::Port,
+            RuleKind::GeoSite,
+            RuleKind::GeoIp,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteRule {
+    pub id: String,
+    pub kind: RuleKind,
+    pub pattern: String,
+    pub target_outbound: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub last_updated: String,
+    pub node_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum AppMatcher {
+    ProcessName(String),
+    ProcessPath(String),
+    DirectoryPrefix(String),
+}
+
+impl AppMatcher {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            AppMatcher::ProcessName(_) => "进程名",
+            AppMatcher::ProcessPath(_) => "精确路径",
+            AppMatcher::DirectoryPrefix(_) => "目录/应用包",
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        match self {
+            AppMatcher::ProcessName(v)
+            | AppMatcher::ProcessPath(v)
+            | AppMatcher::DirectoryPrefix(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppRule {
+    pub id: String,
+    pub display_name: String,
+    pub matcher: AppMatcher,
+    #[serde(default)]
+    pub extra_matchers: Vec<AppMatcher>,
+    pub target_outbound: String,
+    #[serde(default)]
+    pub mitm_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CronScript {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_cron_interval")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub script: String,
+    #[serde(default)]
+    pub script_url: Option<String>,
+    #[serde(default)]
+    pub last_run: String,
+    #[serde(default)]
+    pub last_output: String,
+}
+
+fn default_cron_interval() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SurgeModule {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<RouteRule>,
+    #[serde(default)]
+    pub rewrite_rules: Vec<RewriteRule>,
+    #[serde(default)]
+    pub mitm_hostnames: Vec<String>,
+    #[serde(default)]
+    pub cron_scripts: Vec<CronScript>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileEntry {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileStore {
+    pub active_id: String,
+    pub profiles: Vec<ProfileEntry>,
+}
+
+impl ProfileStore {
+    pub fn index_path(data_dir: &Path) -> std::path::PathBuf {
+        data_dir.join("profiles.json")
+    }
+
+    pub fn profile_path(&self, data_dir: &Path, id: &str) -> std::path::PathBuf {
+        let fname = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.file_name.as_str())
+            .unwrap_or("config.json");
+        data_dir.join(fname)
+    }
+
+    pub fn active_name(&self) -> &str {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_id)
+            .map(|p| p.name.as_str())
+            .unwrap_or("日常主力")
+    }
+
+    pub fn load_or_init(data_dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(data_dir);
+        let idx = Self::index_path(data_dir);
+        if let Ok(raw) = std::fs::read_to_string(&idx) {
+            if let Ok(store) = serde_json::from_str::<ProfileStore>(&raw) {
+                if !store.profiles.is_empty() {
+                    return store;
+                }
+            }
+        }
+        let default = Self {
+            active_id: "default".into(),
+            profiles: vec![ProfileEntry {
+                id: "default".into(),
+                name: "日常主力".into(),
+                file_name: "config.json".into(),
+            }],
+        };
+        let _ = default.save(data_dir);
+        default
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(Self::index_path(data_dir), json)?;
+        Ok(())
+    }
+
+    pub fn load_profile(&self, data_dir: &Path, id: &str) -> AppConfig {
+        let path = self.profile_path(data_dir, id);
+        AppConfig::load_from_file(&path).unwrap_or_else(|_| AppConfig::clean_default())
+    }
+
+    pub fn save_profile(&self, data_dir: &Path, id: &str, config: &AppConfig) -> Result<()> {
+        let path = self.profile_path(data_dir, id);
+        config.save_to_file(&path)
+    }
+
+    pub fn create_profile(&mut self, data_dir: &Path, name: &str, seed: &AppConfig) -> Result<ProfileEntry> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let short = &id[..8];
+        let entry = ProfileEntry {
+            id: id.clone(),
+            name: name.trim().to_string(),
+            file_name: format!("profile-{}.json", short),
+        };
+        seed.save_to_file(&data_dir.join(&entry.file_name))?;
+        self.profiles.push(entry.clone());
+        self.active_id = id;
+        self.save(data_dir)?;
+        Ok(entry)
+    }
+
+    pub fn delete_profile(&mut self, data_dir: &Path, id: &str) -> bool {
+        if self.profiles.len() <= 1 {
+            return false;
+        }
+        if let Some(pos) = self.profiles.iter().position(|p| p.id == id) {
+            let removed = self.profiles.remove(pos);
+            let _ = std::fs::remove_file(data_dir.join(removed.file_name));
+            if self.active_id == id {
+                self.active_id = self.profiles[0].id.clone();
+            }
+            let _ = self.save(data_dir);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BreakpointRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host_contains: String,
+    #[serde(default)]
+    pub path_contains: String,
+    #[serde(default = "default_true")]
+    pub break_request: bool,
+    #[serde(default)]
+    pub break_response: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleEvalResult {
+    pub query: String,
+    pub matched_kind: String,
+    pub matched_pattern: String,
+    pub rule_index: Option<usize>,
+    pub outbound: String,
+    pub resolved_chain: Vec<String>,
+    pub mitm_intercepted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RewriteRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host_contains: String,
+    #[serde(default)]
+    pub path_contains: String,
+    #[serde(default)]
+    pub add_request_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub add_response_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub map_local_status: Option<u16>,
+    #[serde(default)]
+    pub map_local_body: Option<String>,
+    #[serde(default)]
+    pub map_local_content_type: Option<String>,
+    #[serde(default)]
+    pub map_remote_url: Option<String>,
+    #[serde(default)]
+    pub body_replace_from: Option<String>,
+    #[serde(default)]
+    pub body_replace_to: Option<String>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub script_url: Option<String>,
+    #[serde(default)]
+    pub url_regex: Option<String>,
+    #[serde(default)]
+    pub url_redirect: Option<String>,
+    #[serde(default)]
+    pub reject: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MitmConfig {
+    pub enabled: bool,
+    pub listen_port: u16,
+    pub egress_socks_port: u16,
+    #[serde(default = "default_dns_capture_port")]
+    pub dns_capture_port: u16,
+    pub quic_downgrade: bool,
+    pub body_spill_bytes: usize,
+    #[serde(default = "default_mitm_hostnames")]
+    pub hostnames: Vec<String>,
+}
+
+fn default_dns_capture_port() -> u16 {
+    18853
+}
+
+fn default_mitm_hostnames() -> Vec<String> {
+    vec![
+        "-*.apple.com".into(),
+        "-*.icloud.com".into(),
+        "-*.mzstatic.com".into(),
+        "*".into(),
+    ]
+}
+
+impl Default for MitmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: 18888,
+            egress_socks_port: 18889,
+            dns_capture_port: default_dns_capture_port(),
+            quic_downgrade: true,
+            body_spill_bytes: 65_536,
+            hostnames: default_mitm_hostnames(),
+        }
+    }
+}
+
+/// Evaluates Surge `[MITM] hostname` semantics.
+/// Negative entries (`-pattern`) take highest precedence and trigger zero-touch TLS passthrough.
+pub fn should_mitm_host(host: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut has_positive = false;
+    let mut matched_positive = false;
+
+    for raw in patterns {
+        let p = raw.trim().to_ascii_lowercase();
+        if p.is_empty() || p == "%append%" || p == "%insert%" {
+            continue;
+        }
+        if let Some(neg) = p.strip_prefix('-') {
+            if hostname_glob_match(&h, neg.trim()) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if hostname_glob_match(&h, &p) {
+                matched_positive = true;
+            }
+        }
+    }
+
+    if has_positive {
+        matched_positive
+    } else {
+        true
+    }
+}
+
+fn hostname_glob_match(host: &str, pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return host == suffix || host.ends_with(&format!(".{}", suffix));
+    }
+    if let Some(suffix) = pattern.strip_prefix('.') {
+        return host == suffix || host.ends_with(pattern);
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return host.starts_with(&format!("{}.", prefix));
+    }
+    host == pattern
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunConfig {
+    #[serde(default = "default_tun_stack")]
+    pub stack: String,
+    #[serde(default = "default_tun_mtu")]
+    pub mtu: u32,
+    #[serde(default)]
+    pub strict_route: bool,
+    #[serde(default = "default_true")]
+    pub direct_private_ip: bool,
+    #[serde(default = "default_true")]
+    pub bypass_sniff_server_first: bool,
+    #[serde(default = "default_route_exclude_address")]
+    pub route_exclude_address: Vec<String>,
+    #[serde(default = "default_bypass_sniff_ports")]
+    pub bypass_sniff_ports: Vec<u16>,
+    #[serde(default = "default_bypass_sniff_processes")]
+    pub bypass_sniff_processes: Vec<String>,
+}
+
+fn default_tun_stack() -> String {
+    "mixed".into()
+}
+
+fn default_tun_mtu() -> u32 {
+    if cfg!(target_os = "macos") {
+        9000
+    } else {
+        1500
+    }
+}
+
+fn default_route_exclude_address() -> Vec<String> {
+    vec![
+        "10.0.0.0/8".into(),
+        "172.16.0.0/12".into(),
+        "192.168.0.0/16".into(),
+        "100.64.0.0/10".into(),
+        "169.254.0.0/16".into(),
+        "224.0.0.0/4".into(),
+    ]
+}
+
+fn default_bypass_sniff_ports() -> Vec<u16> {
+    vec![22, 21, 25, 110, 143, 3306, 5432, 6379, 27017, 1433, 3389, 5900]
+}
+
+fn default_bypass_sniff_processes() -> Vec<String> {
+    vec![
+        "Termius".into(),
+        "Termius Helper".into(),
+        "TablePlus".into(),
+        "Navicat Premium".into(),
+        "DataGrip".into(),
+        "Royal TSX".into(),
+        "ssh".into(),
+    ]
+}
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        Self {
+            stack: default_tun_stack(),
+            mtu: default_tun_mtu(),
+            strict_route: false,
+            direct_private_ip: true,
+            bypass_sniff_server_first: true,
+            route_exclude_address: default_route_exclude_address(),
+            bypass_sniff_ports: default_bypass_sniff_ports(),
+            bypass_sniff_processes: default_bypass_sniff_processes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct NetworkChaosConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host_contains: String,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub bandwidth_kbps: u64,
+    #[serde(default)]
+    pub drop_percent: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    SurgeCarbon,
+    SurgeLight,
+    ComicPop,
+    SakuraAnime,
+    CyberMatrix,
+}
+
+impl ThemePreset {
+    pub fn all() -> [ThemePreset; 5] {
+        [
+            ThemePreset::SurgeCarbon,
+            ThemePreset::SurgeLight,
+            ThemePreset::ComicPop,
+            ThemePreset::SakuraAnime,
+            ThemePreset::CyberMatrix,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThemePreset::SurgeCarbon => "Surge 碳灰",
+            ThemePreset::SurgeLight => "Surge 白瓷",
+            ThemePreset::ComicPop => "漫画波普",
+            ThemePreset::SakuraAnime => "樱花物语",
+            ThemePreset::CyberMatrix => "赛博霓虹",
+        }
+    }
+
+    pub fn subtitle(&self) -> &'static str {
+        match self {
+            ThemePreset::SurgeCarbon => "克制中性碳灰 · 经典极客",
+            ThemePreset::SurgeLight => "通透纯白陶瓷 · 日间清爽",
+            ThemePreset::ComicPop => "日系卡通粗描边 · 活泼撞色",
+            ThemePreset::SakuraAnime => "梦幻粉紫毛玻璃 · 二次元",
+            ThemePreset::CyberMatrix => "暗夜霓虹青粉 · 未来感",
+        }
+    }
+
+    pub fn default_wallpaper(&self) -> &'static str {
+        match self {
+            ThemePreset::SurgeCarbon => "none",
+            ThemePreset::SurgeLight => "none",
+            ThemePreset::ComicPop => "comic-pop",
+            ThemePreset::SakuraAnime => "sakura-anime",
+            ThemePreset::CyberMatrix => "cyber-neon",
+        }
+    }
+
+    pub fn is_light(&self) -> bool {
+        matches!(
+            self,
+            ThemePreset::SurgeLight | ThemePreset::ComicPop | ThemePreset::SakuraAnime
+        )
+    }
+
+    pub fn is_comic(&self) -> bool {
+        *self == ThemePreset::ComicPop
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontStyle {
+    #[default]
+    System,
+    Rounded,
+    Mono,
+}
+
+impl UiFontStyle {
+    pub fn all() -> [UiFontStyle; 3] {
+        [UiFontStyle::System, UiFontStyle::Rounded, UiFontStyle::Mono]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            UiFontStyle::System => "系统优雅",
+            UiFontStyle::Rounded => "圆润卡通",
+            UiFontStyle::Mono => "极客等宽",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarMenuItem {
+    pub key: String,
+    pub visible: bool,
+}
+
+pub fn default_sidebar_items() -> Vec<SidebarMenuItem> {
+    [
+        "overview",
+        "activity",
+        "nodes",
+        "apps",
+        "rules",
+        "modules",
+        "capture",
+        "toolkit",
+        "logs",
+        "dns",
+        "appearance",
+    ]
+    .into_iter()
+    .map(|k| SidebarMenuItem {
+        key: k.to_string(),
+        visible: true,
+    })
+    .collect()
+}
+
+pub fn default_tray_tiles() -> Vec<String> {
+    vec![
+        "sys_proxy".into(),
+        "tun".into(),
+        "mitm".into(),
+        "rewrite".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
+    #[serde(default = "default_wallpaper_preset")]
+    pub wallpaper_preset: String,
+    #[serde(default)]
+    pub custom_wallpaper_path: Option<String>,
+    #[serde(default = "default_wallpaper_opacity")]
+    pub wallpaper_opacity: f32,
+    #[serde(default = "default_card_glass_opacity")]
+    pub card_glass_opacity: f32,
+    #[serde(default)]
+    pub font_style: UiFontStyle,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default = "default_sidebar_items")]
+    pub sidebar_items: Vec<SidebarMenuItem>,
+    #[serde(default = "default_tray_tiles")]
+    pub tray_tiles: Vec<String>,
+    #[serde(default = "default_true")]
+    pub tray_show_chart: bool,
+    #[serde(default = "default_true")]
+    pub tray_show_policy: bool,
+}
+
+fn default_wallpaper_preset() -> String {
+    "none".into()
+}
+
+fn default_wallpaper_opacity() -> f32 {
+    0.42
+}
+
+fn default_card_glass_opacity() -> f32 {
+    0.84
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme_preset: ThemePreset::SurgeCarbon,
+            wallpaper_preset: default_wallpaper_preset(),
+            custom_wallpaper_path: None,
+            wallpaper_opacity: default_wallpaper_opacity(),
+            card_glass_opacity: default_card_glass_opacity(),
+            font_style: UiFontStyle::System,
+            sidebar_collapsed: false,
+            sidebar_items: default_sidebar_items(),
+            tray_tiles: default_tray_tiles(),
+            tray_show_chart: true,
+            tray_show_policy: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub proxy_enabled: bool,
+    pub mode: ProxyMode,
+    pub inbound_mode: InboundMode,
+    pub mixed_port: u16,
+    pub default_outbound: String,
+    pub nodes: Vec<ProxyNode>,
+    pub app_rules: Vec<AppRule>,
+    pub rewrite_rules: Vec<RewriteRule>,
+    pub mitm: MitmConfig,
+    #[serde(default)]
+    pub tun: TunConfig,
+    #[serde(default)]
+    pub chaos: NetworkChaosConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub dns: DnsConfig,
+    #[serde(default)]
+    pub route_rules: Vec<RouteRule>,
+    #[serde(default)]
+    pub policy_groups: Vec<PolicyGroup>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default = "default_true")]
+    pub rewrite_enabled: bool,
+    #[serde(default)]
+    pub breakpoint_rules: Vec<BreakpointRule>,
+    #[serde(default)]
+    pub modules: Vec<SurgeModule>,
+    #[serde(default)]
+    pub theme_light: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub ponte_enabled: bool,
+    #[serde(default = "default_ponte_port")]
+    pub ponte_port: u16,
+    #[serde(default = "default_ponte_token")]
+    pub ponte_token: String,
+    #[serde(default)]
+    pub cron_scripts: Vec<CronScript>,
+}
+
+fn default_ponte_port() -> u16 {
+    19999
+}
+
+fn default_ponte_token() -> String {
+    "netprism-ponte-token".into()
+}
+
+impl AppConfig {
+    pub fn default_policy_groups() -> Vec<PolicyGroup> {
+        vec![
+            PolicyGroup {
+                id: "grp-proxy".into(),
+                tag: "Proxy".into(),
+                kind: PolicyGroupKind::Select,
+                members: vec![
+                    "Auto-Fastest".into(),
+                    "JP-Game-HY2".into(),
+                    "SG-LowLatency-VLESS".into(),
+                    "US-General-Trojan".into(),
+                    "DIRECT".into(),
+                ],
+                selected: "Auto-Fastest".into(),
+                test_url: default_test_url(),
+            },
+            PolicyGroup {
+                id: "grp-game".into(),
+                tag: "Game-Lines".into(),
+                kind: PolicyGroupKind::Select,
+                members: vec![
+                    "JP-Game-HY2".into(),
+                    "SG-LowLatency-VLESS".into(),
+                    "DIRECT".into(),
+                ],
+                selected: "JP-Game-HY2".into(),
+                test_url: default_test_url(),
+            },
+            PolicyGroup {
+                id: "grp-auto".into(),
+                tag: "Auto-Fastest".into(),
+                kind: PolicyGroupKind::UrlTest,
+                members: vec![
+                    "JP-Game-HY2".into(),
+                    "SG-LowLatency-VLESS".into(),
+                    "US-General-Trojan".into(),
+                ],
+                selected: "JP-Game-HY2".into(),
+                test_url: default_test_url(),
+            },
+        ]
+    }
+
+    pub fn default_route_rules() -> Vec<RouteRule> {
+        vec![
+            RouteRule {
+                id: "rr-openai".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "openai.com".into(),
+                target_outbound: "Proxy".into(),
+                note: "OpenAI API 与网页".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-github".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "github.com".into(),
+                target_outbound: "Proxy".into(),
+                note: "代码托管加速".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-steam".into(),
+                kind: RuleKind::DomainKeyword,
+                pattern: "steamcontent".into(),
+                target_outbound: "DIRECT".into(),
+                note: "Steam 游戏下载直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-lan-192".into(),
+                kind: RuleKind::IpCidr,
+                pattern: "192.168.0.0/16".into(),
+                target_outbound: "DIRECT".into(),
+                note: "局域网直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-lan-10".into(),
+                kind: RuleKind::IpCidr,
+                pattern: "10.0.0.0/8".into(),
+                target_outbound: "DIRECT".into(),
+                note: "内网直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-ads".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "category-ads-all".into(),
+                target_outbound: "BLOCK".into(),
+                note: "广告与跟踪域名拦截".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-cn".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "cn".into(),
+                target_outbound: "DIRECT".into(),
+                note: "国内站点直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gi-cn".into(),
+                kind: RuleKind::GeoIp,
+                pattern: "cn".into(),
+                target_outbound: "DIRECT".into(),
+                note: "国内 IP 直连".into(),
+                enabled: true,
+            },
+        ]
+    }
+
+    pub fn sample_default() -> Self {
+        let nodes = vec![
+            ProxyNode {
+                id: "node-jp-hy2".into(),
+                tag: "JP-Game-HY2".into(),
+                protocol: ProxyProtocol::Hysteria2,
+                server: "jp-game.example.net".into(),
+                port: 8443,
+                password_or_uuid: "demo-hy2-pass".into(),
+                method_or_flow: String::new(),
+                tls: true,
+                sni: Some("jp-game.example.net".into()),
+                reality_public_key: None,
+                reality_short_id: None,
+                udp: true,
+                latency_ms: Some(38),
+            },
+            ProxyNode {
+                id: "node-sg-vless".into(),
+                tag: "SG-LowLatency-VLESS".into(),
+                protocol: ProxyProtocol::Vless,
+                server: "sg-edge.example.net".into(),
+                port: 443,
+                password_or_uuid: "11111111-2222-3333-4444-555555555555".into(),
+                method_or_flow: "xtls-rprx-vision".into(),
+                tls: true,
+                sni: Some("www.microsoft.com".into()),
+                reality_public_key: Some("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA".into()),
+                reality_short_id: Some("a1b2c3d4".into()),
+                udp: true,
+                latency_ms: Some(54),
+            },
+            ProxyNode {
+                id: "node-us-trojan".into(),
+                tag: "US-General-Trojan".into(),
+                protocol: ProxyProtocol::Trojan,
+                server: "us-west.example.net".into(),
+                port: 443,
+                password_or_uuid: "demo-trojan-pass".into(),
+                method_or_flow: String::new(),
+                tls: true,
+                sni: Some("us-west.example.net".into()),
+                reality_public_key: None,
+                reality_short_id: None,
+                udp: true,
+                latency_ms: Some(142),
+            },
+            ProxyNode::direct(),
+            ProxyNode::block(),
+        ];
+
+        let app_rules = vec![
+            AppRule {
+                id: "rule-game-a".into(),
+                display_name: "Game A (日服专线)".into(),
+                matcher: AppMatcher::DirectoryPrefix(if cfg!(windows) {
+                    r"C:\Games\GameA".into()
+                } else {
+                    "/Applications/GameA.app".into()
+                }),
+                extra_matchers: vec![AppMatcher::ProcessName("GameALauncher".into())],
+                target_outbound: "JP-Game-HY2".into(),
+                mitm_enabled: false,
+                enabled: true,
+            },
+            AppRule {
+                id: "rule-game-b".into(),
+                display_name: "Game B (新服专线)".into(),
+                matcher: AppMatcher::DirectoryPrefix(if cfg!(windows) {
+                    r"C:\Games\GameB".into()
+                } else {
+                    "/Applications/GameB.app".into()
+                }),
+                extra_matchers: Vec::new(),
+                target_outbound: "SG-LowLatency-VLESS".into(),
+                mitm_enabled: false,
+                enabled: true,
+            },
+            AppRule {
+                id: "rule-dev-browser".into(),
+                display_name: "API 调试浏览器".into(),
+                matcher: AppMatcher::ProcessName(if cfg!(windows) {
+                    "chrome.exe".into()
+                } else {
+                    "Google Chrome".into()
+                }),
+                extra_matchers: Vec::new(),
+                target_outbound: "Proxy".into(),
+                mitm_enabled: true,
+                enabled: true,
+            },
+        ];
+
+        let rewrite_rules = vec![
+            RewriteRule {
+                id: "rw-debug-header".into(),
+                name: "注入调试标识 Header".into(),
+                enabled: true,
+                host_contains: "127.0.0.1".into(),
+                path_contains: String::new(),
+                add_request_headers: vec![("X-NetPrism-Debug".into(), "true".into())],
+                add_response_headers: vec![("X-Intercepted-By".into(), "NetPrism".into())],
+                map_local_status: None,
+                map_local_body: None,
+                map_local_content_type: None,
+                map_remote_url: None,
+                body_replace_from: None,
+                body_replace_to: None,
+                script: None,
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                reject: false,
+            },
+            RewriteRule {
+                id: "rw-mock-config".into(),
+                name: "Map Local 示例 (/mock/config)".into(),
+                enabled: true,
+                host_contains: String::new(),
+                path_contains: "/mock/config".into(),
+                add_request_headers: Vec::new(),
+                add_response_headers: vec![("X-Mocked".into(), "1".into())],
+                map_local_status: Some(200),
+                map_local_body: Some(r#"{"feature_flag":true,"env":"netprism-local"}"#.into()),
+                map_local_content_type: Some("application/json".into()),
+                map_remote_url: None,
+                body_replace_from: None,
+                body_replace_to: None,
+                script: None,
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                reject: false,
+            },
+        ];
+
+        Self {
+            proxy_enabled: false,
+            mode: ProxyMode::Rule,
+            inbound_mode: InboundMode::Tun,
+            mixed_port: 7890,
+            default_outbound: "Proxy".into(),
+            nodes,
+            app_rules,
+            rewrite_rules,
+            mitm: MitmConfig::default(),
+            tun: TunConfig::default(),
+            chaos: NetworkChaosConfig::default(),
+            ui: UiConfig::default(),
+            dns: DnsConfig::default(),
+            route_rules: Self::default_route_rules(),
+            policy_groups: Self::default_policy_groups(),
+            subscriptions: Vec::new(),
+            rewrite_enabled: true,
+            breakpoint_rules: Self::default_breakpoint_rules(),
+            modules: Self::default_modules(),
+            theme_light: false,
+            allow_lan: false,
+            ponte_enabled: false,
+            ponte_port: default_ponte_port(),
+            ponte_token: default_ponte_token(),
+            cron_scripts: vec![CronScript {
+                id: "cron-heartbeat".into(),
+                name: "状态持久化示例".into(),
+                enabled: false,
+                interval_secs: 300,
+                script: r#"const n = Number($persistentStore.read("runs") || "0") + 1; $persistentStore.write(String(n), "runs"); console.log("cron run #" + n);"#.into(),
+                script_url: None,
+                last_run: String::new(),
+                last_output: String::new(),
+            }],
+        }
+    }
+
+    pub fn default_modules() -> Vec<SurgeModule> {
+        vec![
+            SurgeModule {
+                id: "mod-adblock".into(),
+                name: "广告与跟踪拦截 (AdBlock)".into(),
+                description: "屏蔽常见广告域名与跟踪器，提升浏览与 App 打开速度".into(),
+                enabled: true,
+                rules: vec![
+                    RouteRule {
+                        id: "m-ad-1".into(),
+                        kind: RuleKind::GeoSite,
+                        pattern: "category-ads-all".into(),
+                        target_outbound: "BLOCK".into(),
+                        note: "AdBlock Module".into(),
+                        enabled: true,
+                    },
+                    RouteRule {
+                        id: "m-ad-2".into(),
+                        kind: RuleKind::DomainKeyword,
+                        pattern: "doubleclick".into(),
+                        target_outbound: "BLOCK".into(),
+                        note: "AdBlock Module".into(),
+                        enabled: true,
+                    },
+                ],
+                rewrite_rules: Vec::new(),
+                mitm_hostnames: Vec::new(),
+                cron_scripts: Vec::new(),
+            },
+            SurgeModule {
+                id: "mod-game-cdn".into(),
+                name: "游戏下载 CDN 直连".into(),
+                description: "Steam / 战网 / Epic 大文件下载自动走直连，不耗费专线流量".into(),
+                enabled: true,
+                rules: vec![
+                    RouteRule {
+                        id: "m-gc-1".into(),
+                        kind: RuleKind::DomainKeyword,
+                        pattern: "steamcontent".into(),
+                        target_outbound: "DIRECT".into(),
+                        note: "Game CDN".into(),
+                        enabled: true,
+                    },
+                    RouteRule {
+                        id: "m-gc-2".into(),
+                        kind: RuleKind::DomainSuffix,
+                        pattern: "blzddist1-a.akamaihd.net".into(),
+                        target_outbound: "DIRECT".into(),
+                        note: "Battle.net CDN".into(),
+                        enabled: true,
+                    },
+                    RouteRule {
+                        id: "m-gc-3".into(),
+                        kind: RuleKind::DomainSuffix,
+                        pattern: "epicgames-download1.akamaized.net".into(),
+                        target_outbound: "DIRECT".into(),
+                        note: "Epic CDN".into(),
+                        enabled: true,
+                    },
+                ],
+                rewrite_rules: Vec::new(),
+                mitm_hostnames: Vec::new(),
+                cron_scripts: Vec::new(),
+            },
+            SurgeModule {
+                id: "mod-ai".into(),
+                name: "AI 服务专线优化".into(),
+                description: "OpenAI / Anthropic / Claude 自动分流至 Proxy 策略组".into(),
+                enabled: true,
+                rules: vec![
+                    RouteRule {
+                        id: "m-ai-1".into(),
+                        kind: RuleKind::DomainSuffix,
+                        pattern: "openai.com".into(),
+                        target_outbound: "Proxy".into(),
+                        note: "AI Module".into(),
+                        enabled: true,
+                    },
+                    RouteRule {
+                        id: "m-ai-2".into(),
+                        kind: RuleKind::DomainSuffix,
+                        pattern: "anthropic.com".into(),
+                        target_outbound: "Proxy".into(),
+                        note: "AI Module".into(),
+                        enabled: true,
+                    },
+                    RouteRule {
+                        id: "m-ai-3".into(),
+                        kind: RuleKind::DomainSuffix,
+                        pattern: "claude.ai".into(),
+                        target_outbound: "Proxy".into(),
+                        note: "AI Module".into(),
+                        enabled: true,
+                    },
+                ],
+                rewrite_rules: Vec::new(),
+                mitm_hostnames: Vec::new(),
+                cron_scripts: Vec::new(),
+            },
+            SurgeModule {
+                id: "mod-dev-headers".into(),
+                name: "本地开发调试头".into(),
+                description: "为发往 127.0.0.1 / localhost 的调试请求自动注入 X-NetPrism-Module 头".into(),
+                enabled: false,
+                rules: Vec::new(),
+                rewrite_rules: vec![RewriteRule {
+                    id: "m-rw-dev".into(),
+                    name: "Module Dev Header".into(),
+                    enabled: true,
+                    host_contains: "127.0.0.1".into(),
+                    path_contains: String::new(),
+                    add_request_headers: vec![("X-NetPrism-Module".into(), "dev".into())],
+                    add_response_headers: Vec::new(),
+                    map_local_status: None,
+                    map_local_body: None,
+                    map_local_content_type: None,
+                    map_remote_url: None,
+                    body_replace_from: None,
+                    body_replace_to: None,
+                    script: None,
+                    script_url: None,
+                    url_regex: None,
+                    url_redirect: None,
+                    reject: false,
+                }],
+                mitm_hostnames: Vec::new(),
+                cron_scripts: Vec::new(),
+            },
+        ]
+    }
+
+    pub fn default_breakpoint_rules() -> Vec<BreakpointRule> {
+        vec![BreakpointRule {
+            id: "bp-mock-sample".into(),
+            name: "断点示例 (/mock/bp)".into(),
+            enabled: false,
+            host_contains: String::new(),
+            path_contains: "/mock/bp".into(),
+            break_request: true,
+            break_response: false,
+        }]
+    }
+
+    /// Returns PolicyGroup tags first, then Node tags (deduplicated).
+    pub fn outbound_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for g in &self.policy_groups {
+            if !tags.contains(&g.tag) {
+                tags.push(g.tag.clone());
+            }
+        }
+        for n in &self.nodes {
+            if !tags.contains(&n.tag) {
+                tags.push(n.tag.clone());
+            }
+        }
+        tags
+    }
+
+    /// Real-world built-in routing rules (Google, YouTube, AI, GitHub, Telegram, Netflix, Ads, SSH, LAN, CN).
+    /// Zero fake demo nodes — every rule targets standard `Proxy`, `DIRECT`, or `BLOCK`.
+    pub fn builtin_practical_rules() -> Vec<RouteRule> {
+        vec![
+            RouteRule {
+                id: "rr-gs-google".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "google".into(),
+                target_outbound: "Proxy".into(),
+                note: "Google 搜索 / Gmail / Drive".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-youtube".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "youtube".into(),
+                target_outbound: "Proxy".into(),
+                note: "YouTube 视频与流媒体".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-openai".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "openai".into(),
+                target_outbound: "Proxy".into(),
+                note: "OpenAI / ChatGPT".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-anthropic".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "anthropic".into(),
+                target_outbound: "Proxy".into(),
+                note: "Claude / Anthropic".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-github".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "github".into(),
+                target_outbound: "Proxy".into(),
+                note: "GitHub 代码与 Release".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-telegram".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "telegram".into(),
+                target_outbound: "Proxy".into(),
+                note: "Telegram 即时通讯".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-netflix".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "netflix".into(),
+                target_outbound: "Proxy".into(),
+                note: "Netflix 流媒体".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-twitter".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "twitter".into(),
+                target_outbound: "Proxy".into(),
+                note: "X / Twitter".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-ads".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "category-ads-all".into(),
+                target_outbound: "BLOCK".into(),
+                note: "广告与跟踪拦截".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-port-ssh".into(),
+                kind: RuleKind::Port,
+                pattern: "22".into(),
+                target_outbound: "DIRECT".into(),
+                note: "SSH 默认直连（避免 TUN 干扰）".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gi-private".into(),
+                kind: RuleKind::GeoIp,
+                pattern: "private".into(),
+                target_outbound: "DIRECT".into(),
+                note: "局域网 / Docker / Tailscale 直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gs-cn".into(),
+                kind: RuleKind::GeoSite,
+                pattern: "cn".into(),
+                target_outbound: "DIRECT".into(),
+                note: "国内站点直连".into(),
+                enabled: true,
+            },
+            RouteRule {
+                id: "rr-gi-cn".into(),
+                kind: RuleKind::GeoIp,
+                pattern: "cn".into(),
+                target_outbound: "DIRECT".into(),
+                note: "国内 IP 直连".into(),
+                enabled: true,
+            },
+        ]
+    }
+
+    /// Clean default configuration for real end users (zero fake demo nodes, practical built-in rules).
+    pub fn clean_default() -> Self {
+        let mut dns = DnsConfig::default();
+        dns.hosts.clear();
+
+        let modules: Vec<SurgeModule> = Self::default_modules()
+            .into_iter()
+            .map(|mut m| {
+                m.enabled = false;
+                m
+            })
+            .collect();
+
+        Self {
+            proxy_enabled: false,
+            mode: ProxyMode::Rule,
+            inbound_mode: InboundMode::Tun,
+            mixed_port: 7890,
+            default_outbound: "Proxy".into(),
+            nodes: vec![ProxyNode::direct(), ProxyNode::block()],
+            app_rules: Vec::new(),
+            rewrite_rules: Vec::new(),
+            mitm: MitmConfig::default(),
+            tun: TunConfig::default(),
+            chaos: NetworkChaosConfig::default(),
+            ui: UiConfig::default(),
+            dns,
+            route_rules: Self::builtin_practical_rules(),
+            policy_groups: vec![PolicyGroup {
+                id: "grp-proxy".into(),
+                tag: "Proxy".into(),
+                kind: PolicyGroupKind::Select,
+                members: vec!["DIRECT".into()],
+                selected: "DIRECT".into(),
+                test_url: default_test_url(),
+            }],
+            subscriptions: Vec::new(),
+            rewrite_enabled: true,
+            breakpoint_rules: Vec::new(),
+            modules,
+            theme_light: false,
+            allow_lan: false,
+            ponte_enabled: false,
+            ponte_port: default_ponte_port(),
+            ponte_token: default_ponte_token(),
+            cron_scripts: Vec::new(),
+        }
+    }
+
+    /// Detects an unmodified v0 sample/demo config created by earlier builds so it can auto-clean.
+    pub fn is_unmodified_demo(&self) -> bool {
+        let non_builtin: Vec<&ProxyNode> = self
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block))
+            .collect();
+        let all_demo_nodes = !non_builtin.is_empty()
+            && non_builtin.iter().all(|n| n.server.ends_with(".example.net"));
+        let has_demo_game = self.app_rules.iter().any(|r| r.id == "rule-game-a");
+        let has_demo_rw = self.rewrite_rules.iter().any(|r| r.id == "rw-mock-config");
+        all_demo_nodes && has_demo_game && has_demo_rw && self.default_outbound == "Proxy"
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        let mut config: Self = serde_json::from_str(&content)?;
+        if config.is_unmodified_demo() {
+            let clean = Self::clean_default();
+            let _ = clean.save_to_file(path);
+            return Ok(clean);
+        }
+        if config.policy_groups.is_empty() {
+            config.policy_groups = vec![PolicyGroup {
+                id: "grp-proxy".into(),
+                tag: "Proxy".into(),
+                kind: PolicyGroupKind::Select,
+                members: vec!["DIRECT".into()],
+                selected: "DIRECT".into(),
+                test_url: default_test_url(),
+            }];
+        }
+        if config.dns.local_dns.is_empty() {
+            config.dns = DnsConfig::default();
+            config.dns.hosts.clear();
+        }
+        // Auto-merge essential geek Fake-IP exclusions into existing saved profiles.
+        for must_exclude in ["orb.local", "ts.net", "internal", "home.arpa", "time.apple.com"] {
+            if !config
+                .dns
+                .fake_ip_exclude
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(must_exclude))
+            {
+                config.dns.fake_ip_exclude.push(must_exclude.into());
+            }
+        }
+        // Keep legacy `theme_light` synced and ensure all sidebar menu keys exist.
+        if config.theme_light && config.ui.theme_preset == ThemePreset::SurgeCarbon {
+            config.ui.theme_preset = ThemePreset::SurgeLight;
+        }
+        for default_item in default_sidebar_items() {
+            if !config
+                .ui
+                .sidebar_items
+                .iter()
+                .any(|it| it.key == default_item.key)
+            {
+                config.ui.sidebar_items.push(default_item);
+            }
+        }
+        if config.ui.tray_tiles.is_empty() {
+            config.ui.tray_tiles = default_tray_tiles();
+        }
+        // Auto-upgrade old bare 5-rule default configs to include practical built-in rules.
+        let is_bare_old_default = config.route_rules.len() <= 5
+            && config.route_rules.iter().all(|r| {
+                matches!(
+                    r.id.as_str(),
+                    "rr-lan-192" | "rr-lan-10" | "rr-gi-private" | "rr-gs-cn" | "rr-gi-cn"
+                )
+            });
+        if is_bare_old_default {
+            config.route_rules = Self::builtin_practical_rules();
+        }
+        Ok(config)
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
+
+/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4, or app query,
+/// optionally attributing the request to an owning OS process name first.
+pub fn evaluate_route_with_process(
+    config: &AppConfig,
+    host: &str,
+    process: Option<&str>,
+) -> RuleEvalResult {
+    if config.mode == ProxyMode::Rule {
+        if let Some(proc_name) = process.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let p_lower = proc_name.to_ascii_lowercase();
+            let resolve_chain = |start: &str| -> Vec<String> {
+                let mut chain = vec![start.to_string()];
+                let mut cur = start.to_string();
+                for _ in 0..8 {
+                    if let Some(grp) = config.policy_groups.iter().find(|g| g.tag == cur) {
+                        let next = grp.selected.clone();
+                        if chain.contains(&next) {
+                            break;
+                        }
+                        chain.push(next.clone());
+                        cur = next;
+                    } else {
+                        break;
+                    }
+                }
+                chain
+            };
+            for (idx, ar) in config.app_rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+                let matched = ar.display_name.to_ascii_lowercase().contains(&p_lower)
+                    || matcher_hits(&ar.matcher, &p_lower)
+                    || ar.extra_matchers.iter().any(|m| matcher_hits(m, &p_lower));
+                if matched {
+                    let out = ar.target_outbound.clone();
+                    return RuleEvalResult {
+                        query: format!("{} ({})", host, proc_name),
+                        matched_kind: "APP".into(),
+                        matched_pattern: format!("{} [{}]", ar.display_name, proc_name),
+                        rule_index: Some(idx + 1),
+                        resolved_chain: resolve_chain(&out),
+                        outbound: out,
+                        mitm_intercepted: config.mitm.enabled && ar.mitm_enabled,
+                    };
+                }
+            }
+        }
+    }
+    evaluate_route(config, host)
+}
+
+/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4, or app query.
+pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
+    let query = raw_query.trim().to_string();
+    let q_lower = query.to_ascii_lowercase();
+
+    let resolve_chain = |start: &str| -> Vec<String> {
+        let mut chain = vec![start.to_string()];
+        let mut cur = start.to_string();
+        for _ in 0..8 {
+            if let Some(grp) = config.policy_groups.iter().find(|g| g.tag == cur) {
+                let next = grp.selected.clone();
+                if chain.contains(&next) {
+                    break;
+                }
+                chain.push(next.clone());
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        chain
+    };
+
+    if config.mode == ProxyMode::Direct {
+        return RuleEvalResult {
+            query,
+            matched_kind: "MODE".into(),
+            matched_pattern: "全局直连模式".into(),
+            rule_index: None,
+            outbound: "DIRECT".into(),
+            resolved_chain: vec!["DIRECT".into()],
+            mitm_intercepted: false,
+        };
+    }
+
+    if config.mode == ProxyMode::Global {
+        let out = config.default_outbound.clone();
+        return RuleEvalResult {
+            query,
+            matched_kind: "MODE".into(),
+            matched_pattern: "全局代理模式".into(),
+            rule_index: None,
+            resolved_chain: resolve_chain(&out),
+            outbound: out,
+            mitm_intercepted: false,
+        };
+    }
+
+    // 1. Check enabled App/Game rules (display name, primary matcher, extra matchers).
+    for (idx, ar) in config.app_rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+        let matched = ar.display_name.to_ascii_lowercase().contains(&q_lower)
+            || matcher_hits(&ar.matcher, &q_lower)
+            || ar.extra_matchers.iter().any(|m| matcher_hits(m, &q_lower));
+        if matched && !q_lower.is_empty() {
+            let out = ar.target_outbound.clone();
+            return RuleEvalResult {
+                query,
+                matched_kind: "APP".into(),
+                matched_pattern: ar.display_name.clone(),
+                rule_index: Some(idx + 1),
+                resolved_chain: resolve_chain(&out),
+                outbound: out,
+                mitm_intercepted: config.mitm.enabled && ar.mitm_enabled,
+            };
+        }
+    }
+
+    // 2. Check rules contributed by enabled Surge Modules.
+    let parsed_ipv4 = query.parse::<std::net::Ipv4Addr>().ok();
+    for module in config.modules.iter().filter(|m| m.enabled) {
+        for (idx, rr) in module.rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+            let p = rr.pattern.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if route_rule_hits(rr.kind, &p, &q_lower, parsed_ipv4) {
+                let out = rr.target_outbound.clone();
+                return RuleEvalResult {
+                    query,
+                    matched_kind: "MODULE".into(),
+                    matched_pattern: format!("{} ({})", module.name, rr.pattern),
+                    rule_index: Some(idx + 1),
+                    resolved_chain: resolve_chain(&out),
+                    outbound: out,
+                    mitm_intercepted: false,
+                };
+            }
+        }
+    }
+
+    // 3. Check enabled Domain / IP / Geo rules in priority order.
+    for (idx, rr) in config.route_rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+        let p = rr.pattern.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if route_rule_hits(rr.kind, &p, &q_lower, parsed_ipv4) {
+            let out = rr.target_outbound.clone();
+            return RuleEvalResult {
+                query,
+                matched_kind: rr.kind.badge().into(),
+                matched_pattern: rr.pattern.clone(),
+                rule_index: Some(idx + 1),
+                resolved_chain: resolve_chain(&out),
+                outbound: out,
+                mitm_intercepted: false,
+            };
+        }
+    }
+
+    let out = config.default_outbound.clone();
+    RuleEvalResult {
+        query,
+        matched_kind: "FINAL".into(),
+        matched_pattern: "兜底默认出站".into(),
+        rule_index: None,
+        resolved_chain: resolve_chain(&out),
+        outbound: out,
+        mitm_intercepted: false,
+    }
+}
+
+fn route_rule_hits(
+    kind: RuleKind,
+    p: &str,
+    q_lower: &str,
+    parsed_ipv4: Option<std::net::Ipv4Addr>,
+) -> bool {
+    match kind {
+        RuleKind::Domain => q_lower == p,
+        RuleKind::DomainSuffix => q_lower == p || q_lower.ends_with(&format!(".{}", p)),
+        RuleKind::DomainKeyword => q_lower.contains(p),
+        RuleKind::IpCidr => match (parsed_ipv4, parse_ipv4_cidr(p)) {
+            (Some(ip), Some((net, mask))) => (u32::from(ip) & mask) == (u32::from(net) & mask),
+            _ => false,
+        },
+        RuleKind::Port => {
+            let query_port = q_lower
+                .rsplit_once(':')
+                .and_then(|(_, prt)| prt.trim().parse::<u16>().ok())
+                .or_else(|| q_lower.trim().parse::<u16>().ok());
+            match query_port {
+                Some(qp) => p
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u16>().ok())
+                    .any(|rp| rp == qp),
+                None => false,
+            }
+        }
+        RuleKind::GeoSite => {
+            q_lower == p
+                || match p {
+                    "google" => {
+                        q_lower.contains("google.")
+                            || q_lower.ends_with(".gstatic.com")
+                            || q_lower.ends_with(".googleapis.com")
+                            || q_lower.ends_with("gmail.com")
+                            || q_lower.ends_with("g.co")
+                    }
+                    "youtube" => {
+                        q_lower.contains("youtube.")
+                            || q_lower.ends_with("youtu.be")
+                            || q_lower.ends_with("ytimg.com")
+                            || q_lower.ends_with("googlevideo.com")
+                    }
+                    "openai" => {
+                        q_lower.contains("openai.com")
+                            || q_lower.contains("chatgpt.com")
+                            || q_lower.contains("oaistatic.com")
+                    }
+                    "anthropic" => {
+                        q_lower.contains("anthropic.com") || q_lower.contains("claude.ai")
+                    }
+                    "github" => {
+                        q_lower.contains("github.com")
+                            || q_lower.contains("githubusercontent.com")
+                            || q_lower.contains("github.io")
+                    }
+                    "telegram" => {
+                        q_lower.contains("telegram.org") || q_lower.ends_with("t.me")
+                    }
+                    "netflix" => {
+                        q_lower.contains("netflix.com") || q_lower.contains("nflxvideo.net")
+                    }
+                    "twitter" => {
+                        q_lower.contains("twitter.com")
+                            || q_lower == "x.com"
+                            || q_lower.ends_with(".x.com")
+                            || q_lower.contains("twimg.com")
+                    }
+                    "apple" => {
+                        q_lower.ends_with("apple.com")
+                            || q_lower.ends_with("icloud.com")
+                            || q_lower.ends_with("mzstatic.com")
+                    }
+                    "microsoft" => {
+                        q_lower.ends_with("microsoft.com")
+                            || q_lower.ends_with("windows.com")
+                            || q_lower.ends_with("office.com")
+                    }
+                    "category-ads-all" => {
+                        q_lower.contains("doubleclick")
+                            || q_lower.contains("googlesyndication")
+                            || q_lower.contains("googleadservices")
+                    }
+                    "cn" => {
+                        q_lower.ends_with(".cn")
+                            || q_lower.contains("baidu")
+                            || q_lower.contains("qq.com")
+                            || q_lower.contains("taobao")
+                            || q_lower.contains("bilibili.com")
+                            || q_lower.contains("zhihu.com")
+                    }
+                    _ => false,
+                }
+        }
+        RuleKind::GeoIp => {
+            q_lower == p
+                || (matches!(p, "private" | "lan")
+                    && parsed_ipv4
+                        .map(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local())
+                        .unwrap_or(false))
+        }
+    }
+}
+
+fn matcher_hits(matcher: &AppMatcher, q_lower: &str) -> bool {
+    let val = matcher.value().to_ascii_lowercase();
+    !val.is_empty() && (val == q_lower || val.contains(q_lower))
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Option<(std::net::Ipv4Addr, u32)> {
+    let (ip_str, prefix_str) = cidr.split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u32 = prefix_str.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        (!0u32) << (32 - prefix)
+    };
+    Some((ip, mask))
+}

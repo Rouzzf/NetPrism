@@ -1,0 +1,4247 @@
+use crate::charts::TrafficHistory;
+use crate::clash_api::{
+    ActiveConnection, ConnectionsSnapshot, close_connection, fetch_connections, format_rate,
+    select_proxy_group_member,
+};
+use crate::components::TextField;
+use crate::menubar::{MenuBarAction, MenuBarController};
+use crate::theme;
+use anyhow::{Context as _, Result, bail};
+use bytes_helper::empty_full;
+use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Window};
+use http::Request;
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use netprism_core::{
+    AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy, HostEntry, InboundMode,
+    ProfileStore, ProxyMode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind,
+    SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
+    default_sidebar_items, evaluate_route, parse_sgmodule, parse_subscription,
+};
+use netprism_daemon::{
+    DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
+};
+use netprism_mitm::{
+    BreakpointAction, BreakpointHub, CaAuthority, CaptureProtocol, CaptureStore, CapturedExchange,
+    DiffLine, DnsCaptureHandle, DnsLabReport, LogHub, LogLevel, MitmServerConfig, MitmServerHandle,
+    PacketRecord, PacketStore, PendingBreakpoint, PonteConfig, PonteHandle, PortForwardManager,
+    PortForwardStatus, PortScanResult, RawSocketResult, RepeaterRequest, RepeaterResponse,
+    TlsInspectResult, build_synthetic_packet, compute_line_diff, decode_transform,
+    dissect_raw_packet, enrich_packet_attribution, export_har, format_curl, inspect_tls_endpoint,
+    raw_socket_exchange, replay_exchange, run_dns_lab, run_surge_js_cron, scan_tcp_ports,
+    send_repeater_request, start_dns_capture_server, start_mitm_server, start_ponte_server,
+};
+use netprism_platform::{
+    ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp, apply_system_proxy,
+    ca_install_command_preview, default_data_dir, detect_lan_ipv4, extract_app_icon_png,
+    get_routing_table_summary, install_ca_cert_interactive, install_daemon_interactive,
+    is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled, kill_process_by_pid,
+    list_lan_devices, list_listening_ports, list_network_interfaces, list_running_apps,
+    locate_sing_box, locate_wallpapers_dir, pick_directory_native, pick_image_file_native,
+    resolve_local_tcp_process, run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
+    set_gateway_mode_interactive,
+};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
+use uuid::Uuid;
+
+mod bytes_helper {
+    use http_body_util::Full;
+    pub fn empty_full() -> Full<hyper::body::Bytes> {
+        Full::new(hyper::body::Bytes::new())
+    }
+}
+
+pub const CLASH_CONTROLLER_ADDR: &str = "127.0.0.1:9090";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Overview,
+    Activity,
+    Nodes,
+    Apps,
+    Rules,
+    Modules,
+    Capture,
+    Toolkit,
+    Logs,
+    DnsSettings,
+    Appearance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolkitSubTab {
+    Radar,
+    DnsTls,
+    ScanPath,
+    SocketFwd,
+    DecoderDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSubTab {
+    Packets,
+    Flows,
+    Repeater,
+    Breakpoints,
+    Rewrites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureInspectorTab {
+    Summary,
+    ReqHeaders,
+    RespHeaders,
+    Body,
+    WsFrames,
+    Hex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSortColumn {
+    Id,
+    Method,
+    Status,
+    Host,
+    Process,
+    Size,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureProtocolFilter {
+    All,
+    Http,
+    WebSocket,
+    Tcp,
+    Udp,
+    Dns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureBodyMode {
+    Response,
+    Request,
+    RawHttp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    AddRouteRule,
+    AddRewriteRule,
+    AddBreakpointRule,
+    AddModule,
+    ImportSgModule,
+    AddCronScript,
+    AttachExtraMatcher(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerTarget {
+    DefaultOutbound,
+    AppRule(String),
+    RouteRule(String),
+    NewRuleTarget,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuTarget {
+    CaptureFlow(CapturedExchange),
+    ActiveConn(ActiveConnection),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub position: Point<Pixels>,
+    pub target: ContextMenuTarget,
+}
+
+pub struct NetPrismApp {
+    pub active_tab: ActiveTab,
+    pub toolkit_sub_tab: ToolkitSubTab,
+    pub capture_sub_tab: CaptureSubTab,
+    pub capture_inspector_tab: CaptureInspectorTab,
+    pub capture_body_mode: CaptureBodyMode,
+    pub capture_proto_filter: CaptureProtocolFilter,
+    pub follow_stream_packet_id: Option<u64>,
+    pub show_command_palette: bool,
+    pub cmd_palette_input: Entity<TextField>,
+    // Swiss Army Knife Toolkit state
+    pub listening_ports: Vec<ListeningPort>,
+    pub net_interfaces: Vec<NetInterfaceInfo>,
+    pub routing_table: String,
+    pub conflict_checks: Vec<ConflictCheckItem>,
+    pub radar_slot: Arc<RwLock<Option<(Vec<ListeningPort>, Vec<NetInterfaceInfo>, String, Vec<ConflictCheckItem>)>>>,
+    pub radar_loading: bool,
+    pub dns_lab_domain_input: Entity<TextField>,
+    pub dns_lab_type: String,
+    pub dns_lab_report: Option<DnsLabReport>,
+    pub dns_lab_running: bool,
+    pub dns_lab_slot: Arc<RwLock<Option<DnsLabReport>>>,
+    pub tls_host_input: Entity<TextField>,
+    pub tls_result: Option<std::result::Result<TlsInspectResult, String>>,
+    pub tls_running: bool,
+    pub tls_slot: Arc<RwLock<Option<std::result::Result<TlsInspectResult, String>>>>,
+    pub scan_host_input: Entity<TextField>,
+    pub scan_ports_input: Entity<TextField>,
+    pub scan_results: Vec<PortScanResult>,
+    pub scan_running: bool,
+    pub scan_slot: Arc<RwLock<Option<Vec<PortScanResult>>>>,
+    pub trace_host_input: Entity<TextField>,
+    pub trace_output: String,
+    pub trace_running: bool,
+    pub trace_slot: Arc<RwLock<Option<String>>>,
+    pub sock_proto: String,
+    pub sock_host_input: Entity<TextField>,
+    pub sock_port_input: Entity<TextField>,
+    pub sock_payload_input: Entity<TextField>,
+    pub sock_hex_mode: bool,
+    pub sock_output: String,
+    pub sock_running: bool,
+    pub sock_slot: Arc<RwLock<Option<std::result::Result<RawSocketResult, String>>>>,
+    pub fwd_local_input: Entity<TextField>,
+    pub fwd_remote_input: Entity<TextField>,
+    pub fwd_via_proxy: bool,
+    pub port_forward_mgr: Arc<PortForwardManager>,
+    pub active_forwards: Vec<PortForwardStatus>,
+    pub decoder_input: Entity<TextField>,
+    pub decoder_output: String,
+    pub decoder_mode: String,
+    pub diff_left_input: Entity<TextField>,
+    pub diff_right_input: Entity<TextField>,
+    pub diff_lines: Vec<DiffLine>,
+    // Burp-style Repeater state
+    pub rep_method: String,
+    pub rep_url_input: Entity<TextField>,
+    pub rep_headers_input: Entity<TextField>,
+    pub rep_body_input: Entity<TextField>,
+    pub rep_via_proxy: bool,
+    pub rep_running: bool,
+    pub rep_response: Option<std::result::Result<RepeaterResponse, String>>,
+    pub rep_prev_body: Option<String>,
+    pub rep_diff_mode: bool,
+    pub rep_slot: Arc<RwLock<Option<std::result::Result<RepeaterResponse, String>>>>,
+    // Zero-Friction TUN & Chaos inputs
+    pub tun_exclude_input: Entity<TextField>,
+    pub tun_bypass_ports_input: Entity<TextField>,
+    pub chaos_host_input: Entity<TextField>,
+    pub chaos_delay_input: Entity<TextField>,
+    pub chaos_bw_input: Entity<TextField>,
+    pub chaos_drop_input: Entity<TextField>,
+    pub lan_ip: Option<String>,
+    pub lan_devices: Vec<LanDevice>,
+    pub gateway_enabled: bool,
+    pub ponte_handle: Option<PonteHandle>,
+    pub sgmodule_fetch_result: Arc<RwLock<Option<Result<SurgeModule, String>>>>,
+    pub fetching_sgmodule: bool,
+    pub cron_result_slot: Arc<RwLock<Vec<(String, String, String)>>>,
+    pub profile_store: ProfileStore,
+    pub show_profile_menu: bool,
+    pub active_picker: Option<PickerTarget>,
+    pub active_modal: Option<ActiveModal>,
+    pub context_menu: Option<ContextMenuState>,
+    pub config: AppConfig,
+    pub shared_route_config: Arc<RwLock<AppConfig>>,
+    pub running_apps: Vec<RunningApp>,
+    pub wallpapers_dir: Option<PathBuf>,
+    pub app_icon_cache: HashMap<String, PathBuf>,
+    pub data_dir: PathBuf,
+    pub singbox_path: Option<PathBuf>,
+    pub compiled_json: String,
+    pub status_banner: String,
+    pub show_config_preview: bool,
+    pub selected_capture_id: Option<u64>,
+    pub selected_app_rule_id: Option<String>,
+    pub capture_split_ratio: f32,
+    pub dragging_capture_split: bool,
+    pub capture_sort_col: CaptureSortColumn,
+    pub capture_sort_asc: bool,
+    pub rule_eval_result: Option<RuleEvalResult>,
+    pub ca: Option<Arc<CaAuthority>>,
+    pub ca_error: Option<String>,
+    pub ca_trusted: bool,
+    pub daemon_installed: bool,
+    pub system_proxy_applied: bool,
+    pub menubar: Option<MenuBarController>,
+    pub diag_host_input: Entity<TextField>,
+    pub diag_output: String,
+    pub diag_running: bool,
+    pub diag_result_slot: Arc<RwLock<Option<String>>>,
+    pub capture_store: Arc<RwLock<CaptureStore>>,
+    pub packet_store: Arc<RwLock<PacketStore>>,
+    pub selected_packet_id: Option<u64>,
+    pub wireshark_filter_input: Entity<TextField>,
+    pub wireshark_paused: bool,
+    pub utun_sniffer_active: bool,
+    pub utun_sniffer_iface: String,
+    pub last_daemon_pkt_id: u64,
+    pub daemon_pkt_slot: Arc<RwLock<Option<(bool, String, Vec<RawCapturedPacket>)>>>,
+    pub last_conn_bytes: HashMap<String, (u64, u64)>,
+    pub last_mirrored_capture_id: u64,
+    pub log_hub: Arc<LogHub>,
+    pub last_log_len: usize,
+    pub log_level_filter: Option<LogLevel>,
+    pub log_source_filter: Option<String>,
+    pub rewrite_rules: Arc<RwLock<Vec<RewriteRule>>>,
+    pub breakpoint_rules: Arc<RwLock<Vec<BreakpointRule>>>,
+    pub breakpoint_hub: Arc<BreakpointHub>,
+    pub pending_breakpoints: Vec<PendingBreakpoint>,
+    pub mitm_handle: Option<MitmServerHandle>,
+    pub dns_capture_handle: Option<DnsCaptureHandle>,
+    pub supervisor: Arc<tokio::sync::Mutex<SingBoxSupervisor>>,
+    pub tokio_rt: Arc<tokio::runtime::Runtime>,
+    pub testing_latency: bool,
+    pub latency_results: Arc<RwLock<HashMap<String, Option<u32>>>>,
+    pub sub_fetch_result: Arc<RwLock<Option<(String, Result<String, String>)>>>,
+    pub fetching_sub: bool,
+    pub last_capture_len: usize,
+    pub last_mitm_bytes: u64,
+    pub last_bp_count: usize,
+    pub tick_counter: u64,
+    pub proxy_runtime_msg: Arc<RwLock<Option<(String, bool)>>>,
+    pub last_reloaded_json: String,
+    pub os_action_result: Arc<RwLock<Option<(String, bool)>>>,
+
+    // Surge Activity & Throughput Chart
+    pub conn_snapshot_slot: Arc<RwLock<Option<ConnectionsSnapshot>>>,
+    pub active_connections: Vec<ActiveConnection>,
+    pub total_up_bytes: u64,
+    pub total_down_bytes: u64,
+    pub up_speed_bps: u64,
+    pub down_speed_bps: u64,
+    pub traffic_history: TrafficHistory,
+
+    // Interactive form fields (with full CJK IME support)
+    pub new_rule_kind: RuleKind,
+    pub new_rule_target: String,
+    pub new_bp_response: bool,
+    pub new_profile_input: Entity<TextField>,
+    pub picker_search_input: Entity<TextField>,
+    pub activity_filter_input: Entity<TextField>,
+    pub log_search_input: Entity<TextField>,
+    pub app_search_input: Entity<TextField>,
+    pub app_extra_matcher_input: Entity<TextField>,
+    pub sub_url_input: Entity<TextField>,
+    pub rule_test_input: Entity<TextField>,
+    pub rule_pattern_input: Entity<TextField>,
+    pub rule_search_input: Entity<TextField>,
+    pub mod_name_input: Entity<TextField>,
+    pub mod_domain_input: Entity<TextField>,
+    pub sgmodule_input: Entity<TextField>,
+    pub mitm_hostnames_input: Entity<TextField>,
+    pub ponte_token_input: Entity<TextField>,
+    pub cron_name_input: Entity<TextField>,
+    pub cron_script_input: Entity<TextField>,
+    pub capture_filter_input: Entity<TextField>,
+    pub bp_host_input: Entity<TextField>,
+    pub bp_path_input: Entity<TextField>,
+    pub bp_override_body_input: Entity<TextField>,
+    pub bp_req_path_input: Entity<TextField>,
+    pub bp_req_header_input: Entity<TextField>,
+    pub bp_req_body_input: Entity<TextField>,
+    pub rw_name_input: Entity<TextField>,
+    pub rw_host_input: Entity<TextField>,
+    pub rw_path_input: Entity<TextField>,
+    pub rw_body_input: Entity<TextField>,
+    pub rw_map_remote_input: Entity<TextField>,
+    pub rw_replace_from_input: Entity<TextField>,
+    pub rw_replace_to_input: Entity<TextField>,
+    pub rw_script_input: Entity<TextField>,
+    pub dns_local_input: Entity<TextField>,
+    pub dns_remote_input: Entity<TextField>,
+    pub dns_fallback_input: Entity<TextField>,
+    pub dns_fakeip_range_input: Entity<TextField>,
+    pub host_domain_input: Entity<TextField>,
+    pub host_ip_input: Entity<TextField>,
+}
+
+impl NetPrismApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let data_dir = default_data_dir();
+        let profile_store = ProfileStore::load_or_init(&data_dir);
+        let mut config = profile_store.load_profile(&data_dir, &profile_store.active_id);
+        // Transient runtime flags must never report false running state across restarts.
+        config.mitm.enabled = false;
+        config.ponte_enabled = false;
+        let wallpapers_dir = locate_wallpapers_dir();
+        let has_initial_wp = resolve_wp_path(&wallpapers_dir, &config).is_some();
+        theme::apply_ui_config(&config.ui, has_initial_wp);
+        let shared_route_config = Arc::new(RwLock::new(config.clone()));
+        let singbox_path = locate_sing_box();
+        let running_apps: Vec<RunningApp> = list_running_apps().into_iter().take(60).collect();
+
+        let icon_cache_dir = data_dir.join("icon-cache");
+        let mut app_icon_cache = HashMap::new();
+        for ra in running_apps.iter().take(36) {
+            if let Some(png) = extract_app_icon_png(&ra.app_bundle_or_dir, &icon_cache_dir) {
+                app_icon_cache.insert(ra.app_bundle_or_dir.clone(), png);
+            }
+        }
+        for ar in &config.app_rules {
+            let val = ar.matcher.value();
+            if !app_icon_cache.contains_key(val) {
+                if let Some(png) = extract_app_icon_png(val, &icon_cache_dir) {
+                    app_icon_cache.insert(val.to_string(), png);
+                }
+            }
+        }
+
+        let (ca, ca_error) = match CaAuthority::load_or_create(&data_dir.join("ca")) {
+            Ok(authority) => (Some(Arc::new(authority)), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let ca_trusted = is_ca_trusted();
+        let daemon_installed = is_daemon_installed();
+        let lan_ip = detect_lan_ipv4();
+        let lan_devices = list_lan_devices();
+        let gateway_enabled = is_ip_forwarding_enabled();
+        let menubar = MenuBarController::init();
+
+        let capture_store = Arc::new(RwLock::new(CaptureStore::new(
+            2000,
+            config.mitm.body_spill_bytes,
+            data_dir.join("capture-spill"),
+        )));
+        let packet_store = Arc::new(RwLock::new(PacketStore::new(5000)));
+        let log_hub = Arc::new(LogHub::new(1000));
+        log_hub.push(
+            "System",
+            LogLevel::Info,
+            format!(
+                "NetPrism 启动 · Profile [{}] · sing-box {}",
+                profile_store.active_name(),
+                singbox_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未检测到".into())
+            ),
+        );
+        let rewrite_rules = Arc::new(RwLock::new(Vec::new()));
+        let breakpoint_rules = Arc::new(RwLock::new(config.breakpoint_rules.clone()));
+        let breakpoint_hub = Arc::new(BreakpointHub::new());
+        let mut sup_inner = SingBoxSupervisor::new(&data_dir);
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        sup_inner.set_log_sender(log_tx);
+        let supervisor = Arc::new(tokio::sync::Mutex::new(sup_inner));
+
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime"),
+        );
+
+        // Verify actual daemon running state on cold start with a short timeout.
+        config.proxy_enabled = if DaemonClient::is_available() {
+            tokio_rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_millis(300),
+                        DaemonClient::send(&DaemonRequest::Status),
+                    )
+                    .await
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|resp| matches!(resp, DaemonResponse::Status(s) if s.running))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let log_hub_sb = Arc::clone(&log_hub);
+        tokio_rt.spawn(async move {
+            while let Some((stream, line)) = log_rx.recv().await {
+                let lower = line.to_ascii_lowercase();
+                let lvl = if lower.contains("error") || lower.contains("fatal") {
+                    LogLevel::Error
+                } else if lower.contains("warn") || stream == "stderr" {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Info
+                };
+                log_hub_sb.push("sing-box", lvl, line);
+            }
+        });
+
+        let default_target = config
+            .outbound_tags()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "Proxy".into());
+        let selected_app_rule_id = config.app_rules.first().map(|r| r.id.clone());
+
+        let new_profile_input = cx.new(|cx| TextField::new("新配置名称（如 游戏专线）", "", cx));
+        let picker_search_input = cx.new(|cx| TextField::new("搜索策略组或节点...", "", cx));
+        let activity_filter_input =
+            cx.new(|cx| TextField::new("筛选进程 / 域名 / 规则 / 节点...", "", cx));
+        let log_search_input = cx.new(|cx| TextField::new("搜索日志关键字...", "", cx));
+        let app_search_input = cx.new(|cx| TextField::new("搜索应用名称或路径...", "", cx));
+        let app_extra_matcher_input =
+            cx.new(|cx| TextField::new("附加子进程名或路径 (如 GameLauncher.exe)", "", cx));
+        let sub_url_input = cx.new(|cx| {
+            TextField::new(
+                "粘贴 Surge [Proxy] / Clash YAML / 订阅 URL / 节点链接...",
+                "",
+                cx,
+            )
+        });
+        let rule_test_input = cx.new(|cx| {
+            TextField::new(
+                "输入域名、IPv4 或进程名进行实时匹配测试",
+                "",
+                cx,
+            )
+        });
+        let rule_pattern_input = cx.new(|cx| {
+            TextField::new("输入域名 / IP-CIDR / GeoSite，例如 youtube.com", "", cx)
+        });
+        let rule_search_input = cx.new(|cx| TextField::new("筛选规则...", "", cx));
+        let mod_name_input = cx.new(|cx| TextField::new("模块名称，如 公司内网直连", "", cx));
+        let mod_domain_input =
+            cx.new(|cx| TextField::new("匹配域名后缀，如 corp.internal", "", cx));
+        let sgmodule_input = cx.new(|cx| {
+            TextField::new(
+                "粘贴完整 Surge .sgmodule 内容 (#!name / [Rule] / [URL Rewrite] / [MITM] / [Script])",
+                "",
+                cx,
+            )
+        });
+        let mitm_hostnames_input = cx.new(|cx| {
+            TextField::new(
+                "-*.apple.com, -*.icloud.com, *",
+                config.mitm.hostnames.join(", "),
+                cx,
+            )
+        });
+        let ponte_token_input = cx.new(|cx| {
+            TextField::new("Ponte 访问密钥 Token", config.ponte_token.clone(), cx)
+        });
+        let cron_name_input = cx.new(|cx| TextField::new("脚本名称，如 每日状态检查", "", cx));
+        let cron_script_input = cx.new(|cx| {
+            TextField::new(
+                "JS 代码 (支持 $persistentStore / $notification.post / console.log)",
+                r#"const n = Number($persistentStore.read("runs") || "0") + 1; $persistentStore.write(String(n), "runs"); console.log("ok #" + n); $done();"#,
+                cx,
+            )
+        });
+        let capture_filter_input =
+            cx.new(|cx| TextField::new("筛选域名 / 路径 / 状态码...", "", cx));
+        let wireshark_filter_input = cx.new(|cx| {
+            TextField::new(
+                "显示过滤器: app == Chrome && port == 443 | tcp | udp | dns | tls | quic | ip == 1.1.1.1",
+                "",
+                cx,
+            )
+        });
+        let cmd_palette_input = cx.new(|cx| {
+            TextField::new("输入命令、页面、节点或工具名 (如: dns / ssh / 抓包 / 弱网 / kill)...", "", cx)
+        });
+        let dns_lab_domain_input = cx.new(|cx| TextField::new("输入域名，例如 github.com", "github.com", cx));
+        let tls_host_input = cx.new(|cx| TextField::new("输入域名或 host:port，例如 github.com:443", "github.com:443", cx));
+        let scan_host_input = cx.new(|cx| TextField::new("目标 IP 或域名，例如 127.0.0.1", "127.0.0.1", cx));
+        let scan_ports_input = cx.new(|cx| TextField::new("端口列表，如 22,80,443,3306,5432,6379,7890,8080", "22,80,443,3000,3306,5432,6379,7890,8080,8443,9090,18888", cx));
+        let trace_host_input = cx.new(|cx| TextField::new("路由追踪目标，例如 1.1.1.1", "1.1.1.1", cx));
+        let sock_host_input = cx.new(|cx| TextField::new("主机", "127.0.0.1", cx));
+        let sock_port_input = cx.new(|cx| TextField::new("端口", "6379", cx));
+        let sock_payload_input = cx.new(|cx| TextField::new("发送内容 (Text 或 Hex 如 50 49 4e 47)", "PING\\r\\n", cx));
+        let fwd_local_input = cx.new(|cx| TextField::new("本地端口 (如 15432)", "15432", cx));
+        let fwd_remote_input = cx.new(|cx| TextField::new("远端 host:port (如 10.0.0.5:5432)", "", cx));
+        let decoder_input = cx.new(|cx| TextField::new("粘贴 Base64 / URL / Hex / JWT / JSON 文本...", "", cx));
+        let diff_left_input = cx.new(|cx| TextField::new("左侧对比文本 (用 \\n 分行)", "", cx));
+        let diff_right_input = cx.new(|cx| TextField::new("右侧对比文本 (用 \\n 分行)", "", cx));
+        let rep_url_input = cx.new(|cx| TextField::new("完整 URL (https://api.example.com/v1/test)", "https://httpbin.org/get", cx));
+        let rep_headers_input = cx.new(|cx| TextField::new("Headers (格式 Key: Value; Key2: Value2)", "User-Agent: NetPrism-Repeater/1.0", cx));
+        let rep_body_input = cx.new(|cx| TextField::new("请求 Body (JSON / Form / 文本)", "", cx));
+        let tun_exclude_input = cx.new(|cx| {
+            TextField::new(
+                "CIDR 逗号分隔",
+                config.tun.route_exclude_address.join(", "),
+                cx,
+            )
+        });
+        let tun_bypass_ports_input = cx.new(|cx| {
+            TextField::new(
+                "免 Sniff 端口逗号分隔",
+                config
+                    .tun
+                    .bypass_sniff_ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cx,
+            )
+        });
+        let chaos_host_input = cx.new(|cx| {
+            TextField::new("作用域名关键字 (留空=全部抓包流量)", config.chaos.host_contains.clone(), cx)
+        });
+        let chaos_delay_input = cx.new(|cx| {
+            TextField::new("延迟 ms", config.chaos.delay_ms.to_string(), cx)
+        });
+        let chaos_bw_input = cx.new(|cx| {
+            TextField::new("限速 KB/s (0=不限)", config.chaos.bandwidth_kbps.to_string(), cx)
+        });
+        let chaos_drop_input = cx.new(|cx| {
+            TextField::new("丢包 % (0-100)", config.chaos.drop_percent.to_string(), cx)
+        });
+        let bp_host_input = cx.new(|cx| TextField::new("断点 Host (可留空)", "", cx));
+        let bp_path_input = cx.new(|cx| TextField::new("断点 Path，如 /mock/bp", "", cx));
+        let bp_override_body_input = cx.new(|cx| {
+            TextField::new(
+                "伪造响应 JSON (点击「伪造响应 200」时使用)",
+                r#"{"status":"modified_by_breakpoint"}"#,
+                cx,
+            )
+        });
+        let bp_req_path_input =
+            cx.new(|cx| TextField::new("修改请求 Path (留空不改，如 /v2/debug)", "", cx));
+        let bp_req_header_input =
+            cx.new(|cx| TextField::new("附加请求 Header (格式 Key: Value)", "", cx));
+        let bp_req_body_input =
+            cx.new(|cx| TextField::new("覆盖请求 Body (留空不改)", "", cx));
+        let rw_name_input = cx.new(|cx| TextField::new("规则名称", "", cx));
+        let rw_host_input = cx.new(|cx| TextField::new("匹配 Host (可留空)", "", cx));
+        let rw_path_input = cx.new(|cx| TextField::new("匹配 Path，如 /api/config", "", cx));
+        let rw_body_input = cx.new(|cx| {
+            TextField::new("Map Local JSON 响应体 (留空则仅改写 Header)", "", cx)
+        });
+        let rw_map_remote_input =
+            cx.new(|cx| TextField::new("Map Remote 目标 URL (如 http://127.0.0.1:8080/v2)", "", cx));
+        let rw_replace_from_input =
+            cx.new(|cx| TextField::new("Body 查找文本 (如 \"vip\":false)", "", cx));
+        let rw_replace_to_input =
+            cx.new(|cx| TextField::new("Body 替换为 (如 \"vip\":true)", "", cx));
+        let rw_script_input = cx.new(|cx| {
+            TextField::new(
+                "Surge JS 或 DSL，如 let o=JSON.parse($response.body); o.vip=true; $done({body:JSON.stringify(o)});",
+                "",
+                cx,
+            )
+        });
+        let dns_local_input =
+            cx.new(|cx| TextField::new("国内 DNS", config.dns.local_dns.clone(), cx));
+        let dns_remote_input =
+            cx.new(|cx| TextField::new("远程 DNS (DoH/DoT)", config.dns.remote_dns.clone(), cx));
+        let dns_fallback_input =
+            cx.new(|cx| TextField::new("备用 DNS", config.dns.fallback_dns.clone(), cx));
+        let dns_fakeip_range_input = cx.new(|cx| {
+            TextField::new("Fake-IP 网段", config.dns.fake_ip_inet4_range.clone(), cx)
+        });
+        let host_domain_input = cx.new(|cx| TextField::new("域名，例如 api.dev.local", "", cx));
+        let host_ip_input = cx.new(|cx| TextField::new("IP，例如 127.0.0.1", "", cx));
+        let diag_host_input =
+            cx.new(|cx| TextField::new("输入域名或 IP，例如 www.google.com 或 1.1.1.1", "www.apple.com", cx));
+
+        let initial_eval = None;
+
+        let mut app = Self {
+            active_tab: ActiveTab::Overview,
+            toolkit_sub_tab: ToolkitSubTab::Radar,
+            capture_sub_tab: CaptureSubTab::Packets,
+            capture_inspector_tab: CaptureInspectorTab::Summary,
+            capture_body_mode: CaptureBodyMode::Response,
+            capture_proto_filter: CaptureProtocolFilter::All,
+            follow_stream_packet_id: None,
+            show_command_palette: false,
+            cmd_palette_input,
+            listening_ports: Vec::new(),
+            net_interfaces: Vec::new(),
+            routing_table: String::new(),
+            conflict_checks: Vec::new(),
+            radar_slot: Arc::new(RwLock::new(None)),
+            radar_loading: false,
+            dns_lab_domain_input,
+            dns_lab_type: "A".into(),
+            dns_lab_report: None,
+            dns_lab_running: false,
+            dns_lab_slot: Arc::new(RwLock::new(None)),
+            tls_host_input,
+            tls_result: None,
+            tls_running: false,
+            tls_slot: Arc::new(RwLock::new(None)),
+            scan_host_input,
+            scan_ports_input,
+            scan_results: Vec::new(),
+            scan_running: false,
+            scan_slot: Arc::new(RwLock::new(None)),
+            trace_host_input,
+            trace_output: String::new(),
+            trace_running: false,
+            trace_slot: Arc::new(RwLock::new(None)),
+            sock_proto: "TCP".into(),
+            sock_host_input,
+            sock_port_input,
+            sock_payload_input,
+            sock_hex_mode: false,
+            sock_output: String::new(),
+            sock_running: false,
+            sock_slot: Arc::new(RwLock::new(None)),
+            fwd_local_input,
+            fwd_remote_input,
+            fwd_via_proxy: false,
+            port_forward_mgr: Arc::new(PortForwardManager::new()),
+            active_forwards: Vec::new(),
+            decoder_input,
+            decoder_output: String::new(),
+            decoder_mode: "b64_decode".into(),
+            diff_left_input,
+            diff_right_input,
+            diff_lines: Vec::new(),
+            rep_method: "GET".into(),
+            rep_url_input,
+            rep_headers_input,
+            rep_body_input,
+            rep_via_proxy: false,
+            rep_running: false,
+            rep_response: None,
+            rep_prev_body: None,
+            rep_diff_mode: false,
+            rep_slot: Arc::new(RwLock::new(None)),
+            tun_exclude_input,
+            tun_bypass_ports_input,
+            chaos_host_input,
+            chaos_delay_input,
+            chaos_bw_input,
+            chaos_drop_input,
+            lan_ip,
+            lan_devices,
+            gateway_enabled,
+            ponte_handle: None,
+            sgmodule_fetch_result: Arc::new(RwLock::new(None)),
+            fetching_sgmodule: false,
+            cron_result_slot: Arc::new(RwLock::new(Vec::new())),
+            profile_store,
+            show_profile_menu: false,
+            active_picker: None,
+            active_modal: None,
+            context_menu: None,
+            config,
+            shared_route_config,
+            running_apps,
+            wallpapers_dir,
+            app_icon_cache,
+            data_dir,
+            singbox_path,
+            compiled_json: String::new(),
+            status_banner: "就绪".into(),
+            show_config_preview: false,
+            selected_capture_id: None,
+            selected_app_rule_id,
+            capture_split_ratio: 0.52,
+            dragging_capture_split: false,
+            capture_sort_col: CaptureSortColumn::Id,
+            capture_sort_asc: false,
+            rule_eval_result: initial_eval,
+            ca,
+            ca_error,
+            ca_trusted,
+            daemon_installed,
+            system_proxy_applied: false,
+            menubar,
+            diag_host_input,
+            diag_output: String::new(),
+            diag_running: false,
+            diag_result_slot: Arc::new(RwLock::new(None)),
+            capture_store,
+            packet_store,
+            selected_packet_id: None,
+            wireshark_filter_input,
+            wireshark_paused: false,
+            utun_sniffer_active: false,
+            utun_sniffer_iface: String::new(),
+            last_daemon_pkt_id: 0,
+            daemon_pkt_slot: Arc::new(RwLock::new(None)),
+            last_conn_bytes: HashMap::new(),
+            last_mirrored_capture_id: 0,
+            log_hub,
+            last_log_len: 0,
+            log_level_filter: None,
+            log_source_filter: None,
+            rewrite_rules,
+            breakpoint_rules,
+            breakpoint_hub,
+            pending_breakpoints: Vec::new(),
+            mitm_handle: None,
+            dns_capture_handle: None,
+            supervisor,
+            tokio_rt,
+            testing_latency: false,
+            latency_results: Arc::new(RwLock::new(HashMap::new())),
+            sub_fetch_result: Arc::new(RwLock::new(None)),
+            fetching_sub: false,
+            last_capture_len: 0,
+            last_mitm_bytes: 0,
+            last_bp_count: 0,
+            tick_counter: 0,
+            proxy_runtime_msg: Arc::new(RwLock::new(None)),
+            last_reloaded_json: String::new(),
+            os_action_result: Arc::new(RwLock::new(None)),
+            conn_snapshot_slot: Arc::new(RwLock::new(None)),
+            active_connections: Vec::new(),
+            total_up_bytes: 0,
+            total_down_bytes: 0,
+            up_speed_bps: 0,
+            down_speed_bps: 0,
+            traffic_history: TrafficHistory::new(),
+            new_rule_kind: RuleKind::DomainSuffix,
+            new_rule_target: default_target,
+            new_bp_response: false,
+            new_profile_input,
+            picker_search_input,
+            activity_filter_input,
+            log_search_input,
+            app_search_input,
+            app_extra_matcher_input,
+            sub_url_input,
+            rule_test_input,
+            rule_pattern_input,
+            rule_search_input,
+            mod_name_input,
+            mod_domain_input,
+            sgmodule_input,
+            mitm_hostnames_input,
+            ponte_token_input,
+            cron_name_input,
+            cron_script_input,
+            capture_filter_input,
+            bp_host_input,
+            bp_path_input,
+            bp_override_body_input,
+            bp_req_path_input,
+            bp_req_header_input,
+            bp_req_body_input,
+            rw_name_input,
+            rw_host_input,
+            rw_path_input,
+            rw_body_input,
+            rw_map_remote_input,
+            rw_replace_from_input,
+            rw_replace_to_input,
+            rw_script_input,
+            dns_local_input,
+            dns_remote_input,
+            dns_fallback_input,
+            dns_fakeip_range_input,
+            host_domain_input,
+            host_ip_input,
+        };
+        app.recompile();
+        app.start_auto_refresh_loop(cx);
+        app
+    }
+
+    fn start_auto_refresh_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this.update(cx, |app, cx| {
+                    let mut changed = false;
+                    app.tick_counter = app.tick_counter.wrapping_add(1);
+
+                    // 1. Live capture auto-refresh + mirror MITM/SOCKS5/DNS entries into Wireshark PacketStore.
+                    let cur_len = app.capture_store.read().map(|s| s.len()).unwrap_or(0);
+                    if cur_len != app.last_capture_len {
+                        app.last_capture_len = cur_len;
+                        if !app.wireshark_paused {
+                            let new_entries: Vec<CapturedExchange> = app
+                                .capture_store
+                                .read()
+                                .map(|s| {
+                                    s.entries()
+                                        .into_iter()
+                                        .filter(|e| e.id > app.last_mirrored_capture_id)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !new_entries.is_empty() {
+                                let max_id = new_entries
+                                    .iter()
+                                    .map(|e| e.id)
+                                    .max()
+                                    .unwrap_or(app.last_mirrored_capture_id);
+                                app.last_mirrored_capture_id = max_id;
+                                if let Ok(mut ps) = app.packet_store.write() {
+                                    for ex in new_entries.into_iter().rev() {
+                                        let is_udp = matches!(
+                                            ex.protocol,
+                                            CaptureProtocol::Udp | CaptureProtocol::Dns
+                                        );
+                                        let l4 = if is_udp { "UDP" } else { "TCP" };
+                                        let app_proto = match ex.protocol {
+                                            CaptureProtocol::Http => "HTTP",
+                                            CaptureProtocol::Https | CaptureProtocol::Http2 => "HTTPS",
+                                            CaptureProtocol::WebSocket => "WS",
+                                            CaptureProtocol::Dns => "DNS",
+                                            CaptureProtocol::Udp => "UDP",
+                                            CaptureProtocol::Tcp => "TCP",
+                                        };
+                                        let dst_port = if ex.remote_port > 0 {
+                                            ex.remote_port
+                                        } else {
+                                            match ex.protocol {
+                                                CaptureProtocol::Dns => 53,
+                                                CaptureProtocol::Https | CaptureProtocol::Http2 => 443,
+                                                CaptureProtocol::Http => 80,
+                                                _ => ex
+                                                    .host
+                                                    .rsplit_once(':')
+                                                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                                                    .unwrap_or(443),
+                                            }
+                                        };
+                                        let host_only = ex
+                                            .host
+                                            .split(':')
+                                            .next()
+                                            .unwrap_or(&ex.host)
+                                            .to_string();
+                                        let proc_name = ex
+                                            .process_name
+                                            .clone()
+                                            .unwrap_or_else(|| "System".into());
+                                        let src_label = if ex.protocol == CaptureProtocol::Dns {
+                                            "DNS Capture"
+                                        } else {
+                                            "MITM"
+                                        };
+                                        let info = format!(
+                                            "{} {} → {} ({} B)",
+                                            ex.method,
+                                            ex.path,
+                                            if ex.status > 0 {
+                                                format!("HTTP {}", ex.status)
+                                            } else {
+                                                ex.protocol.label().to_string()
+                                            },
+                                            ex.req_body_len + ex.resp_body_len
+                                        );
+                                        let payload_preview = if !ex.resp_body_preview.is_empty() {
+                                            ex.resp_body_preview.as_bytes()
+                                        } else {
+                                            ex.req_body_preview.as_bytes()
+                                        };
+                                        let pkt = build_synthetic_packet(
+                                            src_label,
+                                            &proc_name,
+                                            "",
+                                            "127.0.0.1",
+                                            0,
+                                            &host_only,
+                                            dst_port,
+                                            &host_only,
+                                            l4,
+                                            app_proto,
+                                            ex.matched_rule.as_deref().unwrap_or(""),
+                                            &info,
+                                            payload_preview,
+                                            ex.req_body_len + ex.resp_body_len,
+                                        );
+                                        ps.push(pkt);
+                                    }
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+
+                    // 1c. Drain raw `utun` packets streamed from root netprism-daemon.
+                    if let Some((active, iface, raw_pkts)) = app
+                        .daemon_pkt_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.utun_sniffer_active = active;
+                        if !iface.is_empty() {
+                            app.utun_sniffer_iface = iface;
+                        }
+                        if !raw_pkts.is_empty() && !app.wireshark_paused {
+                            let conns_snapshot = app.active_connections.clone();
+                            if let Ok(mut ps) = app.packet_store.write() {
+                                for rp in raw_pkts {
+                                    if rp.id > app.last_daemon_pkt_id {
+                                        app.last_daemon_pkt_id = rp.id;
+                                    }
+                                    let bytes = decode_hex(&rp.raw_hex);
+                                    if let Some(mut pkt) = dissect_raw_packet(&bytes, rp.link_type) {
+                                        pkt.timestamp_ms = rp.timestamp_ms;
+                                        // Correlate 5-tuple with live Clash API connections.
+                                        let matched = conns_snapshot.iter().find(|c| {
+                                            let c_dst_port = c.port.parse::<u16>().unwrap_or(0);
+                                            let fwd = (c.source_port > 0
+                                                && c.source_port == pkt.src_port)
+                                                || (!c.destination_ip.is_empty()
+                                                    && c.destination_ip == pkt.dst_ip
+                                                    && c_dst_port == pkt.dst_port);
+                                            let rev = (c.source_port > 0
+                                                && c.source_port == pkt.dst_port)
+                                                || (!c.destination_ip.is_empty()
+                                                    && c.destination_ip == pkt.src_ip
+                                                    && c_dst_port == pkt.src_port);
+                                            fwd || rev
+                                        });
+                                        if let Some(c) = matched {
+                                            let chain = if c.chains.is_empty() {
+                                                c.rule.clone()
+                                            } else {
+                                                format!("{} → {}", c.rule, c.chains.join("/"))
+                                            };
+                                            enrich_packet_attribution(
+                                                &mut pkt,
+                                                &c.process,
+                                                &c.process_path,
+                                                &c.host,
+                                                &chain,
+                                            );
+                                        } else if pkt.l4_proto == "TCP" && pkt.src_port > 0 {
+                                            if let Some((_pid, pname)) =
+                                                resolve_local_tcp_process(pkt.src_port)
+                                            {
+                                                enrich_packet_attribution(&mut pkt, &pname, "", "", "");
+                                            }
+                                        }
+                                        ps.push(pkt);
+                                    }
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
+
+                    // 1d. Poll daemon utun sniffer every 500ms while proxy is running (+ auto-recover).
+                    if app.config.proxy_enabled
+                        && !app.wireshark_paused
+                        && app.tick_counter % 2 == 0
+                        && DaemonClient::is_available()
+                    {
+                        let after = app.last_daemon_pkt_id;
+                        let need_start = !app.utun_sniffer_active && app.tick_counter % 16 == 0;
+                        let slot = Arc::clone(&app.daemon_pkt_slot);
+                        app.tokio_rt.spawn(async move {
+                            if need_start {
+                                let _ = DaemonClient::send(&DaemonRequest::StartSniff {
+                                    interface: "utun-netprism".into(),
+                                })
+                                .await;
+                            }
+                            if let Ok(DaemonResponse::Packets {
+                                active,
+                                interface,
+                                packets,
+                            }) = DaemonClient::send(&DaemonRequest::PollPackets {
+                                after_id: after,
+                                limit: 200,
+                            })
+                            .await
+                            {
+                                if let Ok(mut g) = slot.write() {
+                                    *g = Some((active, interface, packets));
+                                }
+                            }
+                        });
+                    }
+
+                    // 1b. Live log ring-buffer refresh.
+                    let cur_log_len = app.log_hub.len();
+                    if cur_log_len != app.last_log_len {
+                        app.last_log_len = cur_log_len;
+                        changed = true;
+                    }
+
+                    // 2. Pending breakpoints refresh.
+                    let bp_list = app.breakpoint_hub.list_pending();
+                    if bp_list.len() != app.last_bp_count {
+                        app.last_bp_count = bp_list.len();
+                        if !bp_list.is_empty() {
+                            app.status_banner =
+                                format!("有 {} 个请求命中断点等待处理", bp_list.len());
+                        }
+                        app.pending_breakpoints = bp_list;
+                        changed = true;
+                    }
+
+                    // 3. Apply runtime supervisor message (and revert switch if start failed).
+                    if let Some((msg, failed)) = app
+                        .proxy_runtime_msg
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        if failed {
+                            app.config.proxy_enabled = false;
+                            app.utun_sniffer_active = false;
+                            app.utun_sniffer_iface.clear();
+                            app.last_reloaded_json.clear();
+                            app.log_hub.push("System", LogLevel::Error, msg.clone());
+                        } else {
+                            app.log_hub.push("System", LogLevel::Info, msg.clone());
+                        }
+                        app.status_banner = msg;
+                        changed = true;
+                    }
+
+                    // 4. Apply OS action result (CA install / Daemon install / system proxy toggle).
+                    if let Some((msg, is_ca_update)) = app
+                        .os_action_result
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        if is_ca_update {
+                            app.ca_trusted = is_ca_trusted();
+                            app.daemon_installed = is_daemon_installed();
+                            app.gateway_enabled = is_ip_forwarding_enabled();
+                        }
+                        app.log_hub.push("System", LogLevel::Info, msg.clone());
+                        app.status_banner = msg;
+                        changed = true;
+                    }
+
+                    // 4b. Apply network diagnostics result.
+                    if let Some(report) = app
+                        .diag_result_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.diag_running = false;
+                        app.diag_output = report;
+                        app.status_banner = "网络诊断完成".into();
+                        changed = true;
+                    }
+
+                    // 4b2. Drain Swiss Army Knife Toolkit async slots.
+                    if let Some((ports, ifaces, rt, checks)) = app
+                        .radar_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.radar_loading = false;
+                        app.listening_ports = ports;
+                        app.net_interfaces = ifaces;
+                        app.routing_table = rt;
+                        app.conflict_checks = checks;
+                        app.status_banner = format!(
+                            "网络雷达已刷新: {} 个监听端口 · {} 个网卡接口",
+                            app.listening_ports.len(),
+                            app.net_interfaces.len()
+                        );
+                        changed = true;
+                    }
+                    if let Some(report) = app
+                        .dns_lab_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.dns_lab_running = false;
+                        app.dns_lab_report = Some(report);
+                        app.status_banner = "多源并行 DNS 对比完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app
+                        .tls_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.tls_running = false;
+                        app.tls_result = Some(res);
+                        app.status_banner = "TLS 深度体检完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app
+                        .scan_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.scan_running = false;
+                        app.status_banner = format!("端口扫描完成：发现 {} 个开放端口", res.len());
+                        app.scan_results = res;
+                        changed = true;
+                    }
+                    if let Some(out) = app
+                        .trace_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.trace_running = false;
+                        app.trace_output = out;
+                        app.status_banner = "路由追踪完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app
+                        .sock_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.sock_running = false;
+                        app.sock_output = match res {
+                            Ok(r) => format!(
+                                "发送 {} B · 接收 {} B · 耗时 {} ms\n\n=== TEXT ===\n{}\n\n=== HEX ===\n{}",
+                                r.sent_bytes,
+                                r.received_bytes,
+                                r.latency_ms,
+                                r.response_text,
+                                r.response_hex
+                            ),
+                            Err(e) => format!("Socket 错误: {}", e),
+                        };
+                        app.status_banner = "Socket 通信完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app
+                        .rep_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.rep_running = false;
+                        if let Ok(ref ok_r) = res {
+                            if let Some(Ok(ref prev)) = app.rep_response {
+                                app.rep_prev_body = Some(prev.body.clone());
+                            }
+                            app.status_banner = format!(
+                                "Repeater 响应: HTTP {} · {} ms · {} B",
+                                ok_r.status, ok_r.duration_ms, ok_r.size_bytes
+                            );
+                        } else if let Err(ref e) = res {
+                            app.status_banner = format!("Repeater 请求失败: {}", e);
+                        }
+                        app.rep_response = Some(res);
+                        changed = true;
+                    }
+                    if app.tick_counter % 4 == 0 && !app.active_forwards.is_empty() {
+                        app.active_forwards = app.port_forward_mgr.list();
+                        if app.active_tab == ActiveTab::Toolkit {
+                            changed = true;
+                        }
+                    }
+
+                    // 4c. Poll native macOS top menu bar actions.
+                    let mb_actions = app
+                        .menubar
+                        .as_ref()
+                        .map(|m| m.poll())
+                        .unwrap_or_default();
+                    for act in mb_actions {
+                        match act {
+                            MenuBarAction::TogglePopover { anchor_x, anchor_y } => {
+                                if let Some(shared) = cx.try_global::<crate::SharedAppState>() {
+                                    let ent = shared.0.clone();
+                                    crate::popover::toggle_tray_popover(
+                                        cx, ent, anchor_x, anchor_y,
+                                    );
+                                }
+                            }
+                            MenuBarAction::ShowWindow => {
+                                if cx.windows().is_empty() {
+                                    if let Some(shared) = cx.try_global::<crate::SharedAppState>() {
+                                        let ent = shared.0.clone();
+                                        crate::open_main_window(cx, ent);
+                                    }
+                                } else {
+                                    cx.activate(true);
+                                }
+                            }
+                            MenuBarAction::ToggleProxy => {
+                                app.toggle_proxy();
+                                changed = true;
+                            }
+                            MenuBarAction::ToggleMitm => {
+                                app.toggle_mitm();
+                                changed = true;
+                            }
+                            MenuBarAction::SetMode(m) => {
+                                app.set_mode(m);
+                                changed = true;
+                            }
+                            MenuBarAction::ToggleTheme => {
+                                app.toggle_theme();
+                                changed = true;
+                            }
+                            MenuBarAction::Quit => {
+                                cx.quit();
+                            }
+                        }
+                    }
+
+                    // 4d. Refresh live macOS menu bar SF Symbol speed readout every 1s.
+                    if app.tick_counter % 4 == 0 {
+                        if let Some(mb) = &app.menubar {
+                            let speed = if app.config.proxy_enabled
+                                && (app.up_speed_bps > 0 || app.down_speed_bps > 0)
+                            {
+                                format!(
+                                    "↑{} ↓{}",
+                                    format_rate(app.up_speed_bps),
+                                    format_rate(app.down_speed_bps)
+                                )
+                            } else {
+                                String::new()
+                            };
+                            mb.update(
+                                &speed,
+                                app.config.proxy_enabled,
+                                app.mitm_handle.is_some(),
+                                app.config.mode,
+                                app.config.theme_light,
+                            );
+                        }
+                    }
+
+                    // 5. Apply async TCP latency results.
+                    let drained: Vec<(String, Option<u32>)> = app
+                        .latency_results
+                        .write()
+                        .map(|mut map| map.drain().collect())
+                        .unwrap_or_default();
+                    if !drained.is_empty() {
+                        for (node_id, lat) in drained {
+                            if let Some(node) = app.config.nodes.iter_mut().find(|n| n.id == node_id)
+                            {
+                                node.latency_ms = lat;
+                            }
+                        }
+                        app.testing_latency = false;
+                        app.status_banner = "节点延迟测速已完成".into();
+                        app.recompile();
+                        changed = true;
+                    }
+
+                    // 6. Apply async subscription fetch result.
+                    if let Some((url, outcome)) = app
+                        .sub_fetch_result
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.fetching_sub = false;
+                        match outcome {
+                            Ok(body) => app.merge_subscription_payload(&body, Some(url)),
+                            Err(err) => app.status_banner = format!("订阅拉取失败: {}", err),
+                        }
+                        changed = true;
+                    }
+
+                    // 6b. Apply async remote .sgmodule + script-path fetch result.
+                    if let Some(outcome) = app
+                        .sgmodule_fetch_result
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.fetching_sgmodule = false;
+                        match outcome {
+                            Ok(module) => {
+                                let mname = module.name.clone();
+                                app.log_hub.push(
+                                    "System",
+                                    LogLevel::Info,
+                                    format!(
+                                        "远程 .sgmodule 已导入 [{}] (规则 {} / 改写 {} / 定时脚本 {})",
+                                        mname,
+                                        module.rules.len(),
+                                        module.rewrite_rules.len(),
+                                        module.cron_scripts.len()
+                                    ),
+                                );
+                                app.config.modules.insert(0, module);
+                                app.status_banner = format!("已导入远程 Surge 模块: {}", mname);
+                                app.recompile();
+                            }
+                            Err(err) => {
+                                app.status_banner = format!("远程模块导入失败: {}", err);
+                            }
+                        }
+                        changed = true;
+                    }
+
+                    // 6c. Drain Cron JS execution results.
+                    let cron_updates: Vec<(String, String, String)> = app
+                        .cron_result_slot
+                        .write()
+                        .map(|mut v| v.drain(..).collect())
+                        .unwrap_or_default();
+                    if !cron_updates.is_empty() {
+                        for (cid, ts, output) in cron_updates {
+                            if let Some(c) = app.config.cron_scripts.iter_mut().find(|c| c.id == cid)
+                            {
+                                c.last_run = ts;
+                                c.last_output = output;
+                            }
+                        }
+                        let _ = app.profile_store.save_profile(
+                            &app.data_dir,
+                            &app.profile_store.active_id,
+                            &app.config,
+                        );
+                        changed = true;
+                    }
+
+                    // 6d. Refresh gateway status when OS action completes is handled in step 4; check periodic cron every 60s.
+                    if app.tick_counter % 240 == 0 {
+                        let due: Vec<String> = app
+                            .config
+                            .cron_scripts
+                            .iter()
+                            .filter(|c| c.enabled && !c.script.trim().is_empty())
+                            .map(|c| c.id.clone())
+                            .collect();
+                        for cid in due {
+                            app.run_cron_script_now(&cid);
+                        }
+                    }
+
+                    // 7. Apply Clash API active connections snapshot.
+                    if let Some(s) = app
+                        .conn_snapshot_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.up_speed_bps = s.upload_total.saturating_sub(app.total_up_bytes);
+                        app.down_speed_bps = s.download_total.saturating_sub(app.total_down_bytes);
+                        app.total_up_bytes = s.upload_total;
+                        app.total_down_bytes = s.download_total;
+                        // Mirror live non-HTTP/TUN TCP & UDP connections into CaptureStore & Wireshark PacketStore.
+                        if app.config.proxy_enabled && !s.connections.is_empty() {
+                            if let Ok(mut st) = app.capture_store.write() {
+                                for c in &s.connections {
+                                    let port_u16 = c.port.parse::<u16>().unwrap_or(0);
+                                    let proto = if c.network.eq_ignore_ascii_case("UDP") {
+                                        if port_u16 == 53 {
+                                            CaptureProtocol::Dns
+                                        } else {
+                                            CaptureProtocol::Udp
+                                        }
+                                    } else {
+                                        CaptureProtocol::Tcp
+                                    };
+                                    let rule_desc = if c.chains.is_empty() {
+                                        c.rule.clone()
+                                    } else {
+                                        format!("{} → {}", c.rule, c.chains.join("/"))
+                                    };
+                                    st.upsert_external_flow(
+                                        &c.id,
+                                        proto,
+                                        c.host.clone(),
+                                        port_u16,
+                                        (!c.process.is_empty()).then_some(c.process.clone()),
+                                        rule_desc,
+                                        c.upload_bytes as usize,
+                                        c.download_bytes as usize,
+                                    );
+                                }
+                            }
+
+                            // When kernel utun sniffer is NOT active (e.g. non-root mode), synthesize
+                            // real Wireshark packet records for every new flow or byte delta so users
+                            // still see EVERY app's traffic, remote domain, IP:port & rule live!
+                            if !app.utun_sniffer_active && !app.wireshark_paused {
+                                let mut seen_ids = std::collections::HashSet::new();
+                                if let Ok(mut ps) = app.packet_store.write() {
+                                    for c in &s.connections {
+                                        seen_ids.insert(c.id.clone());
+                                        let prev = app.last_conn_bytes.get(&c.id).copied();
+                                        let changed_bytes = match prev {
+                                            None => true,
+                                            Some((pu, pd)) => {
+                                                c.upload_bytes > pu || c.download_bytes > pd
+                                            }
+                                        };
+                                        let up_delta = prev
+                                            .map(|(pu, _)| c.upload_bytes.saturating_sub(pu))
+                                            .unwrap_or(c.upload_bytes);
+                                        let down_delta = prev
+                                            .map(|(_, pd)| c.download_bytes.saturating_sub(pd))
+                                            .unwrap_or(c.download_bytes);
+                                        app.last_conn_bytes
+                                            .insert(c.id.clone(), (c.upload_bytes, c.download_bytes));
+                                        if !changed_bytes {
+                                            continue;
+                                        }
+                                        let port_u16 = c.port.parse::<u16>().unwrap_or(0);
+                                        let is_udp = c.network.eq_ignore_ascii_case("UDP");
+                                        let l4 = if is_udp { "UDP" } else { "TCP" };
+                                        let app_proto = if is_udp {
+                                            if port_u16 == 53 {
+                                                "DNS"
+                                            } else if port_u16 == 443 {
+                                                "QUIC"
+                                            } else {
+                                                "UDP"
+                                            }
+                                        } else if port_u16 == 443 {
+                                            "TLS"
+                                        } else if port_u16 == 80 {
+                                            "HTTP"
+                                        } else if port_u16 == 22 {
+                                            "SSH"
+                                        } else {
+                                            "TCP"
+                                        };
+                                        let rule_desc = if c.chains.is_empty() {
+                                            c.rule.clone()
+                                        } else {
+                                            format!("{} → {}", c.rule, c.chains.join("/"))
+                                        };
+                                        let dst_ip = if !c.destination_ip.is_empty() {
+                                            c.destination_ip.clone()
+                                        } else {
+                                            c.host.clone()
+                                        };
+                                        let info = format!(
+                                            "{} → {} [↑{} ↓{}]",
+                                            if c.source_port > 0 {
+                                                c.source_port.to_string()
+                                            } else {
+                                                "local".into()
+                                            },
+                                            port_u16,
+                                            crate::clash_api::format_bytes(up_delta),
+                                            crate::clash_api::format_bytes(down_delta)
+                                        );
+                                        let pkt = build_synthetic_packet(
+                                            "Proxy Flow",
+                                            &c.process,
+                                            &c.process_path,
+                                            &c.source_ip,
+                                            c.source_port,
+                                            &dst_ip,
+                                            port_u16,
+                                            &c.host,
+                                            l4,
+                                            app_proto,
+                                            &rule_desc,
+                                            &info,
+                                            c.host.as_bytes(),
+                                            (up_delta + down_delta).max(60) as usize,
+                                        );
+                                        ps.push(pkt);
+                                    }
+                                }
+                                app.last_conn_bytes.retain(|k, _| seen_ids.contains(k));
+                            }
+                        }
+                        app.active_connections = s.connections;
+                        changed = true;
+                    }
+
+                    // 8. Push throughput waveform sample every 500ms (Clash API + MITM bytes delta).
+                    if app.tick_counter % 2 == 0 {
+                        let mitm_bytes: u64 = app
+                            .capture_store
+                            .read()
+                            .map(|s| {
+                                s.entries()
+                                    .iter()
+                                    .map(|e| (e.req_body_len + e.resp_body_len) as u64)
+                                    .sum()
+                            })
+                            .unwrap_or(0);
+                        let mitm_delta_bps =
+                            mitm_bytes.saturating_sub(app.last_mitm_bytes) * 2;
+                        app.last_mitm_bytes = mitm_bytes;
+
+                        let up = app.up_speed_bps;
+                        let down = app.down_speed_bps.saturating_add(mitm_delta_bps);
+                        app.traffic_history.push(up, down);
+                        if matches!(app.active_tab, ActiveTab::Overview | ActiveTab::Activity) {
+                            changed = true;
+                        }
+                    }
+
+                    // Poll Clash API every 1s when proxy is enabled.
+                    if app.config.proxy_enabled && app.tick_counter % 4 == 0 {
+                        let slot = Arc::clone(&app.conn_snapshot_slot);
+                        app.tokio_rt.spawn(async move {
+                            if let Ok(snap) = fetch_connections(CLASH_CONTROLLER_ADDR).await {
+                                if let Ok(mut g) = slot.write() {
+                                    *g = Some(snap);
+                                }
+                            }
+                        });
+                    }
+
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn recompile(&mut self) {
+        let val = SingBoxCompiler::compile(&self.config);
+        self.compiled_json = serde_json::to_string_pretty(&val).unwrap_or_default();
+
+        if let Ok(mut rc) = self.shared_route_config.write() {
+            *rc = self.config.clone();
+        }
+
+        if let Ok(mut rules) = self.rewrite_rules.write() {
+            if self.config.rewrite_enabled {
+                let mut merged = self.config.rewrite_rules.clone();
+                for m in self.config.modules.iter().filter(|m| m.enabled) {
+                    merged.extend(m.rewrite_rules.iter().cloned());
+                }
+                *rules = merged;
+            } else {
+                rules.clear();
+            }
+        }
+        if let Ok(mut bps) = self.breakpoint_rules.write() {
+            *bps = self.config.breakpoint_rules.clone();
+        }
+        let _ = self
+            .profile_store
+            .save_profile(&self.data_dir, &self.profile_store.active_id, &self.config);
+        self.hot_reload_proxy_if_running(&val);
+    }
+
+    /// Hot-reloads `sing-box` whenever compiled routing/TUN/DNS config changes while running.
+    fn hot_reload_proxy_if_running(&mut self, compiled_val: &serde_json::Value) {
+        if !self.config.proxy_enabled || self.last_reloaded_json.is_empty() {
+            return;
+        }
+        if self.compiled_json == self.last_reloaded_json {
+            return;
+        }
+        self.last_reloaded_json = self.compiled_json.clone();
+        let val = compiled_val.clone();
+        let sup = Arc::clone(&self.supervisor);
+        let msg_slot = Arc::clone(&self.proxy_runtime_msg);
+        self.tokio_rt.spawn(async move {
+            if DaemonClient::is_available() {
+                if let Ok(resp) = DaemonClient::send(&DaemonRequest::Reload {
+                    singbox_config: val.clone(),
+                })
+                .await
+                {
+                    let (msg, failed) = match resp {
+                        DaemonResponse::Ok { message } => (format!("[热重载] {}", message), false),
+                        DaemonResponse::Error { message } => (format!("[热重载失败] {}", message), true),
+                        _ => ("配置已热重载".into(), false),
+                    };
+                    if !failed {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let _ = DaemonClient::send(&DaemonRequest::StartSniff {
+                            interface: "utun-netprism".into(),
+                        })
+                        .await;
+                    }
+                    if let Ok(mut g) = msg_slot.write() {
+                        *g = Some((msg, failed));
+                    }
+                    return;
+                }
+            }
+            let mut guard = sup.lock().await;
+            let (msg, failed) = match guard.reload(&val).await {
+                Ok(()) => ("sing-box 配置已热重载生效".into(), false),
+                Err(e) => (e.to_string(), true),
+            };
+            if let Ok(mut g) = msg_slot.write() {
+                *g = Some((msg, failed));
+            }
+        });
+    }
+
+    // ---- Overlays: Picker, Profile Menu, Context Menu ----
+
+    pub fn open_picker(
+        &mut self,
+        target: PickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.show_profile_menu = false;
+        self.picker_search_input.update(cx, |tf, cx| tf.clear(cx));
+        let fh = self.picker_search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.active_picker = Some(target);
+    }
+
+    pub fn apply_picker_choice(&mut self, tag: &str) {
+        let Some(target) = self.active_picker.take() else {
+            return;
+        };
+        match target {
+            PickerTarget::DefaultOutbound => {
+                self.config.default_outbound = tag.to_string();
+                self.status_banner = format!("默认出站已设为: {}", tag);
+            }
+            PickerTarget::AppRule(id) => {
+                if let Some(r) = self.config.app_rules.iter_mut().find(|r| r.id == id) {
+                    r.target_outbound = tag.to_string();
+                    self.status_banner = format!("{} → {}", r.display_name, tag);
+                }
+            }
+            PickerTarget::RouteRule(id) => {
+                if let Some(r) = self.config.route_rules.iter_mut().find(|r| r.id == id) {
+                    r.target_outbound = tag.to_string();
+                    self.status_banner = format!("{} → {}", r.pattern, tag);
+                }
+            }
+            PickerTarget::NewRuleTarget => {
+                self.new_rule_target = tag.to_string();
+            }
+        }
+        self.recompile();
+    }
+
+    pub fn open_context_menu(&mut self, position: Point<Pixels>, target: ContextMenuTarget) {
+        self.show_profile_menu = false;
+        self.active_picker = None;
+        self.context_menu = Some(ContextMenuState { position, target });
+    }
+
+    pub fn close_overlays(&mut self) {
+        self.active_picker = None;
+        self.active_modal = None;
+        self.show_profile_menu = false;
+        self.context_menu = None;
+        self.show_command_palette = false;
+        self.follow_stream_packet_id = None;
+    }
+
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_command_palette = !self.show_command_palette;
+        if self.show_command_palette {
+            self.active_picker = None;
+            self.active_modal = None;
+            self.show_profile_menu = false;
+            self.context_menu = None;
+            self.cmd_palette_input.update(cx, |tf, cx| tf.clear(cx));
+            let fh = self.cmd_palette_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+    }
+
+    // ---- Zero-Friction TUN & Terminal Proxy Helper ----
+
+    pub fn toggle_tun_bypass_sniff(&mut self) {
+        self.config.tun.bypass_sniff_server_first = !self.config.tun.bypass_sniff_server_first;
+        self.status_banner = if self.config.tun.bypass_sniff_server_first {
+            "已开启防死锁保护：Termius/SSH/MySQL/Redis 免 Sniff".into()
+        } else {
+            "已关闭服务端先发包协议免 Sniff 保护".into()
+        };
+        self.recompile();
+    }
+
+    pub fn toggle_tun_private_direct(&mut self) {
+        self.config.tun.direct_private_ip = !self.config.tun.direct_private_ip;
+        self.status_banner = "私有网段直连策略已更新".into();
+        self.recompile();
+    }
+
+    pub fn toggle_tun_strict_route(&mut self) {
+        self.config.tun.strict_route = !self.config.tun.strict_route;
+        self.status_banner = format!(
+            "TUN strict_route 已{}",
+            if self.config.tun.strict_route { "开启" } else { "关闭（推荐，防 VPN/Docker/沙盒冲突）" }
+        );
+        self.recompile();
+    }
+
+    pub fn set_tun_stack(&mut self, stack: &str) {
+        self.config.tun.stack = stack.to_string();
+        self.status_banner = format!("TUN 协议栈已设为 {}", stack);
+        self.recompile();
+    }
+
+    pub fn set_tun_mtu(&mut self, mtu: u32) {
+        self.config.tun.mtu = mtu;
+        self.status_banner = format!("TUN MTU 已设为 {}", mtu);
+        self.recompile();
+    }
+
+    pub fn save_tun_protection_lists(&mut self, cx: &Context<Self>) {
+        let excludes: Vec<String> = self
+            .tun_exclude_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ports: Vec<u16> = self
+            .tun_bypass_ports_input
+            .read(cx)
+            .value()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .collect();
+        self.config.tun.route_exclude_address = excludes;
+        self.config.tun.bypass_sniff_ports = ports;
+        self.status_banner = "已保存 TUN 路由排除网段与免 Sniff 端口".into();
+        self.recompile();
+    }
+
+    pub fn copy_terminal_proxy_env(&mut self, cx: &mut Context<Self>) {
+        let p = self.config.mixed_port;
+        let cmd = format!(
+            "export HTTP_PROXY=http://127.0.0.1:{p} HTTPS_PROXY=http://127.0.0.1:{p} ALL_PROXY=socks5h://127.0.0.1:{p} NO_PROXY=localhost,127.0.0.1,::1,.local,.lan,.internal,.orb.local,.ts.net,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+        self.status_banner = "已复制终端代理环境变量（含完整内网 NO_PROXY 白名单）".into();
+    }
+
+    // ---- Network Conditioning / Chaos Engine ----
+
+    pub fn toggle_chaos(&mut self) {
+        self.config.chaos.enabled = !self.config.chaos.enabled;
+        self.status_banner = if self.config.chaos.enabled {
+            "弱网 / 混沌模拟已开启".into()
+        } else {
+            "弱网 / 混沌模拟已关闭（恢复正常网络）".into()
+        };
+        self.recompile();
+    }
+
+    pub fn apply_chaos_inputs(&mut self, cx: &Context<Self>) {
+        self.config.chaos.host_contains = self.chaos_host_input.read(cx).value().trim().to_string();
+        self.config.chaos.delay_ms = self
+            .chaos_delay_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .min(10_000);
+        self.config.chaos.bandwidth_kbps = self
+            .chaos_bw_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        self.config.chaos.drop_percent = self
+            .chaos_drop_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(0)
+            .min(100);
+        self.status_banner = format!(
+            "已更新弱网参数: +{}ms · {}KB/s · 丢包 {}%",
+            self.config.chaos.delay_ms,
+            self.config.chaos.bandwidth_kbps,
+            self.config.chaos.drop_percent
+        );
+        self.recompile();
+    }
+
+    pub fn apply_chaos_preset(
+        &mut self,
+        enabled: bool,
+        delay_ms: u64,
+        bw_kbps: u64,
+        drop_pct: u8,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.chaos.enabled = enabled;
+        self.config.chaos.delay_ms = delay_ms;
+        self.config.chaos.bandwidth_kbps = bw_kbps;
+        self.config.chaos.drop_percent = drop_pct;
+        self.chaos_delay_input.update(cx, |tf, cx| tf.set_value(delay_ms.to_string(), cx));
+        self.chaos_bw_input.update(cx, |tf, cx| tf.set_value(bw_kbps.to_string(), cx));
+        self.chaos_drop_input.update(cx, |tf, cx| tf.set_value(drop_pct.to_string(), cx));
+        self.status_banner = format!("弱网预设已切换: {}", label);
+        self.recompile();
+    }
+
+    // ---- Swiss Army Knife Toolkit Actions ----
+
+    pub fn refresh_network_radar(&mut self) {
+        if self.radar_loading {
+            return;
+        }
+        self.radar_loading = true;
+        let mixed = self.config.mixed_port;
+        let mitm = self.config.mitm.listen_port;
+        let dns = self.config.mitm.dns_capture_port;
+        let slot = Arc::clone(&self.radar_slot);
+        self.tokio_rt.spawn_blocking(move || {
+            let ports = list_listening_ports();
+            let ifaces = list_network_interfaces();
+            let rt = get_routing_table_summary();
+            let checks = run_tun_conflict_audit(mixed, mitm, dns);
+            if let Ok(mut g) = slot.write() {
+                *g = Some((ports, ifaces, rt, checks));
+            }
+        });
+    }
+
+    pub fn kill_listening_pid(&mut self, pid: u32) {
+        match kill_process_by_pid(pid) {
+            Ok(msg) => {
+                self.status_banner = msg;
+                self.refresh_network_radar();
+            }
+            Err(e) => {
+                self.status_banner = e;
+            }
+        }
+    }
+
+    pub fn run_dns_lab_now(&mut self, cx: &Context<Self>) {
+        let domain = self.dns_lab_domain_input.read(cx).value().trim().to_string();
+        if domain.is_empty() {
+            self.status_banner = "请输入要查询的域名".into();
+            return;
+        }
+        self.dns_lab_running = true;
+        let rtype = self.dns_lab_type.clone();
+        let local = self.config.dns.local_dns.clone();
+        let slot = Arc::clone(&self.dns_lab_slot);
+        self.status_banner = format!("正在并行对比 {} ({}) 的多源 DNS 解析...", domain, self.dns_lab_type);
+        self.tokio_rt.spawn(async move {
+            let report = run_dns_lab(&domain, &rtype, &local).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(report);
+            }
+        });
+    }
+
+    pub fn run_tls_inspect_now(&mut self, cx: &Context<Self>) {
+        let raw = self.tls_host_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_banner = "请输入 TLS 目标域名".into();
+            return;
+        }
+        let (host, port) = match raw.rsplit_once(':') {
+            Some((h, p)) => (
+                h.trim().to_string(),
+                p.trim().parse::<u16>().unwrap_or(443),
+            ),
+            None => (raw, 443),
+        };
+        self.tls_running = true;
+        let slot = Arc::clone(&self.tls_slot);
+        self.tokio_rt.spawn(async move {
+            let res = inspect_tls_endpoint(&host, port)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+        self.status_banner = format!("正在检查 TLS 握手与证书链: {}", self.tls_host_input.read(cx).value());
+    }
+
+    pub fn run_port_scan_now(&mut self, cx: &Context<Self>) {
+        let host = self.scan_host_input.read(cx).value().trim().to_string();
+        let ports: Vec<u16> = self
+            .scan_ports_input
+            .read(cx)
+            .value()
+            .split([',', ' '])
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .collect();
+        if host.is_empty() || ports.is_empty() {
+            self.status_banner = "请填写目标主机与端口列表".into();
+            return;
+        }
+        self.scan_running = true;
+        let slot = Arc::clone(&self.scan_slot);
+        self.status_banner = format!("正在并发探测 {} 的 {} 个端口...", host, ports.len());
+        self.tokio_rt.spawn(async move {
+            let res = scan_tcp_ports(&host, &ports, 800).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn run_traceroute_now(&mut self, cx: &Context<Self>) {
+        let host = self.trace_host_input.read(cx).value().trim().to_string();
+        if host.is_empty() {
+            self.status_banner = "请输入路由追踪目标".into();
+            return;
+        }
+        self.trace_running = true;
+        let slot = Arc::clone(&self.trace_slot);
+        self.tokio_rt.spawn_blocking(move || {
+            let out = run_traceroute(&host);
+            if let Ok(mut g) = slot.write() {
+                *g = Some(out);
+            }
+        });
+        self.status_banner = format!("正在追踪至 {} 的网络路径...", self.trace_host_input.read(cx).value());
+    }
+
+    pub fn run_raw_socket_now(&mut self, cx: &Context<Self>) {
+        let host = self.sock_host_input.read(cx).value().trim().to_string();
+        let port = self
+            .sock_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        if host.is_empty() || port == 0 {
+            self.status_banner = "请填写正确的目标主机与端口".into();
+            return;
+        }
+        let raw_payload = self.sock_payload_input.read(cx).value().to_string();
+        let bytes = if self.sock_hex_mode {
+            decode_hex(&raw_payload.replace(' ', ""))
+        } else {
+            raw_payload
+                .replace("\\r\\n", "\r\n")
+                .replace("\\n", "\n")
+                .into_bytes()
+        };
+        let proto = self.sock_proto.clone();
+        self.sock_running = true;
+        let slot = Arc::clone(&self.sock_slot);
+        self.tokio_rt.spawn(async move {
+            let res = raw_socket_exchange(&proto, &host, port, &bytes, 2500)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn add_port_forward(&mut self, cx: &Context<Self>) {
+        let local_port = self
+            .fwd_local_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        let remote = self.fwd_remote_input.read(cx).value().trim().to_string();
+        let Some((rhost, rport_s)) = remote.rsplit_once(':') else {
+            self.status_banner = "远端地址格式应为 host:port，例如 10.0.0.5:5432".into();
+            return;
+        };
+        let rport = rport_s.trim().parse::<u16>().unwrap_or(0);
+        if local_port == 0 || rport == 0 {
+            self.status_banner = "请输入有效端口 (1-65535)".into();
+            return;
+        }
+        let proxy_addr = if self.fwd_via_proxy {
+            Some(
+                format!("127.0.0.1:{}", self.config.mixed_port)
+                    .parse()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let mgr = Arc::clone(&self.port_forward_mgr);
+        let res = self.tokio_rt.block_on(mgr.start_forward(
+            local_port,
+            rhost.trim().to_string(),
+            rport,
+            proxy_addr,
+        ));
+        match res {
+            Ok(_) => {
+                self.active_forwards = self.port_forward_mgr.list();
+                self.status_banner = format!(
+                    "已建立端口转发: 127.0.0.1:{} → {}{}",
+                    local_port,
+                    remote,
+                    if self.fwd_via_proxy { " (经代理)" } else { "" }
+                );
+            }
+            Err(e) => self.status_banner = format!("端口转发失败: {}", e),
+        }
+    }
+
+    pub fn stop_port_forward(&mut self, id: &str) {
+        self.port_forward_mgr.stop_forward(id);
+        self.active_forwards = self.port_forward_mgr.list();
+        self.status_banner = "已停止端口转发".into();
+    }
+
+    pub fn run_decoder(&mut self, mode: &str, cx: &Context<Self>) {
+        self.decoder_mode = mode.to_string();
+        let input = self.decoder_input.read(cx).value().to_string();
+        self.decoder_output = match decode_transform(mode, &input) {
+            Ok(out) => out,
+            Err(e) => format!("错误: {}", e),
+        };
+    }
+
+    pub fn run_line_diff(&mut self, cx: &Context<Self>) {
+        let left = self.diff_left_input.read(cx).value().replace("\\n", "\n");
+        let right = self.diff_right_input.read(cx).value().replace("\\n", "\n");
+        self.diff_lines = compute_line_diff(&left, &right);
+    }
+
+    pub fn send_capture_to_repeater(&mut self, ex: &CapturedExchange, cx: &mut Context<Self>) {
+        self.rep_method = ex.method.clone();
+        let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
+        self.rep_url_input.update(cx, |tf, cx| tf.set_value(url, cx));
+        let hdrs = ex
+            .req_headers
+            .iter()
+            .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
+            .map(|(k, v)| format!("{}: {}", k, v))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.rep_headers_input.update(cx, |tf, cx| tf.set_value(hdrs, cx));
+        self.rep_body_input
+            .update(cx, |tf, cx| tf.set_value(ex.req_body_preview.clone(), cx));
+        self.rep_prev_body = Some(ex.resp_body_preview.clone());
+        self.active_tab = ActiveTab::Capture;
+        self.capture_sub_tab = CaptureSubTab::Repeater;
+        self.status_banner = format!("已送入 Repeater: {} {}", ex.method, ex.path);
+    }
+
+    pub fn send_repeater_now(&mut self, cx: &Context<Self>) {
+        let url = self.rep_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.status_banner = "请输入完整请求 URL".into();
+            return;
+        }
+        let hdrs: Vec<(String, String)> = self
+            .rep_headers_input
+            .read(cx)
+            .value()
+            .split(';')
+            .filter_map(|seg| {
+                let (k, v) = seg.split_once(':')?;
+                let kt = k.trim();
+                if kt.is_empty() {
+                    None
+                } else {
+                    Some((kt.to_string(), v.trim().to_string()))
+                }
+            })
+            .collect();
+        let req = RepeaterRequest {
+            method: self.rep_method.clone(),
+            url,
+            headers: hdrs,
+            body: self.rep_body_input.read(cx).value().to_string(),
+        };
+        let proxy_addr = if self.rep_via_proxy {
+            let p = if self.mitm_handle.is_some() {
+                self.config.mitm.listen_port
+            } else {
+                self.config.mixed_port
+            };
+            Some(format!("127.0.0.1:{}", p).parse().unwrap())
+        } else {
+            None
+        };
+        self.rep_running = true;
+        let slot = Arc::clone(&self.rep_slot);
+        self.tokio_rt.spawn(async move {
+            let res = send_repeater_request(&req, proxy_addr)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn open_modal(
+        &mut self,
+        modal: ActiveModal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_profile_menu = false;
+        self.context_menu = None;
+        self.active_picker = None;
+        let focus_target = match &modal {
+            ActiveModal::AddRouteRule => Some(self.rule_pattern_input.read(cx).focus_handle(cx)),
+            ActiveModal::AddRewriteRule => Some(self.rw_name_input.read(cx).focus_handle(cx)),
+            ActiveModal::AddBreakpointRule => Some(self.bp_path_input.read(cx).focus_handle(cx)),
+            ActiveModal::AddModule => Some(self.mod_name_input.read(cx).focus_handle(cx)),
+            ActiveModal::ImportSgModule => Some(self.sgmodule_input.read(cx).focus_handle(cx)),
+            ActiveModal::AddCronScript => Some(self.cron_name_input.read(cx).focus_handle(cx)),
+            ActiveModal::AttachExtraMatcher(id) => {
+                self.selected_app_rule_id = Some(id.clone());
+                Some(self.app_extra_matcher_input.read(cx).focus_handle(cx))
+            }
+        };
+        if let Some(fh) = focus_target {
+            window.focus(&fh, cx);
+        }
+        self.active_modal = Some(modal);
+    }
+
+    pub fn toggle_theme(&mut self) {
+        let next = match self.config.ui.theme_preset {
+            ThemePreset::SurgeCarbon => ThemePreset::SurgeLight,
+            ThemePreset::SurgeLight => ThemePreset::ComicPop,
+            ThemePreset::ComicPop => ThemePreset::SakuraAnime,
+            ThemePreset::SakuraAnime => ThemePreset::CyberMatrix,
+            ThemePreset::CyberMatrix => ThemePreset::SurgeCarbon,
+        };
+        self.set_theme_preset(next);
+    }
+
+    pub fn resolve_wallpaper_file(&self, preset: &str) -> Option<PathBuf> {
+        let dir = self.wallpapers_dir.as_ref()?;
+        let name = match preset {
+            "comic-pop" => "comic-pop.png",
+            "sakura-anime" => "sakura-anime.png",
+            "cyber-neon" => "cyber-neon.png",
+            _ => return None,
+        };
+        let p = dir.join(name);
+        p.exists().then_some(p)
+    }
+
+    pub fn active_wallpaper_path(&self) -> Option<PathBuf> {
+        resolve_wp_path(&self.wallpapers_dir, &self.config)
+    }
+
+    pub fn sync_ui_theme(&self) {
+        let has_wp = self.active_wallpaper_path().is_some();
+        theme::apply_ui_config(&self.config.ui, has_wp);
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.config.ui.theme_preset = preset;
+        self.config.theme_light = preset.is_light();
+        if self.config.ui.wallpaper_preset != "custom" {
+            self.config.ui.wallpaper_preset = preset.default_wallpaper().to_string();
+        }
+        self.sync_ui_theme();
+        self.status_banner = format!("已切换主题: {}", preset.label());
+        self.recompile();
+    }
+
+    pub fn set_wallpaper_preset(&mut self, preset: &str) {
+        self.config.ui.wallpaper_preset = preset.to_string();
+        self.sync_ui_theme();
+        self.status_banner = if preset == "none" {
+            "已切换为纯净纯色背景".into()
+        } else {
+            format!("已应用背景壁纸: {}", preset)
+        };
+        self.recompile();
+    }
+
+    pub fn pick_custom_wallpaper(&mut self) {
+        if let Some(path) = pick_image_file_native("选择背景壁纸图片 (PNG / JPG / WebP)") {
+            self.config.ui.custom_wallpaper_path = Some(path);
+            self.config.ui.wallpaper_preset = "custom".into();
+            self.sync_ui_theme();
+            self.status_banner = "已应用自定义本地背景壁纸".into();
+            self.recompile();
+        }
+    }
+
+    pub fn set_wallpaper_opacity(&mut self, opacity: f32) {
+        self.config.ui.wallpaper_opacity = opacity.clamp(0.1, 0.92);
+        self.sync_ui_theme();
+        self.recompile();
+    }
+
+    pub fn set_card_glass_opacity(&mut self, opacity: f32) {
+        self.config.ui.card_glass_opacity = opacity.clamp(0.55, 1.0);
+        self.sync_ui_theme();
+        self.recompile();
+    }
+
+    pub fn set_font_style(&mut self, style: UiFontStyle) {
+        self.config.ui.font_style = style;
+        self.sync_ui_theme();
+        self.status_banner = format!("已切换界面字体: {}", style.label());
+        self.recompile();
+    }
+
+    pub fn toggle_sidebar_collapsed(&mut self) {
+        self.config.ui.sidebar_collapsed = !self.config.ui.sidebar_collapsed;
+        self.recompile();
+    }
+
+    pub fn toggle_sidebar_item(&mut self, key: &str) {
+        if key == "overview" || key == "appearance" {
+            self.status_banner = "「概览」与「个性外观」固定保留，防止误藏".into();
+            return;
+        }
+        if let Some(it) = self.config.ui.sidebar_items.iter_mut().find(|i| i.key == key) {
+            it.visible = !it.visible;
+        }
+        self.recompile();
+    }
+
+    pub fn move_sidebar_item(&mut self, key: &str, delta: isize) {
+        let len = self.config.ui.sidebar_items.len();
+        if let Some(pos) = self.config.ui.sidebar_items.iter().position(|i| i.key == key) {
+            let new_pos = (pos as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+            if new_pos != pos {
+                self.config.ui.sidebar_items.swap(pos, new_pos);
+                self.recompile();
+            }
+        }
+    }
+
+    pub fn reset_sidebar_menu(&mut self) {
+        self.config.ui.sidebar_items = default_sidebar_items();
+        self.status_banner = "已恢复默认侧边栏菜单顺序".into();
+        self.recompile();
+    }
+
+    pub fn toggle_tray_tile(&mut self, tile_key: &str) {
+        if let Some(pos) = self.config.ui.tray_tiles.iter().position(|k| k == tile_key) {
+            if self.config.ui.tray_tiles.len() > 1 {
+                self.config.ui.tray_tiles.remove(pos);
+            } else {
+                self.status_banner = "托盘控制中心至少保留 1 个磁贴".into();
+                return;
+            }
+        } else {
+            if self.config.ui.tray_tiles.len() >= 4 {
+                self.config.ui.tray_tiles.remove(0);
+            }
+            self.config.ui.tray_tiles.push(tile_key.to_string());
+        }
+        self.recompile();
+    }
+
+    pub fn toggle_tray_show_chart(&mut self) {
+        self.config.ui.tray_show_chart = !self.config.ui.tray_show_chart;
+        self.recompile();
+    }
+
+    pub fn toggle_tray_show_policy(&mut self) {
+        self.config.ui.tray_show_policy = !self.config.ui.tray_show_policy;
+        self.recompile();
+    }
+
+    pub fn toggle_capture_sort(&mut self, col: CaptureSortColumn) {
+        if self.capture_sort_col == col {
+            self.capture_sort_asc = !self.capture_sort_asc;
+        } else {
+            self.capture_sort_col = col;
+            self.capture_sort_asc = col != CaptureSortColumn::Id;
+        }
+    }
+
+    pub fn resolve_breakpoint_modify_request(&mut self, id: u64, cx: &mut Context<Self>) {
+        let path = self.bp_req_path_input.read(cx).value().trim().to_string();
+        let hdr_raw = self.bp_req_header_input.read(cx).value().trim().to_string();
+        let body_raw = self.bp_req_body_input.read(cx).value().to_string();
+        let mut extra_headers = Vec::new();
+        if let Some((k, v)) = hdr_raw.split_once(':') {
+            let kt = k.trim();
+            if !kt.is_empty() {
+                extra_headers.push((kt.to_string(), v.trim().to_string()));
+            }
+        }
+        let body = if body_raw.is_empty() {
+            None
+        } else {
+            Some(body_raw)
+        };
+        self.resolve_breakpoint(
+            id,
+            BreakpointAction::ModifyRequest {
+                path,
+                extra_headers,
+                body,
+            },
+        );
+        self.bp_req_path_input.update(cx, |tf, cx| tf.clear(cx));
+        self.bp_req_header_input.update(cx, |tf, cx| tf.clear(cx));
+        self.bp_req_body_input.update(cx, |tf, cx| tf.clear(cx));
+    }
+
+    pub fn add_app_rule_from_directory_picker(&mut self) {
+        if let Some(dir) = pick_directory_native("选择需要独立分流的应用或游戏目录") {
+            let display = std::path::Path::new(&dir)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| dir.clone());
+            let matcher = AppMatcher::DirectoryPrefix(dir.clone());
+            if self.config.app_rules.iter().any(|r| r.matcher == matcher) {
+                self.status_banner = format!("目录 [{}] 已存在规则", display);
+                return;
+            }
+            if let Some(png) = extract_app_icon_png(&dir, &self.data_dir.join("icon-cache")) {
+                self.app_icon_cache.insert(dir.clone(), png);
+            }
+            let target = self
+                .config
+                .outbound_tags()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Proxy".into());
+            let id = Uuid::new_v4().to_string();
+            self.config.app_rules.push(AppRule {
+                id: id.clone(),
+                display_name: display.clone(),
+                matcher,
+                extra_matchers: Vec::new(),
+                target_outbound: target,
+                mitm_enabled: false,
+                enabled: true,
+            });
+            self.selected_app_rule_id = Some(id);
+            self.log_hub.push("System", LogLevel::Info, format!("添加游戏/应用目录规则: {}", dir));
+            self.status_banner = format!("已添加目录分流: {}", display);
+            self.recompile();
+        }
+    }
+
+    pub fn quick_add_domain_rule(&mut self, host: &str, outbound: &str) {
+        let clean = host.split(':').next().unwrap_or(host).trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.config.route_rules.insert(
+            0,
+            RouteRule {
+                id: Uuid::new_v4().to_string(),
+                kind: RuleKind::DomainSuffix,
+                pattern: clean.clone(),
+                target_outbound: outbound.to_string(),
+                note: "右键快捷添加".into(),
+                enabled: true,
+            },
+        );
+        self.context_menu = None;
+        self.status_banner = format!("已快捷添加规则: {} → {}", clean, outbound);
+        self.recompile();
+    }
+
+    pub fn quick_add_breakpoint(&mut self, host: &str, path: &str) {
+        self.config.breakpoint_rules.insert(
+            0,
+            BreakpointRule {
+                id: Uuid::new_v4().to_string(),
+                name: format!("快捷断点 {}{}", host, path),
+                enabled: true,
+                host_contains: host.to_string(),
+                path_contains: path.to_string(),
+                break_request: true,
+                break_response: false,
+            },
+        );
+        self.context_menu = None;
+        self.active_tab = ActiveTab::Capture;
+        self.capture_sub_tab = CaptureSubTab::Breakpoints;
+        self.status_banner = format!("已添加断点: {}{}", host, path);
+        self.recompile();
+    }
+
+    pub fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.context_menu = None;
+        self.status_banner = format!("已复制{}到剪贴板", label);
+    }
+
+    // ---- Multi-Profile ----
+
+    pub fn sync_config_inputs(&mut self, cx: &mut Context<Self>) {
+        let cfg = &self.config;
+        let local_dns = cfg.dns.local_dns.clone();
+        let remote_dns = cfg.dns.remote_dns.clone();
+        let fallback_dns = cfg.dns.fallback_dns.clone();
+        let fakeip_range = cfg.dns.fake_ip_inet4_range.clone();
+        let mitm_hosts = cfg.mitm.hostnames.join(", ");
+        let ponte_tok = cfg.ponte_token.clone();
+        let tun_exc = cfg.tun.route_exclude_address.join(", ");
+        let tun_ports = cfg
+            .tun
+            .bypass_sniff_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let chaos_host = cfg.chaos.host_contains.clone();
+        let chaos_delay = cfg.chaos.delay_ms.to_string();
+        let chaos_bw = cfg.chaos.bandwidth_kbps.to_string();
+        let chaos_drop = cfg.chaos.drop_percent.to_string();
+
+        self.dns_local_input.update(cx, |tf, cx| tf.set_value(local_dns, cx));
+        self.dns_remote_input.update(cx, |tf, cx| tf.set_value(remote_dns, cx));
+        self.dns_fallback_input.update(cx, |tf, cx| tf.set_value(fallback_dns, cx));
+        self.dns_fakeip_range_input.update(cx, |tf, cx| tf.set_value(fakeip_range, cx));
+        self.mitm_hostnames_input.update(cx, |tf, cx| tf.set_value(mitm_hosts, cx));
+        self.ponte_token_input.update(cx, |tf, cx| tf.set_value(ponte_tok, cx));
+        self.tun_exclude_input.update(cx, |tf, cx| tf.set_value(tun_exc, cx));
+        self.tun_bypass_ports_input.update(cx, |tf, cx| tf.set_value(tun_ports, cx));
+        self.chaos_host_input.update(cx, |tf, cx| tf.set_value(chaos_host, cx));
+        self.chaos_delay_input.update(cx, |tf, cx| tf.set_value(chaos_delay, cx));
+        self.chaos_bw_input.update(cx, |tf, cx| tf.set_value(chaos_bw, cx));
+        self.chaos_drop_input.update(cx, |tf, cx| tf.set_value(chaos_drop, cx));
+    }
+
+    pub fn switch_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.profile_store.active_id == id {
+            self.show_profile_menu = false;
+            return;
+        }
+        let _ = self
+            .profile_store
+            .save_profile(&self.data_dir, &self.profile_store.active_id, &self.config);
+        self.profile_store.active_id = id.to_string();
+        let _ = self.profile_store.save(&self.data_dir);
+        let was_proxy = self.config.proxy_enabled;
+        let was_mitm = self.mitm_handle.is_some();
+        let was_ponte = self.ponte_handle.is_some();
+        self.config = self.profile_store.load_profile(&self.data_dir, id);
+        self.config.proxy_enabled = was_proxy;
+        self.config.mitm.enabled = was_mitm;
+        self.config.ponte_enabled = was_ponte;
+        self.sync_ui_theme();
+        self.sync_config_inputs(cx);
+        self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
+        self.show_profile_menu = false;
+        self.log_hub.push(
+            "System",
+            LogLevel::Info,
+            format!("切换配置至 [{}]", self.profile_store.active_name()),
+        );
+        self.status_banner = format!("已切换配置: {}", self.profile_store.active_name());
+        self.recompile();
+    }
+
+    pub fn create_new_profile(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_profile_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.status_banner = "请输入新配置名称".into();
+            return;
+        }
+        let seed = self.config.clone();
+        if let Ok(entry) = self
+            .profile_store
+            .create_profile(&self.data_dir, &name, &seed)
+        {
+            self.new_profile_input.update(cx, |tf, cx| tf.clear(cx));
+            self.show_profile_menu = false;
+            self.status_banner = format!("已创建并切换至配置: {}", entry.name);
+            self.recompile();
+        }
+    }
+
+    pub fn delete_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.profile_store.delete_profile(&self.data_dir, id) {
+            let was_proxy = self.config.proxy_enabled;
+            let was_mitm = self.mitm_handle.is_some();
+            let was_ponte = self.ponte_handle.is_some();
+            self.config = self
+                .profile_store
+                .load_profile(&self.data_dir, &self.profile_store.active_id);
+            self.config.proxy_enabled = was_proxy;
+            self.config.mitm.enabled = was_mitm;
+            self.config.ponte_enabled = was_ponte;
+            self.sync_ui_theme();
+            self.sync_config_inputs(cx);
+            self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
+            self.status_banner = format!("已删除配置，当前: {}", self.profile_store.active_name());
+            self.recompile();
+        } else {
+            self.status_banner = "至少需要保留一个配置".into();
+        }
+    }
+
+    // ---- Surge Modules ----
+
+    pub fn toggle_module(&mut self, id: &str) {
+        if let Some(m) = self.config.modules.iter_mut().find(|m| m.id == id) {
+            m.enabled = !m.enabled;
+            self.status_banner = format!(
+                "模块 [{}] 已{}",
+                m.name,
+                if m.enabled { "启用" } else { "停用" }
+            );
+        }
+        self.recompile();
+    }
+
+    pub fn add_custom_module(&mut self, cx: &mut Context<Self>) -> bool {
+        let name = self.mod_name_input.read(cx).value().trim().to_string();
+        let domain = self.mod_domain_input.read(cx).value().trim().to_string();
+        if name.is_empty() || domain.is_empty() {
+            self.status_banner = "请填写模块名称和匹配域名".into();
+            return false;
+        }
+        self.config.modules.push(SurgeModule {
+            id: Uuid::new_v4().to_string(),
+            name: name.clone(),
+            description: format!("自定义直连模块: {}", domain),
+            enabled: true,
+            rules: vec![RouteRule {
+                id: Uuid::new_v4().to_string(),
+                kind: RuleKind::DomainSuffix,
+                pattern: domain,
+                target_outbound: "DIRECT".into(),
+                note: name.clone(),
+                enabled: true,
+            }],
+            rewrite_rules: Vec::new(),
+            mitm_hostnames: Vec::new(),
+            cron_scripts: Vec::new(),
+        });
+        self.mod_name_input.update(cx, |tf, cx| tf.clear(cx));
+        self.mod_domain_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!("已创建模块: {}", name);
+        self.recompile();
+        true
+    }
+
+    pub fn import_sgmodule_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.sgmodule_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.import_sample_sgmodule();
+            return;
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            if self.fetching_sgmodule {
+                return;
+            }
+            self.fetching_sgmodule = true;
+            self.status_banner = "正在拉取远程 .sgmodule 与关联 JS 脚本...".into();
+            let slot = Arc::clone(&self.sgmodule_fetch_result);
+            self.tokio_rt.spawn(async move {
+                let res = async {
+                    let body = fetch_url_text(&raw).await.map_err(|e| e.to_string())?;
+                    let mut module = parse_sgmodule(&body);
+                    // Automatically download any referenced remote `script-path=https://...` scripts!
+                    for rw in &mut module.rewrite_rules {
+                        if rw.script.is_none() {
+                            if let Some(url) = rw.script_url.clone() {
+                                if let Ok(js) = fetch_url_text(&url).await {
+                                    rw.script = Some(js);
+                                }
+                            }
+                        }
+                    }
+                    for cs in &mut module.cron_scripts {
+                        if cs.script.trim().is_empty() {
+                            if let Some(url) = cs.script_url.clone() {
+                                if let Ok(js) = fetch_url_text(&url).await {
+                                    cs.script = js;
+                                }
+                            }
+                        }
+                    }
+                    Ok::<SurgeModule, String>(module)
+                }
+                .await;
+                if let Ok(mut g) = slot.write() {
+                    *g = Some(res);
+                }
+            });
+            self.sgmodule_input.update(cx, |tf, cx| tf.clear(cx));
+            return;
+        }
+        let module = parse_sgmodule(&raw);
+        let mname = module.name.clone();
+        let rc = module.rules.len();
+        let rwc = module.rewrite_rules.len();
+        let hc = module.mitm_hostnames.len();
+        self.config.modules.insert(0, module);
+        self.sgmodule_input.update(cx, |tf, cx| tf.clear(cx));
+        self.log_hub.push(
+            "System",
+            LogLevel::Info,
+            format!("导入 .sgmodule [{}] (规则 {} / 改写 {} / Hostname {})", mname, rc, rwc, hc),
+        );
+        self.status_banner = format!("已导入 Surge 模块: {}", mname);
+        self.recompile();
+    }
+
+    pub fn toggle_ponte(&mut self) {
+        if let Some(h) = self.ponte_handle.take() {
+            h.stop();
+            self.config.ponte_enabled = false;
+            self.status_banner = "Ponte 远程穿透服务已停止".into();
+            self.recompile();
+            return;
+        }
+        let addr: SocketAddr = format!("0.0.0.0:{}", self.config.ponte_port).parse().unwrap();
+        let token = self.config.ponte_token.clone();
+        let log_hub = Some(Arc::clone(&self.log_hub));
+        match self.tokio_rt.block_on(start_ponte_server(PonteConfig {
+            bind_addr: addr,
+            token,
+            log_hub,
+        })) {
+            Ok(h) => {
+                let bound = h.local_addr();
+                self.ponte_handle = Some(h);
+                self.config.ponte_enabled = true;
+                self.status_banner = format!("Ponte 远程穿透运行中: {}", bound);
+                self.recompile();
+            }
+            Err(e) => {
+                self.config.ponte_enabled = false;
+                self.status_banner = format!("启动 Ponte 失败: {}", e);
+            }
+        }
+    }
+
+    pub fn save_ponte_token(&mut self, cx: &Context<Self>) {
+        let tok = self.ponte_token_input.read(cx).value().trim().to_string();
+        if tok.is_empty() {
+            self.status_banner = "Token 不能为空".into();
+            return;
+        }
+        self.config.ponte_token = tok;
+        if self.ponte_handle.is_some() {
+            self.toggle_ponte();
+            self.toggle_ponte();
+        }
+        self.status_banner = "Ponte Token 已保存".into();
+        self.recompile();
+    }
+
+    pub fn refresh_lan_devices(&mut self) {
+        self.lan_ip = detect_lan_ipv4();
+        self.lan_devices = list_lan_devices();
+        self.gateway_enabled = is_ip_forwarding_enabled();
+        self.status_banner = format!("已扫描局域网，发现 {} 台设备", self.lan_devices.len());
+    }
+
+    pub fn toggle_gateway_mode(&mut self) {
+        let next = !self.gateway_enabled;
+        let slot = Arc::clone(&self.os_action_result);
+        self.tokio_rt.spawn_blocking(move || {
+            let msg = match set_gateway_mode_interactive(next) {
+                Ok(ok) => ok,
+                Err(e) => format!("网关模式切换失败: {}", e),
+            };
+            if let Ok(mut g) = slot.write() {
+                *g = Some((msg, true));
+            }
+        });
+        self.status_banner = "请在管理员授权弹窗中确认网关路由设置...".into();
+    }
+
+    pub fn add_cron_script(&mut self, cx: &mut Context<Self>) -> bool {
+        let name = self.cron_name_input.read(cx).value().trim().to_string();
+        let script = self.cron_script_input.read(cx).value().trim().to_string();
+        if name.is_empty() || script.is_empty() {
+            self.status_banner = "请填写定时脚本名称和 JS 代码".into();
+            return false;
+        }
+        self.config.cron_scripts.insert(
+            0,
+            CronScript {
+                id: format!("cron-{}", &Uuid::new_v4().to_string()[..8]),
+                name: name.clone(),
+                enabled: true,
+                interval_secs: 300,
+                script,
+                script_url: None,
+                last_run: String::new(),
+                last_output: String::new(),
+            },
+        );
+        self.cron_name_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!("已添加定时脚本: {}", name);
+        self.recompile();
+        true
+    }
+
+    pub fn toggle_cron_script(&mut self, id: &str) {
+        if let Some(c) = self.config.cron_scripts.iter_mut().find(|c| c.id == id) {
+            c.enabled = !c.enabled;
+        }
+        self.recompile();
+    }
+
+    pub fn delete_cron_script(&mut self, id: &str) {
+        self.config.cron_scripts.retain(|c| c.id != id);
+        self.recompile();
+    }
+
+    pub fn run_cron_script_now(&mut self, id: &str) {
+        let Some(c) = self.config.cron_scripts.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        let kv_path = self.data_dir.join("js-kv-store.json");
+        let log_hub = Arc::clone(&self.log_hub);
+        let slot = Arc::clone(&self.cron_result_slot);
+        let cid = c.id.clone();
+        let cname = c.name.clone();
+        let script = c.script.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+            let output = match run_surge_js_cron(&script, Some(&kv_path)) {
+                Ok(out) => {
+                    for l in &out.logs {
+                        log_hub.push("JS", LogLevel::Info, format!("[Cron:{}] {}", cname, l));
+                    }
+                    for (t, s, b) in &out.notifications {
+                        log_hub.push("JS", LogLevel::Info, format!("[通知:{}] {} {}", t, s, b));
+                    }
+                    if out.logs.is_empty() {
+                        "执行成功 (无日志输出)".into()
+                    } else {
+                        out.logs.join(" | ")
+                    }
+                }
+                Err(e) => {
+                    log_hub.push("JS", LogLevel::Error, format!("[Cron:{}] {}", cname, e));
+                    format!("错误: {}", e)
+                }
+            };
+            if let Ok(mut g) = slot.write() {
+                g.push((cid, ts, output));
+            }
+        });
+        self.status_banner = format!("正在执行定时脚本: {}", c.name);
+    }
+
+    pub fn import_sample_sgmodule(&mut self) {
+        let sample = r#"
+#!name=Surge 演示增强模块
+#!desc=含 URL 重写、Header 改写、JS 改包与 MITM Hostname 排除
+[Rule]
+DOMAIN-SUFFIX,analytics.example.com,REJECT
+[URL Rewrite]
+^https?://old\.example\.com/(.*)$ https://new.example.com/$1 302
+[MITM]
+hostname = %APPEND% api.example.com, -*.apple.com
+"#;
+        let module = parse_sgmodule(sample);
+        let mname = module.name.clone();
+        self.config.modules.insert(0, module);
+        self.status_banner = format!("已导入示例 Surge 模块: {}", mname);
+        self.recompile();
+    }
+
+    pub fn toggle_allow_lan(&mut self) {
+        self.config.allow_lan = !self.config.allow_lan;
+        self.lan_ip = detect_lan_ipv4();
+        let was_mitm = self.mitm_handle.is_some();
+        if was_mitm {
+            self.toggle_mitm();
+            self.toggle_mitm();
+        }
+        self.status_banner = if self.config.allow_lan {
+            format!(
+                "局域网共享已开启 ({}:{})",
+                self.lan_ip.as_deref().unwrap_or("0.0.0.0"),
+                self.config.mixed_port
+            )
+        } else {
+            "局域网共享已关闭 (仅限本机 127.0.0.1)".into()
+        };
+        self.recompile();
+    }
+
+    pub fn save_mitm_hostnames(&mut self, cx: &Context<Self>) {
+        let raw = self.mitm_hostnames_input.read(cx).value().to_string();
+        let list: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.config.mitm.hostnames = list;
+        self.status_banner = format!(
+            "已更新 MITM Hostname 规则 ({} 项，负规则自动 TLS 透传)",
+            self.config.mitm.hostnames.len()
+        );
+        self.recompile();
+    }
+
+    pub fn delete_module(&mut self, id: &str) {
+        self.config.modules.retain(|m| m.id != id);
+        self.status_banner = "已移除模块".into();
+        self.recompile();
+    }
+
+    // ---- Core Proxy & OS Integration ----
+
+    pub fn set_mode(&mut self, mode: ProxyMode) {
+        self.config.mode = mode;
+        self.status_banner = format!("出站模式已切换为: {}", mode.label());
+        self.recompile();
+    }
+
+    pub fn toggle_proxy(&mut self) {
+        self.config.proxy_enabled = !self.config.proxy_enabled;
+        let enable = self.config.proxy_enabled;
+        let compiled_val = SingBoxCompiler::compile(&self.config);
+        if enable {
+            self.last_reloaded_json = serde_json::to_string_pretty(&compiled_val).unwrap_or_default();
+        } else {
+            self.last_reloaded_json.clear();
+        }
+        let sup = Arc::clone(&self.supervisor);
+        let msg_slot = Arc::clone(&self.proxy_runtime_msg);
+
+        self.tokio_rt.spawn(async move {
+            // Prefer privileged netprism-daemon over Unix socket when installed (passwordless TUN).
+            if DaemonClient::is_available() {
+                let req = if enable {
+                    DaemonRequest::Start {
+                        singbox_config: compiled_val.clone(),
+                    }
+                } else {
+                    DaemonRequest::Stop
+                };
+                if let Ok(resp) = DaemonClient::send(&req).await {
+                    let (message, failed) = match resp {
+                        DaemonResponse::Ok { message } => (format!("[Daemon] {}", message), false),
+                        DaemonResponse::Error { message } => (format!("[Daemon 错误] {}", message), enable),
+                        DaemonResponse::Status(_) => ("Daemon 状态已更新".into(), false),
+                        DaemonResponse::Packets { .. } => ("Daemon 抓包队列已更新".into(), false),
+                    };
+                    if enable && !failed {
+                        // Automatically attach root tcpdump sniffer to the active utun interface.
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let _ = DaemonClient::send(&DaemonRequest::StartSniff {
+                            interface: "utun-netprism".into(),
+                        })
+                        .await;
+                    }
+                    if let Ok(mut slot) = msg_slot.write() {
+                        *slot = Some((message, failed));
+                    }
+                    return;
+                }
+            }
+
+            let mut guard = sup.lock().await;
+            let (message, failed) = if enable {
+                match guard.start(&compiled_val).await {
+                    Ok(()) => ("sing-box 已启动并接管流量".to_string(), false),
+                    Err(err) => (err.to_string(), true),
+                }
+            } else {
+                guard.stop().await;
+                ("sing-box 已停止".to_string(), false)
+            };
+            if let Ok(mut slot) = msg_slot.write() {
+                *slot = Some((message, failed));
+            }
+        });
+
+        self.status_banner = if enable {
+            "正在启动 sing-box 核心...".into()
+        } else {
+            self.active_connections.clear();
+            self.last_conn_bytes.clear();
+            self.utun_sniffer_active = false;
+            self.utun_sniffer_iface.clear();
+            self.up_speed_bps = 0;
+            self.down_speed_bps = 0;
+            "正在停止 sing-box 核心...".into()
+        };
+        self.recompile();
+    }
+
+    pub fn toggle_system_proxy_os(&mut self) {
+        let next = !self.system_proxy_applied;
+        self.system_proxy_applied = next;
+        if next && self.config.inbound_mode == InboundMode::Tun {
+            self.config.inbound_mode = InboundMode::Mixed;
+            self.recompile();
+        }
+        let port = self.config.mixed_port;
+        let slot = Arc::clone(&self.os_action_result);
+        self.tokio_rt.spawn_blocking(move || {
+            let msg = match apply_system_proxy("127.0.0.1", port, next) {
+                Ok(ok) => ok,
+                Err(e) => format!("系统代理操作失败: {}", e),
+            };
+            if let Ok(mut g) = slot.write() {
+                *g = Some((msg, false));
+            }
+        });
+        self.status_banner = if next {
+            "正在写入系统代理...".into()
+        } else {
+            "正在清除系统代理...".into()
+        };
+    }
+
+    pub fn install_daemon_helper(&mut self) {
+        let slot = Arc::clone(&self.os_action_result);
+        self.tokio_rt.spawn_blocking(move || {
+            let msg = match install_daemon_interactive() {
+                Ok(ok) => ok,
+                Err(e) => format!("Helper 安装未完成: {}", e),
+            };
+            if let Ok(mut g) = slot.write() {
+                *g = Some((msg, true));
+            }
+        });
+        self.status_banner = "请在系统管理员授权弹窗中确认安装 Helper 守护进程...".into();
+    }
+
+    pub fn run_diagnostics(&mut self, cx: &Context<Self>) {
+        let host = self.diag_host_input.read(cx).value().trim().to_string();
+        if host.is_empty() {
+            self.diag_output = "请输入要诊断的域名或 IP 地址".into();
+            return;
+        }
+        self.diag_running = true;
+        self.status_banner = format!("正在诊断 {} ...", host);
+        let slot = Arc::clone(&self.diag_result_slot);
+        self.tokio_rt.spawn_blocking(move || {
+            let report = run_network_diagnostics(&host);
+            if let Ok(mut g) = slot.write() {
+                *g = Some(report);
+            }
+        });
+    }
+
+    pub fn install_ca_cert(&mut self) {
+        let Some(ca) = &self.ca else {
+            self.status_banner = "CA 证书尚未初始化".into();
+            return;
+        };
+        let path = ca.cert_path().to_path_buf();
+        let slot = Arc::clone(&self.os_action_result);
+        self.tokio_rt.spawn_blocking(move || {
+            let msg = match install_ca_cert_interactive(&path) {
+                Ok(ok) => ok,
+                Err(e) => format!("CA 安装未完成: {}", e),
+            };
+            if let Ok(mut g) = slot.write() {
+                *g = Some((msg, true));
+            }
+        });
+        self.status_banner = "请在系统弹出的授权框中确认安装 CA...".into();
+    }
+
+    pub fn export_captures_har(&mut self, cx: &mut Context<Self>) {
+        let entries = self.captured_entries();
+        if entries.is_empty() {
+            self.status_banner = "当前没有可导出的抓包记录".into();
+            return;
+        }
+        let dir = self.data_dir.join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(format!(
+            "netprism-{}.har",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let har = export_har(&entries);
+        match std::fs::write(&file, har) {
+            Ok(()) => {
+                let p = file.display().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+                self.status_banner = format!("已导出 HAR 1.2 并复制路径: {}", p);
+            }
+            Err(e) => {
+                self.status_banner = format!("导出 HAR 失败: {}", e);
+            }
+        }
+    }
+
+    pub fn kill_connection(&mut self, id: &str) {
+        let id_owned = id.to_string();
+        self.tokio_rt.spawn(async move {
+            let _ = close_connection(CLASH_CONTROLLER_ADDR, Some(&id_owned)).await;
+        });
+        self.active_connections.retain(|c| c.id != id);
+        self.status_banner = "已断开指定连接".into();
+    }
+
+    pub fn kill_all_connections(&mut self) {
+        self.tokio_rt.spawn(async move {
+            let _ = close_connection(CLASH_CONTROLLER_ADDR, None).await;
+        });
+        self.active_connections.clear();
+        self.status_banner = "已断开全部活跃连接".into();
+    }
+
+    pub fn set_inbound_mode(&mut self, mode: InboundMode) {
+        self.config.inbound_mode = mode;
+        self.status_banner = format!("入站模式: {}", mode.label());
+        self.recompile();
+    }
+
+    pub fn toggle_tun(&mut self) {
+        let next = if matches!(
+            self.config.inbound_mode,
+            InboundMode::Tun | InboundMode::Mixed
+        ) {
+            InboundMode::SystemProxy
+        } else if self.system_proxy_applied {
+            InboundMode::Mixed
+        } else {
+            InboundMode::Tun
+        };
+        self.set_inbound_mode(next);
+    }
+
+    pub fn toggle_rewrite_global(&mut self) {
+        self.config.rewrite_enabled = !self.config.rewrite_enabled;
+        self.status_banner = if self.config.rewrite_enabled {
+            "全局改包 (Rewrite / Map Local) 已开启".into()
+        } else {
+            "全局改包已暂停（规则保留）".into()
+        };
+        self.recompile();
+    }
+
+    pub fn toggle_fake_ip(&mut self) {
+        self.config.dns.fake_ip_enabled = !self.config.dns.fake_ip_enabled;
+        self.status_banner = if self.config.dns.fake_ip_enabled {
+            "Fake-IP 已开启".into()
+        } else {
+            "Fake-IP 已关闭".into()
+        };
+        self.recompile();
+    }
+
+    pub fn toggle_bypass_cn_dns(&mut self) {
+        self.config.dns.bypass_cn_dns = !self.config.dns.bypass_cn_dns;
+        self.status_banner = format!(
+            "国内域名走本地 DNS: {}",
+            if self.config.dns.bypass_cn_dns {
+                "ON"
+            } else {
+                "OFF"
+            }
+        );
+        self.recompile();
+    }
+
+    pub fn set_dns_strategy(&mut self, strategy: DnsStrategy) {
+        self.config.dns.strategy = strategy;
+        self.status_banner = format!("DNS 解析策略: {}", strategy.label());
+        self.recompile();
+    }
+
+    pub fn toggle_quic_downgrade(&mut self) {
+        self.config.mitm.quic_downgrade = !self.config.mitm.quic_downgrade;
+        self.status_banner = format!(
+            "抓包应用 QUIC (UDP 443) 降级: {}",
+            if self.config.mitm.quic_downgrade {
+                "ON"
+            } else {
+                "OFF"
+            }
+        );
+        self.recompile();
+    }
+
+    pub fn toggle_mitm(&mut self) {
+        if self.mitm_handle.is_some() {
+            if let Some(handle) = self.mitm_handle.take() {
+                handle.stop();
+            }
+            if let Some(dns_h) = self.dns_capture_handle.take() {
+                dns_h.stop();
+            }
+            self.config.mitm.enabled = false;
+            self.pending_breakpoints.clear();
+            self.last_bp_count = 0;
+            self.status_banner = "全协议抓包引擎已停止".into();
+            self.recompile();
+            return;
+        }
+
+        let Some(ca) = self.ca.clone() else {
+            self.status_banner = format!(
+                "无法启动 MITM：CA 初始化失败 ({})",
+                self.ca_error.as_deref().unwrap_or("unknown")
+            );
+            return;
+        };
+
+        let bind_host = if self.config.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let bind_addr = format!("{}:{}", bind_host, self.config.mitm.listen_port)
+            .parse()
+            .unwrap();
+        let store = Arc::clone(&self.capture_store);
+        let rules = Arc::clone(&self.rewrite_rules);
+        let breakpoints = Arc::clone(&self.breakpoint_rules);
+        let breakpoint_hub = Arc::clone(&self.breakpoint_hub);
+
+        let egress_socks_addr = if self.config.proxy_enabled && self.singbox_path.is_some() {
+            Some(
+                format!("127.0.0.1:{}", self.config.mitm.egress_socks_port)
+                    .parse()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let res = self.tokio_rt.block_on(start_mitm_server(MitmServerConfig {
+            bind_addr,
+            ca,
+            store,
+            rules,
+            breakpoints,
+            breakpoint_hub,
+            egress_socks_addr,
+            route_config: Some(Arc::clone(&self.shared_route_config)),
+            events_tx: None,
+            log_hub: Some(Arc::clone(&self.log_hub)),
+            kv_path: Some(self.data_dir.join("js-kv-store.json")),
+        }));
+
+        match res {
+            Ok(handle) => {
+                let addr = handle.local_addr();
+                self.mitm_handle = Some(handle);
+                // Also launch the UDP DNS capture forwarder on `dns_capture_port`.
+                let dns_bind: SocketAddr =
+                    format!("{}:{}", bind_host, self.config.mitm.dns_capture_port)
+                        .parse()
+                        .unwrap();
+                let up_dns: SocketAddr = self
+                    .config
+                    .dns
+                    .local_dns
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| SocketAddr::new(ip, 53))
+                    .unwrap_or_else(|_| "223.5.5.5:53".parse().unwrap());
+                if let Ok(dh) = self.tokio_rt.block_on(start_dns_capture_server(
+                    dns_bind,
+                    up_dns,
+                    Arc::clone(&self.capture_store),
+                    Some(Arc::clone(&self.log_hub)),
+                )) {
+                    self.dns_capture_handle = Some(dh);
+                }
+                self.config.mitm.enabled = true;
+                self.status_banner = format!(
+                    "全协议抓包运行中: HTTP/SOCKS5 {} · DNS :{}",
+                    addr, self.config.mitm.dns_capture_port
+                );
+                self.recompile();
+            }
+            Err(err) => {
+                self.config.mitm.enabled = false;
+                self.status_banner = format!("启动抓包引擎失败: {}", err);
+            }
+        }
+    }
+
+    pub fn reset_to_clean_config(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mitm_handle.take() {
+            handle.stop();
+        }
+        if let Some(dns_h) = self.dns_capture_handle.take() {
+            dns_h.stop();
+        }
+        if let Some(ph) = self.ponte_handle.take() {
+            ph.stop();
+        }
+        if self.config.proxy_enabled {
+            self.toggle_proxy();
+        }
+        self.pending_breakpoints.clear();
+        self.last_bp_count = 0;
+        self.config = AppConfig::clean_default();
+        self.rule_eval_result = None;
+        self.selected_app_rule_id = None;
+        self.sync_ui_theme();
+        self.sync_config_inputs(cx);
+        self.status_banner = "已重置为纯净默认配置（无任何预设示例数据）".into();
+        self.log_hub.push("System", LogLevel::Info, "配置已重置为纯净默认状态");
+        self.recompile();
+    }
+
+    pub fn send_demo_capture_request(&mut self) {
+        if self.mitm_handle.is_none() {
+            self.toggle_mitm();
+            if self.mitm_handle.is_none() {
+                return;
+            }
+        }
+        let port = self.config.mitm.listen_port;
+        self.tokio_rt.spawn(async move {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                let req = "GET http://example.invalid/mock/config HTTP/1.1\r\nHost: example.invalid\r\nUser-Agent: NetPrism-SelfTest/1.0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(req.as_bytes()).await;
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+            }
+        });
+        self.status_banner = "已发送测试请求 -> /mock/config".into();
+    }
+
+    pub fn send_demo_breakpoint_request(&mut self) {
+        if let Some(bp) = self
+            .config
+            .breakpoint_rules
+            .iter_mut()
+            .find(|r| r.path_contains == "/mock/bp")
+        {
+            bp.enabled = true;
+        }
+        self.recompile();
+        if self.mitm_handle.is_none() {
+            self.toggle_mitm();
+            if self.mitm_handle.is_none() {
+                return;
+            }
+        }
+        let port = self.config.mitm.listen_port;
+        self.capture_sub_tab = CaptureSubTab::Breakpoints;
+        self.tokio_rt.spawn(async move {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                let req = "GET http://example.invalid/mock/bp HTTP/1.1\r\nHost: example.invalid\r\nUser-Agent: NetPrism-BreakpointTest/1.0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(req.as_bytes()).await;
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+            }
+        });
+        self.status_banner = "已触发断点测试请求 -> /mock/bp（请在下方处理）".into();
+    }
+
+    pub fn resolve_breakpoint(&mut self, id: u64, action: BreakpointAction) {
+        let ok = self.breakpoint_hub.resolve(id, action);
+        if ok {
+            self.pending_breakpoints = self.breakpoint_hub.list_pending();
+            self.last_bp_count = self.pending_breakpoints.len();
+            self.status_banner = format!("断点请求 #{} 已处理", id);
+        }
+    }
+
+    pub fn add_breakpoint_rule(&mut self, cx: &mut Context<Self>) -> bool {
+        let host = self.bp_host_input.read(cx).value().trim().to_string();
+        let path = self.bp_path_input.read(cx).value().trim().to_string();
+        if host.is_empty() && path.is_empty() {
+            self.status_banner = "请至少填写断点 Host 或 Path".into();
+            return false;
+        }
+        let phase_tag = if self.new_bp_response { "Resp" } else { "Req" };
+        let name = format!("{} 断点 {}{}", phase_tag, host, path);
+        self.config.breakpoint_rules.insert(
+            0,
+            BreakpointRule {
+                id: Uuid::new_v4().to_string(),
+                name,
+                enabled: true,
+                host_contains: host,
+                path_contains: path,
+                break_request: !self.new_bp_response,
+                break_response: self.new_bp_response,
+            },
+        );
+        self.bp_host_input.update(cx, |tf, cx| tf.clear(cx));
+        self.bp_path_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = "已添加断点规则".into();
+        self.recompile();
+        true
+    }
+
+    pub fn toggle_breakpoint_rule(&mut self, id: &str) {
+        if let Some(r) = self.config.breakpoint_rules.iter_mut().find(|r| r.id == id) {
+            r.enabled = !r.enabled;
+        }
+        self.recompile();
+    }
+
+    pub fn delete_breakpoint_rule(&mut self, id: &str) {
+        self.config.breakpoint_rules.retain(|r| r.id != id);
+        self.recompile();
+    }
+
+    pub fn replay_selected_capture(&mut self) {
+        let entries = self.captured_entries();
+        let selected = self
+            .selected_capture_id
+            .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
+            .or_else(|| entries.first().cloned());
+        let Some(ex) = selected else {
+            self.status_banner = "没有可重放的抓包记录".into();
+            return;
+        };
+        if self.mitm_handle.is_none() {
+            self.toggle_mitm();
+            if self.mitm_handle.is_none() {
+                return;
+            }
+        }
+        let addr: SocketAddr = format!("127.0.0.1:{}", self.config.mitm.listen_port)
+            .parse()
+            .unwrap();
+        self.tokio_rt.spawn(async move {
+            let _ = replay_exchange(addr, &ex).await;
+        });
+        self.status_banner = "已重放选中请求".into();
+    }
+
+    pub fn copy_selected_curl(&mut self, cx: &mut Context<Self>) {
+        let entries = self.captured_entries();
+        let selected = self
+            .selected_capture_id
+            .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
+            .or_else(|| entries.first().cloned());
+        let Some(ex) = selected else {
+            self.status_banner = "没有可导出的抓包记录".into();
+            return;
+        };
+        let curl = format_curl(&ex);
+        cx.write_to_clipboard(ClipboardItem::new_string(curl));
+        self.status_banner = "已复制 cURL 命令到剪贴板".into();
+    }
+
+    // ---- Policy Groups & Nodes ----
+
+    pub fn select_group_member(&mut self, group_id: &str, member: &str) {
+        let mut group_tag = None;
+        if let Some(group) = self.config.policy_groups.iter_mut().find(|g| g.id == group_id) {
+            group.selected = member.to_string();
+            group_tag = Some(group.tag.clone());
+            self.status_banner = format!("策略组 [{}] 已切换为 {}", group.tag, member);
+        }
+        if self.config.proxy_enabled {
+            if let Some(tag) = group_tag {
+                let m = member.to_string();
+                self.tokio_rt.spawn(async move {
+                    let _ = select_proxy_group_member(CLASH_CONTROLLER_ADDR, &tag, &m).await;
+                });
+            }
+        }
+        self.recompile();
+    }
+
+    pub fn set_default_outbound(&mut self, tag: &str) {
+        self.config.default_outbound = tag.to_string();
+        self.status_banner = format!("默认出站已设为: {}", tag);
+        self.recompile();
+    }
+
+    pub fn delete_node(&mut self, node_id: &str) {
+        let Some(removed_tag) = self.config.nodes.iter().find(|n| n.id == node_id).map(|n| {
+            if matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+                None
+            } else {
+                Some(n.tag.clone())
+            }
+        }) else {
+            return;
+        };
+        let Some(tag) = removed_tag else {
+            self.status_banner = "内置 DIRECT / BLOCK 出口不可删除".into();
+            return;
+        };
+        self.config.nodes.retain(|n| n.id != node_id);
+        for grp in &mut self.config.policy_groups {
+            grp.members.retain(|m| m != &tag);
+            if grp.members.is_empty() {
+                grp.members.push("DIRECT".into());
+            }
+            if grp.selected == tag {
+                grp.selected = grp.members[0].clone();
+            }
+        }
+        if self.config.default_outbound == tag {
+            self.config.default_outbound = if self
+                .config
+                .policy_groups
+                .iter()
+                .any(|g| g.tag == "Proxy")
+            {
+                "Proxy".into()
+            } else {
+                "DIRECT".into()
+            };
+        }
+        let fallback = self.config.default_outbound.clone();
+        for ar in &mut self.config.app_rules {
+            if ar.target_outbound == tag {
+                ar.target_outbound = fallback.clone();
+            }
+        }
+        for rr in &mut self.config.route_rules {
+            if rr.target_outbound == tag {
+                rr.target_outbound = fallback.clone();
+            }
+        }
+        self.status_banner = format!("已删除节点 {} 并同步清理引用", tag);
+        self.recompile();
+    }
+
+    pub fn refresh_subscription(&mut self, sub_id: &str) {
+        if self.fetching_sub {
+            self.status_banner = "正在拉取其他订阅，请稍候...".into();
+            return;
+        }
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id) else {
+            return;
+        };
+        let url_clone = sub.url.clone();
+        self.fetching_sub = true;
+        self.status_banner = format!("正在更新订阅: {}...", sub.name);
+        let slot = Arc::clone(&self.sub_fetch_result);
+        self.tokio_rt.spawn(async move {
+            let fetched = fetch_url_text(&url_clone).await.map_err(|e| e.to_string());
+            if let Ok(mut guard) = slot.write() {
+                *guard = Some((url_clone, fetched));
+            }
+        });
+    }
+
+    pub fn delete_subscription(&mut self, sub_id: &str) {
+        self.config.subscriptions.retain(|s| s.id != sub_id);
+        self.status_banner = "已移除订阅记录".into();
+        self.recompile();
+    }
+
+    pub fn run_latency_test(&mut self) {
+        if self.testing_latency {
+            return;
+        }
+        self.testing_latency = true;
+        self.status_banner = "正在并发探测节点 TCP 延迟...".into();
+
+        let targets: Vec<(String, String, u16, ProxyProtocol)> = self
+            .config
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.server.clone(), n.port, n.protocol))
+            .collect();
+        let results = Arc::clone(&self.latency_results);
+
+        self.tokio_rt.spawn(async move {
+            let mut handles = Vec::new();
+            for (id, host, port, proto) in targets {
+                let res_ref = Arc::clone(&results);
+                handles.push(tokio::spawn(async move {
+                    let lat = match proto {
+                        ProxyProtocol::Direct => Some(1),
+                        ProxyProtocol::Block => None,
+                        _ if host.is_empty() || port == 0 => None,
+                        _ => {
+                            let start = Instant::now();
+                            match tokio::time::timeout(
+                                Duration::from_millis(2200),
+                                TcpStream::connect((host.as_str(), port)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => Some(start.elapsed().as_millis().max(1) as u32),
+                                _ => None,
+                            }
+                        }
+                    };
+                    if let Ok(mut map) = res_ref.write() {
+                        map.insert(id, lat);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+    }
+
+    pub fn import_subscription_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.sub_url_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.import_sample_subscription();
+            return;
+        }
+
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            if self.fetching_sub {
+                return;
+            }
+            self.fetching_sub = true;
+            self.status_banner = "正在拉取远程订阅...".into();
+            let slot = Arc::clone(&self.sub_fetch_result);
+            let url_clone = raw.clone();
+            self.tokio_rt.spawn(async move {
+                let fetched = fetch_url_text(&url_clone).await.map_err(|e| e.to_string());
+                if let Ok(mut guard) = slot.write() {
+                    *guard = Some((url_clone, fetched));
+                }
+            });
+            return;
+        }
+
+        self.merge_subscription_payload(&raw, None);
+        self.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+    }
+
+    fn merge_subscription_payload(&mut self, payload: &str, source_url: Option<String>) {
+        match parse_subscription(payload) {
+            Ok(new_nodes) if !new_nodes.is_empty() => {
+                let mut added = 0;
+                for node in new_nodes {
+                    if !self.config.nodes.iter().any(|n| n.tag == node.tag) {
+                        if let Some(grp) = self
+                            .config
+                            .policy_groups
+                            .iter_mut()
+                            .find(|g| g.tag == "Proxy")
+                        {
+                            if !grp.members.contains(&node.tag) {
+                                grp.members.push(node.tag.clone());
+                            }
+                        }
+                        self.config.nodes.push(node);
+                        added += 1;
+                    }
+                }
+                if let Some(url) = source_url {
+                    let now_ts = chrono::Local::now().format("%H:%M:%S").to_string();
+                    if let Some(existing) =
+                        self.config.subscriptions.iter_mut().find(|s| s.url == url)
+                    {
+                        existing.last_updated = now_ts;
+                        existing.node_count = existing.node_count.saturating_add(added);
+                    } else {
+                        self.config.subscriptions.push(SubscriptionSource {
+                            id: Uuid::new_v4().to_string(),
+                            name: Url::parse(&url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string))
+                                .unwrap_or_else(|| "远程订阅".into()),
+                            url,
+                            last_updated: now_ts,
+                            node_count: added,
+                        });
+                    }
+                }
+                self.status_banner = format!("订阅解析成功，新增 {} 个节点", added);
+                self.recompile();
+            }
+            Ok(_) => {
+                self.status_banner = "未解析到有效节点".into();
+            }
+            Err(err) => {
+                self.status_banner = format!("订阅解析失败: {}", err);
+            }
+        }
+    }
+
+    pub fn import_sample_subscription(&mut self) {
+        let sample = r#"
+[Proxy]
+KR-Game-SS = ss, kr-game.example.net, 8388, encrypt-method=aes-256-gcm, password=demo-password, udp-relay=true
+HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=hk-edge.example.net
+"#;
+        self.merge_subscription_payload(sample, None);
+    }
+
+    // ---- Apps & Games Routing ----
+
+    pub fn refresh_running_apps(&mut self) {
+        self.running_apps = list_running_apps().into_iter().take(60).collect();
+        let cache_dir = self.data_dir.join("icon-cache");
+        for ra in self.running_apps.iter().take(36) {
+            if !self.app_icon_cache.contains_key(&ra.app_bundle_or_dir) {
+                if let Some(png) = extract_app_icon_png(&ra.app_bundle_or_dir, &cache_dir) {
+                    self.app_icon_cache.insert(ra.app_bundle_or_dir.clone(), png);
+                }
+            }
+        }
+        self.status_banner = format!("已刷新本机进程，发现 {} 个应用", self.running_apps.len());
+    }
+
+    pub fn bind_running_app_by_path(&mut self, app: &RunningApp) {
+        let matcher = if app.app_bundle_or_dir.ends_with(".app") {
+            AppMatcher::DirectoryPrefix(app.app_bundle_or_dir.clone())
+        } else {
+            AppMatcher::ProcessName(app.name.clone())
+        };
+        if self.config.app_rules.iter().any(|r| r.matcher == matcher) {
+            self.status_banner = format!("{} 已在分流规则中", app.display_name);
+            return;
+        }
+        let target = self
+            .config
+            .outbound_tags()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "DIRECT".into());
+        let id = Uuid::new_v4().to_string();
+        self.config.app_rules.push(AppRule {
+            id: id.clone(),
+            display_name: app.display_name.clone(),
+            matcher,
+            extra_matchers: Vec::new(),
+            target_outbound: target,
+            mitm_enabled: false,
+            enabled: true,
+        });
+        self.selected_app_rule_id = Some(id);
+        self.status_banner = format!("已绑定应用分流: {}", app.display_name);
+        self.recompile();
+    }
+
+    pub fn attach_extra_matcher_to_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self
+            .app_extra_matcher_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.status_banner = "请输入要附加的子进程名或目录路径".into();
+            return false;
+        }
+        let target_id = self
+            .selected_app_rule_id
+            .clone()
+            .or_else(|| self.config.app_rules.first().map(|r| r.id.clone()));
+        let Some(tid) = target_id else {
+            self.status_banner = "请先创建一个应用分流卡片".into();
+            return false;
+        };
+        let matcher = if raw.contains('/') || raw.contains('\\') {
+            AppMatcher::DirectoryPrefix(raw.clone())
+        } else {
+            AppMatcher::ProcessName(raw.clone())
+        };
+        if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == tid) {
+            if !rule.extra_matchers.contains(&matcher) {
+                rule.extra_matchers.push(matcher);
+                self.status_banner = format!("已将 {} 合并至 [{}]", raw, rule.display_name);
+            }
+        }
+        self.app_extra_matcher_input.update(cx, |tf, cx| tf.clear(cx));
+        self.recompile();
+        true
+    }
+
+    pub fn toggle_app_rule_enabled(&mut self, rule_id: &str) {
+        if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
+            rule.enabled = !rule.enabled;
+        }
+        self.recompile();
+    }
+
+    pub fn toggle_rule_mitm(&mut self, rule_id: &str) {
+        if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
+            rule.mitm_enabled = !rule.mitm_enabled;
+            self.status_banner = format!(
+                "{} 抓包已{}",
+                rule.display_name,
+                if rule.mitm_enabled { "开启" } else { "关闭" }
+            );
+        }
+        self.recompile();
+    }
+
+    pub fn delete_app_rule(&mut self, rule_id: &str) {
+        self.config.app_rules.retain(|r| r.id != rule_id);
+        if self.selected_app_rule_id.as_deref() == Some(rule_id) {
+            self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
+        }
+        self.status_banner = "已移除应用规则".into();
+        self.recompile();
+    }
+
+    // ---- Domain / IP / Geo Rules & Surge Evaluator ----
+
+    pub fn run_rule_test(&mut self, cx: &Context<Self>) {
+        let q = self.rule_test_input.read(cx).value().trim().to_string();
+        if q.is_empty() {
+            self.rule_eval_result = None;
+            return;
+        }
+        let res = evaluate_route(&self.config, &q);
+        self.status_banner = format!("测试 [{}] → 命中 {} ({})", q, res.matched_kind, res.outbound);
+        self.rule_eval_result = Some(res);
+    }
+
+    pub fn add_route_rule(&mut self, cx: &mut Context<Self>) -> bool {
+        let pattern = self.rule_pattern_input.read(cx).value().trim().to_string();
+        if pattern.is_empty() {
+            self.status_banner = "请输入域名、IP 网段、端口号或 Geo 标签".into();
+            return false;
+        }
+        let rule = RouteRule {
+            id: Uuid::new_v4().to_string(),
+            kind: self.new_rule_kind,
+            pattern: pattern.clone(),
+            target_outbound: self.new_rule_target.clone(),
+            note: "用户自定义规则".into(),
+            enabled: true,
+        };
+        self.config.route_rules.insert(0, rule);
+        self.rule_pattern_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!(
+            "已添加规则: {} {} → {}",
+            self.new_rule_kind.badge(),
+            pattern,
+            self.new_rule_target
+        );
+        self.recompile();
+        true
+    }
+
+    pub fn add_preset_rule(&mut self, kind: RuleKind, pattern: &str, outbound: &str, note: &str) {
+        let p_lower = pattern.trim().to_ascii_lowercase();
+        if let Some(existing) = self
+            .config
+            .route_rules
+            .iter_mut()
+            .find(|r| r.kind == kind && r.pattern.trim().to_ascii_lowercase() == p_lower)
+        {
+            existing.enabled = true;
+            existing.target_outbound = outbound.to_string();
+            self.status_banner = format!(
+                "已启用并更新内置规则: {} {} → {}",
+                kind.badge(),
+                pattern,
+                outbound
+            );
+        } else {
+            self.config.route_rules.insert(
+                0,
+                RouteRule {
+                    id: Uuid::new_v4().to_string(),
+                    kind,
+                    pattern: pattern.to_string(),
+                    target_outbound: outbound.to_string(),
+                    note: note.to_string(),
+                    enabled: true,
+                },
+            );
+            self.status_banner = format!(
+                "已添加常用规则: {} {} → {}",
+                kind.badge(),
+                pattern,
+                outbound
+            );
+        }
+        self.recompile();
+    }
+
+    pub fn import_all_builtin_rules(&mut self) {
+        let builtins = AppConfig::builtin_practical_rules();
+        let mut added = 0;
+        for br in builtins.into_iter().rev() {
+            let exists = self.config.route_rules.iter().any(|r| {
+                r.kind == br.kind
+                    && r.pattern.trim().eq_ignore_ascii_case(br.pattern.trim())
+            });
+            if !exists {
+                self.config.route_rules.insert(0, br);
+                added += 1;
+            }
+        }
+        self.status_banner = if added > 0 {
+            format!("已一键补齐 {} 条内置常用规则（Google / YouTube / AI / GitHub / SSH 等）", added)
+        } else {
+            "所有内置常用规则均已存在".into()
+        };
+        self.recompile();
+    }
+
+    pub fn toggle_route_rule(&mut self, id: &str) {
+        if let Some(rr) = self.config.route_rules.iter_mut().find(|r| r.id == id) {
+            rr.enabled = !rr.enabled;
+        }
+        self.recompile();
+    }
+
+    pub fn move_route_rule(&mut self, id: &str, delta: isize) {
+        if let Some(idx) = self.config.route_rules.iter().position(|r| r.id == id) {
+            let next = idx as isize + delta;
+            if next >= 0 && (next as usize) < self.config.route_rules.len() {
+                self.config.route_rules.swap(idx, next as usize);
+                self.recompile();
+            }
+        }
+    }
+
+    pub fn delete_route_rule(&mut self, id: &str) {
+        self.config.route_rules.retain(|r| r.id != id);
+        self.status_banner = "已删除分流规则".into();
+        self.recompile();
+    }
+
+    // ---- DNS & Custom Hosts ----
+
+    pub fn save_dns_fields(&mut self, cx: &Context<Self>) {
+        let local = self.dns_local_input.read(cx).value().trim().to_string();
+        let remote = self.dns_remote_input.read(cx).value().trim().to_string();
+        let fallback = self.dns_fallback_input.read(cx).value().trim().to_string();
+        let fakeip = self
+            .dns_fakeip_range_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !local.is_empty() {
+            self.config.dns.local_dns = local;
+        }
+        if !remote.is_empty() {
+            self.config.dns.remote_dns = remote;
+        }
+        if !fallback.is_empty() {
+            self.config.dns.fallback_dns = fallback;
+        }
+        if !fakeip.is_empty() {
+            self.config.dns.fake_ip_inet4_range = fakeip;
+        }
+        self.status_banner = "DNS 配置已保存并重新编译".into();
+        self.recompile();
+    }
+
+    pub fn add_host_entry(&mut self, cx: &mut Context<Self>) {
+        let domain = self.host_domain_input.read(cx).value().trim().to_string();
+        let ip = self.host_ip_input.read(cx).value().trim().to_string();
+        if domain.is_empty() || ip.is_empty() {
+            self.status_banner = "请同时填写域名与目标 IP".into();
+            return;
+        }
+        self.config.dns.hosts.push(HostEntry {
+            id: Uuid::new_v4().to_string(),
+            domain: domain.clone(),
+            ip: ip.clone(),
+            enabled: true,
+        });
+        self.host_domain_input.update(cx, |tf, cx| tf.clear(cx));
+        self.host_ip_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!("已添加 Host 映射: {} → {}", domain, ip);
+        self.recompile();
+    }
+
+    pub fn toggle_host_entry(&mut self, id: &str) {
+        if let Some(h) = self.config.dns.hosts.iter_mut().find(|h| h.id == id) {
+            h.enabled = !h.enabled;
+        }
+        self.recompile();
+    }
+
+    pub fn delete_host_entry(&mut self, id: &str) {
+        self.config.dns.hosts.retain(|h| h.id != id);
+        self.recompile();
+    }
+
+    // ---- Rewrite ----
+
+    pub fn add_rewrite_rule(&mut self, cx: &mut Context<Self>) -> bool {
+        let name = self.rw_name_input.read(cx).value().trim().to_string();
+        let host = self.rw_host_input.read(cx).value().trim().to_string();
+        let path = self.rw_path_input.read(cx).value().trim().to_string();
+        let body = self.rw_body_input.read(cx).value().trim().to_string();
+        let map_remote = self.rw_map_remote_input.read(cx).value().trim().to_string();
+        let rep_from = self.rw_replace_from_input.read(cx).value().trim().to_string();
+        let rep_to = self.rw_replace_to_input.read(cx).value().to_string();
+        let script = self.rw_script_input.read(cx).value().trim().to_string();
+
+        if name.is_empty() && path.is_empty() && host.is_empty() && script.is_empty() {
+            self.status_banner = "请至少填写规则名称、匹配条件或脚本".into();
+            return false;
+        }
+
+        let rule_name = if name.is_empty() {
+            format!("规则 {}", if !path.is_empty() { &path } else { &host })
+        } else {
+            name
+        };
+
+        let is_map_local = !body.is_empty();
+        let is_map_remote = !map_remote.is_empty();
+        let is_body_replace = !rep_from.is_empty();
+        let has_script = !script.is_empty();
+        self.config.rewrite_rules.insert(
+            0,
+            RewriteRule {
+                id: Uuid::new_v4().to_string(),
+                name: rule_name.clone(),
+                enabled: true,
+                host_contains: host,
+                path_contains: path,
+                add_request_headers: if is_map_local || is_map_remote || is_body_replace || has_script {
+                    Vec::new()
+                } else {
+                    vec![("X-NetPrism-Rewrite".into(), "1".into())]
+                },
+                add_response_headers: vec![("X-Intercepted-By".into(), "NetPrism".into())],
+                map_local_status: is_map_local.then_some(200),
+                map_local_body: is_map_local.then_some(body),
+                map_local_content_type: is_map_local.then_some("application/json".into()),
+                map_remote_url: is_map_remote.then_some(map_remote),
+                body_replace_from: is_body_replace.then_some(rep_from),
+                body_replace_to: is_body_replace.then_some(rep_to),
+                script: has_script.then_some(script),
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                reject: false,
+            },
+        );
+
+        self.rw_name_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_host_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_path_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_body_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_map_remote_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_replace_from_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!("已添加改包规则: {}", rule_name);
+        self.recompile();
+        true
+    }
+
+    pub fn toggle_rewrite_rule(&mut self, rule_id: &str) {
+        if let Some(rule) = self
+            .config
+            .rewrite_rules
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+        {
+            rule.enabled = !rule.enabled;
+            self.status_banner = format!(
+                "改包规则 [{}] 已{}",
+                rule.name,
+                if rule.enabled { "启用" } else { "停用" }
+            );
+        }
+        self.recompile();
+    }
+
+    pub fn delete_rewrite_rule(&mut self, rule_id: &str) {
+        self.config.rewrite_rules.retain(|r| r.id != rule_id);
+        self.status_banner = "已删除改包规则".into();
+        self.recompile();
+    }
+
+    pub fn clear_captures(&mut self) {
+        if let Ok(mut store) = self.capture_store.write() {
+            store.clear();
+        }
+        self.selected_capture_id = None;
+        self.last_capture_len = 0;
+        self.last_mitm_bytes = 0;
+        self.last_mirrored_capture_id = 0;
+        self.status_banner = "已清空抓包缓冲区".into();
+    }
+
+    pub fn packet_entries(&self) -> Vec<PacketRecord> {
+        self.packet_store
+            .read()
+            .map(|s| s.entries())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_packets(&mut self) {
+        if let Ok(mut ps) = self.packet_store.write() {
+            ps.clear();
+        }
+        self.selected_packet_id = None;
+        self.status_banner = "已清空实时数据包列表".into();
+    }
+
+    pub fn toggle_wireshark_pause(&mut self) {
+        self.wireshark_paused = !self.wireshark_paused;
+        self.status_banner = if self.wireshark_paused {
+            "实时抓包视图已暂停（后台缓冲区保留当前数据）".into()
+        } else {
+            "已恢复实时抓包".into()
+        };
+    }
+
+    pub fn set_wireshark_quick_filter(&mut self, expr: &str, cx: &mut Context<Self>) {
+        let val = expr.to_string();
+        self.wireshark_filter_input
+            .update(cx, |tf, cx| tf.set_value(val, cx));
+    }
+
+    pub fn export_packets_pcap(&mut self, cx: &mut Context<Self>) {
+        let bytes = self
+            .packet_store
+            .read()
+            .map(|s| s.export_pcap())
+            .unwrap_or_default();
+        if bytes.len() <= 24 {
+            self.status_banner = "当前没有可导出的 .pcap 数据包".into();
+            return;
+        }
+        let dir = self.data_dir.join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let path = dir.join(format!("netprism-{}.pcap", ts));
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => {
+                let pstr = path.display().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(pstr.clone()));
+                self.log_hub.push(
+                    "System",
+                    LogLevel::Info,
+                    format!("已导出 Wireshark .pcap 文件: {} ({} B)", pstr, bytes.len()),
+                );
+                self.status_banner = format!("已导出 .pcap（可直接用 Wireshark 打开），路径已复制: {}", pstr);
+            }
+            Err(e) => {
+                self.status_banner = format!("导出 .pcap 失败: {}", e);
+            }
+        }
+    }
+
+    pub fn captured_entries(&self) -> Vec<CapturedExchange> {
+        self.capture_store
+            .read()
+            .map(|s| s.entries())
+            .unwrap_or_default()
+    }
+
+    pub fn ca_cert_preview(&self) -> String {
+        if let Some(ca) = &self.ca {
+            ca_install_command_preview(ca.cert_path())
+        } else {
+            "CA 证书尚未生成".into()
+        }
+    }
+
+    pub fn copy_ca_command(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.ca_cert_preview();
+        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+        self.status_banner = "CA 证书信任命令已复制到剪贴板".into();
+    }
+}
+
+impl Drop for NetPrismApp {
+    fn drop(&mut self) {
+        if let Some(handle) = self.mitm_handle.take() {
+            handle.stop();
+        }
+        if let Some(dns_h) = self.dns_capture_handle.take() {
+            dns_h.stop();
+        }
+        if let Some(ph) = self.ponte_handle.take() {
+            ph.stop();
+        }
+        for fwd in self.port_forward_mgr.list() {
+            self.port_forward_mgr.stop_forward(&fwd.id);
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            let sup = Arc::clone(&self.supervisor);
+            self.tokio_rt.block_on(async move {
+                sup.lock().await.stop().await;
+            });
+        }
+        if self.system_proxy_applied {
+            let _ = apply_system_proxy("127.0.0.1", self.config.mixed_port, false);
+        }
+    }
+}
+
+#[allow(deprecated)]
+async fn fetch_url_text(raw_url: &str) -> Result<String> {
+    let url = Url::parse(raw_url).context("无效的订阅 URL")?;
+    let scheme = url.scheme();
+    let host = url.host_str().context("URL 缺少主机名")?.to_string();
+    let port = url
+        .port()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let path_q = if let Some(q) = url.query() {
+        format!("{}?{}", url.path(), q)
+    } else {
+        url.path().to_string()
+    };
+    let path_q = if path_q.is_empty() {
+        "/".into()
+    } else {
+        path_q
+    };
+
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(8),
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .context("连接订阅服务器超时")??;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(&path_q)
+        .header("host", &host)
+        .header("user-agent", "NetPrism/0.1 (Surge/Clash/sing-box)")
+        .header("connection", "close")
+        .body(empty_full())?;
+
+    let resp = match scheme {
+        "https" => {
+            netprism_mitm::ca::ensure_crypto_provider();
+            let mut roots = RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            let client_cfg = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(client_cfg));
+            let sni = ServerName::try_from(host.clone()).context("无效 TLS 域名")?;
+            let tls_stream = connector.connect(sni, tcp).await?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await?
+        }
+        "http" => {
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await?
+        }
+        other => bail!("不支持的协议: {}", other),
+    };
+
+    if !resp.status().is_success() {
+        bail!("HTTP {}", resp.status());
+    }
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok(String::from_utf8_lossy(&body).to_string())
+}
+
+fn resolve_wp_path(wallpapers_dir: &Option<PathBuf>, config: &AppConfig) -> Option<PathBuf> {
+    match config.ui.wallpaper_preset.as_str() {
+        "none" => None,
+        "custom" => config
+            .ui
+            .custom_wallpaper_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists()),
+        "comic-pop" => wallpapers_dir
+            .as_ref()
+            .map(|d| d.join("comic-pop.png"))
+            .filter(|p| p.exists()),
+        "sakura-anime" => wallpapers_dir
+            .as_ref()
+            .map(|d| d.join("sakura-anime.png"))
+            .filter(|p| p.exists()),
+        "cyber-neon" => wallpapers_dir
+            .as_ref()
+            .map(|d| d.join("cyber-neon.png"))
+            .filter(|p| p.exists()),
+        _ => None,
+    }
+}

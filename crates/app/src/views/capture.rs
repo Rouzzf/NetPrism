@@ -1,0 +1,2780 @@
+use crate::components::{
+    button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
+    toggle_switch,
+};
+use crate::icons::{IconKind, icon};
+use crate::state::{
+    ActiveModal, CaptureBodyMode, CaptureInspectorTab, CaptureProtocolFilter, CaptureSortColumn,
+    CaptureSubTab, ContextMenuTarget, NetPrismApp,
+};
+use crate::theme;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
+};
+use netprism_mitm::{
+    BreakpointAction, BreakpointPhase, CaptureProtocol, PacketRecord, WsDirection,
+    compute_line_diff, matches_display_filter,
+};
+
+pub fn render_capture(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let mitm_on = app.mitm_handle.is_some();
+    let sub_tab = app.capture_sub_tab;
+    let bp_count = app.pending_breakpoints.len();
+    let pkt_count = app.packet_store.read().map(|s| s.len()).unwrap_or(0);
+    let sniffer_on = app.utun_sniffer_active;
+    let proxy_on = app.config.proxy_enabled;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Toolbar
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .p(px(3.0))
+                                .rounded_lg()
+                                .bg(theme::bg_segmented_track())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(seg_btn(
+                                    "cap-sub-packets",
+                                    format!("实时数据包 ({})", pkt_count),
+                                    sub_tab == CaptureSubTab::Packets,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_sub_tab = CaptureSubTab::Packets;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(seg_btn(
+                                    "cap-sub-flows",
+                                    "应用层会话",
+                                    sub_tab == CaptureSubTab::Flows,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_sub_tab = CaptureSubTab::Flows;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(seg_btn(
+                                    "cap-sub-repeater",
+                                    "Repeater",
+                                    sub_tab == CaptureSubTab::Repeater,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_sub_tab = CaptureSubTab::Repeater;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(seg_btn(
+                                    "cap-sub-bp",
+                                    if bp_count > 0 {
+                                        format!("断点拦截 ({} 暂停)", bp_count)
+                                    } else {
+                                        "断点拦截".into()
+                                    },
+                                    sub_tab == CaptureSubTab::Breakpoints,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_sub_tab = CaptureSubTab::Breakpoints;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(seg_btn(
+                                    "cap-sub-rw",
+                                    format!("改包与弱网 ({})", app.config.rewrite_rules.len()),
+                                    sub_tab == CaptureSubTab::Rewrites,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.capture_sub_tab = CaptureSubTab::Rewrites;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(if sniffer_on {
+                            pill_badge(
+                                format!(
+                                    "TUN 内核抓包 ({}) · {} 包",
+                                    if app.utun_sniffer_iface.is_empty() {
+                                        "utun"
+                                    } else {
+                                        &app.utun_sniffer_iface
+                                    },
+                                    pkt_count
+                                ),
+                                theme::sys_green(),
+                                theme::tint_green(),
+                            )
+                        } else if proxy_on || mitm_on {
+                            pill_badge(
+                                format!(
+                                    "代理流抓包{} · {} 包",
+                                    if mitm_on {
+                                        format!(" + MITM :{}", app.config.mitm.listen_port)
+                                    } else {
+                                        String::new()
+                                    },
+                                    pkt_count
+                                ),
+                                theme::sys_blue(),
+                                theme::tint_blue(),
+                            )
+                        } else {
+                            pill_badge(
+                                "等待开启代理或抓包".into(),
+                                theme::text_tertiary(),
+                                theme::bg_pill(),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(button_primary(
+                            "btn-cap-mitm-toggle",
+                            if mitm_on { "停止抓包" } else { "启动抓包" },
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_mitm();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-cap-pcap",
+                            "导出 .pcap",
+                            cx.listener(|this, _, _, cx| {
+                                this.export_packets_pcap(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-cap-har",
+                            "导出 HAR",
+                            cx.listener(|this, _, _, cx| {
+                                this.export_captures_har(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-cap-clear",
+                            "清空",
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_packets();
+                                this.clear_captures();
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .child(match sub_tab {
+            CaptureSubTab::Packets => render_packets_wireshark_pane(app, cx).into_any_element(),
+            CaptureSubTab::Flows => render_flows_pane(app, cx).into_any_element(),
+            CaptureSubTab::Repeater => render_repeater_pane(app, cx).into_any_element(),
+            CaptureSubTab::Breakpoints => render_breakpoints_pane(app, cx).into_any_element(),
+            CaptureSubTab::Rewrites => render_rewrites_pane(app, cx).into_any_element(),
+        })
+}
+
+fn render_packets_wireshark_pane(
+    app: &NetPrismApp,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let filter_expr = app.wireshark_filter_input.read(cx).value().to_string();
+    let all_packets = app.packet_entries();
+    let total_count = all_packets.len();
+    let filtered: Vec<PacketRecord> = all_packets
+        .into_iter()
+        .filter(|p| matches_display_filter(p, &filter_expr))
+        .take(500)
+        .collect();
+    let matched_count = filtered.len();
+
+    let selected = app
+        .selected_packet_id
+        .and_then(|id| filtered.iter().find(|p| p.id == id).cloned())
+        .or_else(|| filtered.first().cloned());
+
+    let paused = app.wireshark_paused;
+    let cur_filter_norm = filter_expr.trim().to_ascii_lowercase();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Wireshark Display Filter Bar
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.wireshark_filter_input.clone()))
+                        .child(if let Some(sel) = selected.clone() {
+                            let sid = sel.id;
+                            let showing = app.follow_stream_packet_id == Some(sid);
+                            button_subtle(
+                                "btn-ws-follow-stream",
+                                if showing { "关闭追踪" } else { "Follow Stream" },
+                                cx.listener(move |this, _, _, cx| {
+                                    this.follow_stream_packet_id =
+                                        if this.follow_stream_packet_id == Some(sid) {
+                                            None
+                                        } else {
+                                            Some(sid)
+                                        };
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
+                        .child(button_subtle(
+                            "btn-ws-pause",
+                            if paused { "继续抓包" } else { "暂停视图" },
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_wireshark_pause();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_badge(
+                            format!("{}/{} 显示", matched_count, total_count),
+                            if paused {
+                                theme::sys_amber()
+                            } else {
+                                theme::text_secondary()
+                            },
+                            if paused {
+                                theme::tint_amber()
+                            } else {
+                                theme::bg_pill()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(ws_filter_chip("wsf-all", "全部", "", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-tcp", "TCP", "tcp", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-udp", "UDP", "udp", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-tls", "TLS / HTTPS", "tls", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-dns", "DNS", "dns", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-quic", "QUIC", "quic", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-http", "HTTP", "http", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-err", "错误 / RST", "error", &cur_filter_norm, cx)),
+                ),
+        )
+        // Pane 1: Wireshark Packet List Table
+        .child(
+            div()
+                .w_full()
+                .h(px(320.0))
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                // Header
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .bg(theme::bg_topbar())
+                        .border_b_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_secondary())
+                        .child(div().w(px(46.0)).flex_shrink_0().child("No."))
+                        .child(div().w(px(80.0)).flex_shrink_0().child("时间"))
+                        .child(div().w(px(124.0)).flex_shrink_0().child("应用 (App)"))
+                        .child(div().w(px(138.0)).flex_shrink_0().child("源地址 (Src)"))
+                        .child(div().w(px(210.0)).flex_shrink_0().child("目标域名 / IP (Dst)"))
+                        .child(div().w(px(58.0)).flex_shrink_0().child("协议"))
+                        .child(div().w(px(62.0)).flex_shrink_0().child("长度"))
+                        .child(div().flex_1().child("出站链路 / 摘要 (Info)")),
+                )
+                .child(if filtered.is_empty() {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child(if total_count == 0 {
+                                    "尚未捕获到数据包"
+                                } else {
+                                    "当前显示过滤器无匹配数据包"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child(if total_count == 0 {
+                                    "开启左上角「代理总开关」(虚拟网卡 TUN) 或点击右上角「启动抓包」，即可实时查看所有应用的 IP、域名、协议分层与原始字节。安装 root Helper 后将自动启用 utun 内核级原始抓包。"
+                                } else {
+                                    "尝试清空显示过滤器或点击上方「全部」按钮。"
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("wireshark-packet-list")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(filtered.iter().map(|pkt| {
+                            let is_sel = selected.as_ref().map(|s| s.id == pkt.id).unwrap_or(false);
+                            let pkt_id = pkt.id;
+                            let row_bg = if is_sel {
+                                theme::bg_card_selected()
+                            } else {
+                                packet_row_tint(pkt)
+                            };
+                            let (proto_fg, proto_bg) = packet_proto_colors(pkt);
+                            let ts_str = format_pkt_timestamp(pkt.timestamp_ms);
+                            let dst_main = pkt.display_destination();
+                            let src_main = pkt.display_source();
+                            let info_line = if !pkt.rule_chain.is_empty() {
+                                format!("[{}] {}", pkt.rule_chain, pkt.info)
+                            } else {
+                                pkt.info.clone()
+                            };
+                            let copy_line = format!(
+                                "#{} {} {} {} -> {} {} {}B {}",
+                                pkt.id,
+                                ts_str,
+                                pkt.process_name,
+                                src_main,
+                                dst_main,
+                                pkt.app_proto,
+                                pkt.length,
+                                info_line
+                            );
+
+                            div()
+                                .id(SharedString::from(format!("pkt-row-{}", pkt.id)))
+                                .px_2p5()
+                                .py_1()
+                                .bg(row_bg)
+                                .border_b_1()
+                                .border_color(theme::border_subtle())
+                                .border_l_2()
+                                .border_color(if is_sel {
+                                    theme::sys_blue()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_packet_id = Some(pkt_id);
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected_packet_id = Some(pkt_id);
+                                        this.copy_text(copy_line.clone(), "数据包摘要", cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(46.0))
+                                        .flex_shrink_0()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_tertiary())
+                                        .child(pkt.id.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(80.0))
+                                        .flex_shrink_0()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_secondary())
+                                        .child(ts_str),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(124.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(pkt.process_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(138.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_secondary())
+                                        .child(src_main),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(210.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(mono_font())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(dst_main),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(58.0))
+                                        .flex_shrink_0()
+                                        .child(pill_badge(pkt.app_proto.clone(), proto_fg, proto_bg)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(62.0))
+                                        .flex_shrink_0()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("{} B", pkt.length)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family(mono_font())
+                                        .text_color(if pkt.is_error {
+                                            theme::sys_red()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(info_line),
+                                )
+                        }))
+                        .into_any_element()
+                }),
+        )
+        // Pane 2 & 3: Bottom Split — Protocol Dissection Tree + 16-Byte Hex/ASCII Dump
+        .child(
+            div()
+                .w_full()
+                .h(px(268.0))
+                .flex()
+                .flex_row()
+                .gap_3()
+                // Bottom-Left: Protocol Dissection Tree
+                .child(
+                    div()
+                        .w(relative(0.52))
+                        .h_full()
+                        .rounded_xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .bg(theme::bg_topbar())
+                                .border_b_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("分层协议解析树 (Protocol Dissection)"),
+                                )
+                                .child(if let Some(p) = &selected {
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono_font())
+                                        .text_color(theme::text_tertiary())
+                                        .child(format!("Frame #{} · {}", p.id, p.source))
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        .child(match &selected {
+                            None => div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("点击上方任意数据包查看 L3/L4/L7 协议分层详情与应用归属。")
+                                .into_any_element(),
+                            Some(pkt) => div()
+                                .id("wireshark-dissect-tree")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p_2p5()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(pkt.layers.iter().enumerate().map(|(li, layer)| {
+                                    div()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .bg(theme::bg_input())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1()
+                                                .bg(theme::bg_topbar())
+                                                .border_b_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::sys_blue())
+                                                .child(format!("▾ {}", layer.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .p_2()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(layer.fields.iter().enumerate().map(
+                                                    |(fi, (k, v))| {
+                                                        let copy_kv = format!("{}: {}", k, v);
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "ws-field-{}-{}-{}",
+                                                                pkt.id, li, fi
+                                                            )))
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_row_hover())
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.copy_text(
+                                                                        copy_kv.clone(),
+                                                                        "协议字段",
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(kv_line(k, v.clone()))
+                                                    },
+                                                )),
+                                        )
+                                }))
+                                .into_any_element(),
+                        }),
+                )
+                // Bottom-Right: Wireshark 16-Byte Hex + ASCII Dump
+                .child(
+                    div()
+                        .w(relative(0.48))
+                        .h_full()
+                        .rounded_xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .bg(theme::bg_topbar())
+                                .border_b_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child(match &selected {
+                                            Some(p) => format!(
+                                                "原始字节 Hex + ASCII ({} B)",
+                                                p.raw_ip_bytes.len()
+                                            ),
+                                            None => "原始字节 Hex + ASCII".into(),
+                                        }),
+                                )
+                                .child(if let Some(p) = &selected {
+                                    let hex_txt =
+                                        format_wireshark_hex_dump(&p.raw_ip_bytes, 1024);
+                                    button_subtle(
+                                        "btn-ws-copy-hex",
+                                        "复制 Hex",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_text(hex_txt.clone(), "Hex 字节流", cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        .child(match &selected {
+                            None => div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("暂无选中的数据包。")
+                                .into_any_element(),
+                            Some(p) => {
+                                let dump = format_wireshark_hex_dump(&p.raw_ip_bytes, 1024);
+                                div()
+                                    .id("wireshark-hex-pane")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .p_2p5()
+                                    .bg(theme::bg_input())
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(dump)
+                                    .into_any_element()
+                            }
+                        }),
+                ),
+        )
+        // Optional Follow Stream Drawer (5-tuple chronological conversation)
+        .children(app.follow_stream_packet_id.and_then(|fid| {
+            let all = app.packet_entries();
+            let target = all.iter().find(|p| p.id == fid)?.clone();
+            let mut stream_pkts: Vec<PacketRecord> = all
+                .into_iter()
+                .filter(|p| {
+                    let fwd = p.src_ip == target.src_ip
+                        && p.src_port == target.src_port
+                        && p.dst_ip == target.dst_ip
+                        && p.dst_port == target.dst_port;
+                    let rev = p.src_ip == target.dst_ip
+                        && p.src_port == target.dst_port
+                        && p.dst_ip == target.src_ip
+                        && p.dst_port == target.src_port;
+                    fwd || rev
+                })
+                .collect();
+            stream_pkts.reverse();
+            let title = format!(
+                "Follow Stream · {} ({})  {} ⇄ {}",
+                target.process_name,
+                target.app_proto,
+                target.display_source(),
+                target.display_destination()
+            );
+            Some(inset_group(
+                title,
+                Some(format!("共 {} 个同五元组数据包（按时间顺序拼接）", stream_pkts.len()).into()),
+                div()
+                    .id("ws-follow-stream-scroll")
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(stream_pkts.into_iter().map(|sp| {
+                        let is_out = sp.src_ip == target.src_ip && sp.src_port == target.src_port;
+                        let payload_preview = extract_stream_payload_preview(&sp.raw_ip_bytes);
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(if is_out { theme::tint_blue() } else { theme::tint_green() })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(format!(
+                                        "[#{} {}] {} ({} B)  {}",
+                                        sp.id,
+                                        format_pkt_timestamp(sp.timestamp_ms),
+                                        if is_out { "→ OUT" } else { "← IN " },
+                                        sp.length,
+                                        sp.info
+                                    )),
+                            )
+                            .children((!payload_preview.is_empty()).then(|| {
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(theme::bg_input())
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(payload_preview)
+                            }))
+                    })),
+            ))
+        }))
+}
+
+fn ws_filter_chip(
+    id: &'static str,
+    label: &'static str,
+    expr: &'static str,
+    current_norm: &str,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let active = current_norm == expr;
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(if active {
+            theme::sys_blue()
+        } else {
+            theme::bg_pill()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_on_accent()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_wireshark_quick_filter(expr, cx);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn packet_row_tint(pkt: &PacketRecord) -> gpui::Rgba {
+    if pkt.is_error {
+        return theme::pkt_row_error();
+    }
+    match pkt.app_proto.as_str() {
+        "DNS" => theme::pkt_row_dns(),
+        "TLS" | "HTTPS" => theme::pkt_row_tls(),
+        "QUIC" => theme::pkt_row_quic(),
+        "UDP" => theme::pkt_row_udp(),
+        _ => theme::pkt_row_tcp(),
+    }
+}
+
+fn packet_proto_colors(pkt: &PacketRecord) -> (gpui::Rgba, gpui::Rgba) {
+    if pkt.is_error {
+        return (theme::sys_red(), theme::tint_red());
+    }
+    match pkt.app_proto.as_str() {
+        "DNS" => (theme::sys_amber(), theme::tint_amber()),
+        "TLS" | "HTTPS" => (theme::sys_indigo(), theme::tint_indigo()),
+        "QUIC" => (theme::sys_teal(), theme::tint_teal()),
+        "UDP" => (theme::sys_green(), theme::tint_green()),
+        _ => (theme::sys_blue(), theme::tint_blue()),
+    }
+}
+
+fn format_pkt_timestamp(ts_ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%H:%M:%S%.3f").to_string())
+        .unwrap_or_else(|| "--:--:--.---".into())
+}
+
+fn extract_stream_payload_preview(raw_ip: &[u8]) -> String {
+    if raw_ip.is_empty() {
+        return String::new();
+    }
+    let version = raw_ip[0] >> 4;
+    let (l4_proto, l4) = match version {
+        4 if raw_ip.len() >= 20 => {
+            let ihl = ((raw_ip[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || raw_ip.len() < ihl {
+                return String::new();
+            }
+            (raw_ip[9], &raw_ip[ihl..])
+        }
+        6 if raw_ip.len() >= 40 => (raw_ip[6], &raw_ip[40..]),
+        _ => return String::new(),
+    };
+    let payload = match l4_proto {
+        6 if l4.len() >= 20 => {
+            let doff = ((l4[12] >> 4) as usize) * 4;
+            if doff >= 20 && l4.len() > doff {
+                &l4[doff..]
+            } else {
+                &[]
+            }
+        }
+        17 if l4.len() > 8 => &l4[8..],
+        _ => &[],
+    };
+    if payload.is_empty() {
+        return String::new();
+    }
+    let slice = &payload[..payload.len().min(320)];
+    let text: String = slice
+        .iter()
+        .map(|&b| {
+            if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    if payload.len() > 320 {
+        format!("{} ...", text.trim())
+    } else {
+        text.trim().to_string()
+    }
+}
+
+fn format_wireshark_hex_dump(data: &[u8], max_bytes: usize) -> String {
+    if data.is_empty() {
+        return "(空)".into();
+    }
+    let slice = &data[..data.len().min(max_bytes)];
+    let mut lines = Vec::new();
+    for (i, chunk) in slice.chunks(16).enumerate() {
+        let hex_parts: Vec<String> = chunk.iter().map(|b| format!("{:02x}", b)).collect();
+        let ascii: String = chunk
+            .iter()
+            .map(|b| {
+                if (0x20..=0x7e).contains(b) {
+                    *b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        lines.push(format!("{:04x}  {:<47}  {}", i * 16, hex_parts.join(" "), ascii));
+    }
+    if data.len() > max_bytes {
+        lines.push(format!("... (共 {} 字节，已显示前 {} 字节)", data.len(), max_bytes));
+    }
+    lines.join("\n")
+}
+
+fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let filter = app
+        .capture_filter_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+
+    let all_captured = app.captured_entries();
+    let count_all = all_captured.len();
+    let count_http = all_captured
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.protocol,
+                CaptureProtocol::Http | CaptureProtocol::Https | CaptureProtocol::Http2
+            )
+        })
+        .count();
+    let count_ws = all_captured
+        .iter()
+        .filter(|e| e.protocol == CaptureProtocol::WebSocket)
+        .count();
+    let count_tcp = all_captured
+        .iter()
+        .filter(|e| e.protocol == CaptureProtocol::Tcp)
+        .count();
+    let count_udp = all_captured
+        .iter()
+        .filter(|e| e.protocol == CaptureProtocol::Udp)
+        .count();
+    let count_dns = all_captured
+        .iter()
+        .filter(|e| e.protocol == CaptureProtocol::Dns)
+        .count();
+
+    let pfilter = app.capture_proto_filter;
+    let mut entries: Vec<_> = all_captured
+        .into_iter()
+        .filter(|e| match pfilter {
+            CaptureProtocolFilter::All => true,
+            CaptureProtocolFilter::Http => matches!(
+                e.protocol,
+                CaptureProtocol::Http | CaptureProtocol::Https | CaptureProtocol::Http2
+            ),
+            CaptureProtocolFilter::WebSocket => e.protocol == CaptureProtocol::WebSocket,
+            CaptureProtocolFilter::Tcp => e.protocol == CaptureProtocol::Tcp,
+            CaptureProtocolFilter::Udp => e.protocol == CaptureProtocol::Udp,
+            CaptureProtocolFilter::Dns => e.protocol == CaptureProtocol::Dns,
+        })
+        .filter(|e| {
+            filter.is_empty()
+                || e.host.to_ascii_lowercase().contains(&filter)
+                || e.path.to_ascii_lowercase().contains(&filter)
+                || e.method.to_ascii_lowercase().contains(&filter)
+                || e.protocol.label().to_ascii_lowercase().contains(&filter)
+                || e.status.to_string().contains(&filter)
+                || e.process_name
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().contains(&filter))
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    let sort_col = app.capture_sort_col;
+    let sort_asc = app.capture_sort_asc;
+    entries.sort_by(|a, b| {
+        let ord = match sort_col {
+            CaptureSortColumn::Id => a.id.cmp(&b.id),
+            CaptureSortColumn::Method => a.method.cmp(&b.method),
+            CaptureSortColumn::Status => a.status.cmp(&b.status),
+            CaptureSortColumn::Host => a.host.cmp(&b.host).then_with(|| a.path.cmp(&b.path)),
+            CaptureSortColumn::Process => a
+                .process_name
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.process_name.as_deref().unwrap_or("")),
+            CaptureSortColumn::Size => (a.req_body_len + a.resp_body_len)
+                .cmp(&(b.req_body_len + b.resp_body_len)),
+            CaptureSortColumn::Duration => a.duration_ms.cmp(&b.duration_ms),
+        };
+        if sort_asc { ord } else { ord.reverse() }
+    });
+
+    let selected = app
+        .selected_capture_id
+        .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
+        .or_else(|| entries.first().cloned());
+
+    let ins_tab = app.capture_inspector_tab;
+    let ratio = app.capture_split_ratio.clamp(0.30, 0.75);
+    let dragging = app.dragging_capture_split;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(app.capture_filter_input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(proto_chip("pf-all", format!("全部 {}", count_all), CaptureProtocolFilter::All, pfilter, cx))
+                        .child(proto_chip("pf-http", format!("HTTP/S {}", count_http), CaptureProtocolFilter::Http, pfilter, cx))
+                        .child(proto_chip("pf-ws", format!("WS {}", count_ws), CaptureProtocolFilter::WebSocket, pfilter, cx))
+                        .child(proto_chip("pf-tcp", format!("TCP {}", count_tcp), CaptureProtocolFilter::Tcp, pfilter, cx))
+                        .child(proto_chip("pf-udp", format!("UDP {}", count_udp), CaptureProtocolFilter::Udp, pfilter, cx))
+                        .child(proto_chip("pf-dns", format!("DNS {}", count_dns), CaptureProtocolFilter::Dns, pfilter, cx)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(580.0))
+                .flex()
+                .flex_row()
+                .items_stretch()
+                // Left sortable scrollable flow table
+                .child(
+                    div()
+                        .w(relative(ratio))
+                        .min_w(px(260.0))
+                        .h_full()
+                        .rounded_xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        // Table header row (clickable to sort)
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .bg(theme::bg_topbar())
+                                .border_b_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child(sort_hdr("#", px(34.0), CaptureSortColumn::Id, sort_col, sort_asc, cx))
+                                .child(sort_hdr("方法", px(54.0), CaptureSortColumn::Method, sort_col, sort_asc, cx))
+                                .child(sort_hdr("状态", px(46.0), CaptureSortColumn::Status, sort_col, sort_asc, cx))
+                                .child(
+                                    div()
+                                        .id("sort-host")
+                                        .flex_1()
+                                        .min_w(px(100.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_capture_sort(CaptureSortColumn::Host);
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "Host / Path{}",
+                                            sort_arrow(CaptureSortColumn::Host, sort_col, sort_asc)
+                                        )),
+                                )
+                                .child(sort_hdr("进程", px(68.0), CaptureSortColumn::Process, sort_col, sort_asc, cx))
+                                .child(sort_hdr("体积", px(52.0), CaptureSortColumn::Size, sort_col, sort_asc, cx))
+                                .child(sort_hdr("耗时", px(46.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
+                        )
+                        // Scrollable rows (up to 500 entries)
+                        .child(if entries.is_empty() {
+                            div()
+                                .p_5()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("暂无捕获流量。启动抓包或打开代理核心后，所有 HTTP/HTTPS/H2/WebSocket、原始 TCP、UDP 与 DNS 流量将实时显示在此。")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("capture-flows-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .children(entries.iter().take(500).enumerate().map(|(i, item)| {
+                                    let id = item.id;
+                                    let item_ctx = item.clone();
+                                    let is_sel = selected.as_ref().map(|s| s.id == id).unwrap_or(false);
+                                    let st_color = if item.status >= 400 {
+                                        theme::sys_red()
+                                    } else if item.status == 101 {
+                                        theme::sys_indigo()
+                                    } else if item.rewritten {
+                                        theme::sys_amber()
+                                    } else {
+                                        theme::sys_green()
+                                    };
+                                    let total_bytes = item.req_body_len + item.resp_body_len;
+                                    let size_txt = if total_bytes >= 1024 {
+                                        format!("{:.1}K", total_bytes as f64 / 1024.0)
+                                    } else {
+                                        format!("{}B", total_bytes)
+                                    };
+                                    let proc_txt = item
+                                        .process_name
+                                        .clone()
+                                        .unwrap_or_else(|| "-".into());
+                                    let (proto_label, p_fg, p_bg) = match item.protocol {
+                                        CaptureProtocol::Http => ("HTTP", theme::sys_blue(), theme::tint_blue()),
+                                        CaptureProtocol::Https => (item.method.as_str(), theme::sys_blue(), theme::tint_blue()),
+                                        CaptureProtocol::Http2 => ("H2", theme::sys_indigo(), theme::tint_indigo()),
+                                        CaptureProtocol::WebSocket => ("WS", theme::sys_indigo(), theme::tint_indigo()),
+                                        CaptureProtocol::Tcp => ("TCP", theme::sys_teal(), theme::tint_teal()),
+                                        CaptureProtocol::Udp => ("UDP", theme::sys_green(), theme::tint_green()),
+                                        CaptureProtocol::Dns => ("DNS", theme::sys_amber(), theme::tint_amber()),
+                                    };
+                                    let status_display = if item.status == 0
+                                        && matches!(item.protocol, CaptureProtocol::Tcp | CaptureProtocol::Udp)
+                                    {
+                                        "—".into()
+                                    } else {
+                                        format!("{}{}", item.status, if item.rewritten { "*" } else { "" })
+                                    };
+
+                                    div()
+                                        .id(SharedString::from(format!("flow-{}", id)))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .border_t_1()
+                                        .border_color(if i == 0 {
+                                            theme::bg_group()
+                                        } else {
+                                            theme::border_hairline()
+                                        })
+                                        .border_l_2()
+                                        .border_color(if is_sel {
+                                            theme::sys_blue()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .bg(if is_sel {
+                                            theme::bg_card_selected()
+                                        } else {
+                                            theme::bg_group()
+                                        })
+                                        .hover(|s| s.bg(theme::bg_row_hover()))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_capture_id = Some(id);
+                                            cx.notify();
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                this.selected_capture_id = Some(id);
+                                                this.open_context_menu(
+                                                    ev.position,
+                                                    ContextMenuTarget::CaptureFlow(item_ctx.clone()),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(34.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::text_tertiary())
+                                                .child(format!("{}", item.id)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(54.0))
+                                                .flex_shrink_0()
+                                                .child(pill_badge(proto_label, p_fg, p_bg)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(46.0))
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(st_color)
+                                                .child(status_display),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(100.0))
+                                                .overflow_hidden()
+                                                .text_color(theme::text_primary())
+                                                .child(format!("{}{}", item.host, item.path)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(68.0))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .text_color(theme::text_tertiary())
+                                                .child(proc_txt),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(52.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::text_secondary())
+                                                .child(size_txt),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(46.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::text_tertiary())
+                                                .child(format!("{}ms", item.duration_ms)),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
+                )
+                // Draggable split-pane divider
+                .child(
+                    div()
+                        .id("capture-split-divider")
+                        .w(px(10.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.dragging_capture_split = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(36.0))
+                                .rounded_full()
+                                .bg(if dragging {
+                                    theme::sys_blue()
+                                } else {
+                                    theme::border_hairline()
+                                }),
+                        ),
+                )
+                // Right 6-tab Inspector (adds WS Frames + JSON Syntax Highlighting)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(260.0))
+                        .h_full()
+                        .rounded_xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(theme::border_hairline())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(seg_btn(
+                                            "ins-sum",
+                                            "概览",
+                                            ins_tab == CaptureInspectorTab::Summary,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::Summary;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-reqh",
+                                            "请求头",
+                                            ins_tab == CaptureInspectorTab::ReqHeaders,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::ReqHeaders;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-resph",
+                                            "响应头",
+                                            ins_tab == CaptureInspectorTab::RespHeaders,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::RespHeaders;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-body",
+                                            "Body",
+                                            ins_tab == CaptureInspectorTab::Body,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::Body;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-ws",
+                                            selected
+                                                .as_ref()
+                                                .filter(|s| !s.ws_frames.is_empty())
+                                                .map(|s| format!("数据帧({})", s.ws_frames.len()))
+                                                .unwrap_or_else(|| "数据帧".into()),
+                                            ins_tab == CaptureInspectorTab::WsFrames,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::WsFrames;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(seg_btn(
+                                            "ins-hex",
+                                            "Hex",
+                                            ins_tab == CaptureInspectorTab::Hex,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_inspector_tab =
+                                                    CaptureInspectorTab::Hex;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .children(selected.clone().map(|sel_for_rep| {
+                                            button_subtle(
+                                                "btn-ins-to-repeater",
+                                                "送入 Repeater",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.send_capture_to_repeater(&sel_for_rep, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        }))
+                                        .child(button_subtle(
+                                            "btn-ins-replay",
+                                            "重放",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.replay_selected_capture();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            "btn-ins-curl",
+                                            "cURL",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.copy_selected_curl(cx);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("capture-inspector-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .child(match selected {
+                                    None => div()
+                                        .p_5()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child("从左侧选择一条请求查看详情。")
+                                        .into_any_element(),
+                                    Some(item) => {
+                                        let url_copy = format!(
+                                            "{}://{}{}",
+                                            item.scheme, item.host, item.path
+                                        );
+                                        let body_copy = item.resp_body_preview.clone();
+                                        let body_copy2 = item.resp_body_preview.clone();
+                                        match ins_tab {
+                                            CaptureInspectorTab::Summary => div()
+                                                .p_3p5()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(kv_line(
+                                                    "URL",
+                                                    format!("{} {}", item.method, url_copy),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .text_xs()
+                                                        .child(
+                                                            div()
+                                                                .w(px(120.0))
+                                                                .flex_shrink_0()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::text_secondary())
+                                                                .child("协议版本"),
+                                                        )
+                                                        .child(pill_badge(
+                                                            item.http_version.clone(),
+                                                            if item.http_version == "HTTP/2" {
+                                                                theme::sys_indigo()
+                                                            } else {
+                                                                theme::sys_blue()
+                                                            },
+                                                            if item.http_version == "HTTP/2" {
+                                                                theme::tint_indigo()
+                                                            } else {
+                                                                theme::tint_blue()
+                                                            },
+                                                        )),
+                                                )
+                                                .child(kv_line("状态码", format!("{}", item.status)))
+                                                .child(kv_line("耗时", format!("{} ms", item.duration_ms)))
+                                                .child(kv_line(
+                                                    "来源进程",
+                                                    item.process_name
+                                                        .clone()
+                                                        .unwrap_or_else(|| "未识别".into()),
+                                                ))
+                                                .child(kv_line(
+                                                    "体积",
+                                                    format!(
+                                                        "Req {} B / Resp {} B",
+                                                        item.req_body_len, item.resp_body_len
+                                                    ),
+                                                ))
+                                                .child(kv_line(
+                                                    "命中规则",
+                                                    item.matched_rule
+                                                        .clone()
+                                                        .unwrap_or_else(|| "无".into()),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .pt_1()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(icon(IconKind::Copy, 12.0, theme::text_tertiary()))
+                                                        .child(button_subtle(
+                                                            "btn-copy-url",
+                                                            "复制 URL",
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.copy_text(
+                                                                    url_copy.clone(),
+                                                                    "URL",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(button_subtle(
+                                                            "btn-copy-body",
+                                                            "复制响应 Body",
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.copy_text(
+                                                                    body_copy.clone(),
+                                                                    "响应 Body",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        )),
+                                                )
+                                                .into_any_element(),
+                                            CaptureInspectorTab::ReqHeaders => {
+                                                render_headers_list(&item.req_headers, cx)
+                                                    .into_any_element()
+                                            }
+                                            CaptureInspectorTab::RespHeaders => {
+                                                render_headers_list(&item.resp_headers, cx)
+                                                    .into_any_element()
+                                            }
+                                            CaptureInspectorTab::Body => {
+                                                let bmode = app.capture_body_mode;
+                                                let raw_http = format!(
+                                                    "{} {} {}\n{}\n\n{}",
+                                                    item.method,
+                                                    item.path,
+                                                    item.http_version,
+                                                    item.req_headers
+                                                        .iter()
+                                                        .map(|(k, v)| format!("{}: {}", k, v))
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n"),
+                                                    item.req_body_preview
+                                                );
+                                                let active_text = match bmode {
+                                                    CaptureBodyMode::Response => {
+                                                        item.resp_body_preview.clone()
+                                                    }
+                                                    CaptureBodyMode::Request => {
+                                                        item.req_body_preview.clone()
+                                                    }
+                                                    CaptureBodyMode::RawHttp => raw_http,
+                                                };
+                                                let copy_active = active_text.clone();
+                                                let _ = body_copy2;
+                                                div()
+                                                    .p_3p5()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .p(px(2.0))
+                                                                    .rounded_md()
+                                                                    .bg(theme::bg_segmented_track())
+                                                                    .border_1()
+                                                                    .border_color(theme::border_hairline())
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .gap_1()
+                                                                    .child(seg_btn(
+                                                                        "bm-resp",
+                                                                        "响应 Body",
+                                                                        bmode == CaptureBodyMode::Response,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Response;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(seg_btn(
+                                                                        "bm-req",
+                                                                        "请求 Body",
+                                                                        bmode == CaptureBodyMode::Request,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Request;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(seg_btn(
+                                                                        "bm-raw",
+                                                                        "Raw HTTP",
+                                                                        bmode == CaptureBodyMode::RawHttp,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::RawHttp;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )),
+                                                            )
+                                                            .child(button_subtle(
+                                                                "btn-body-copy-all",
+                                                                "复制内容",
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.copy_text(
+                                                                        copy_active.clone(),
+                                                                        "报文内容",
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                }),
+                                                            )),
+                                                    )
+                                                    .child(render_highlighted_body(
+                                                        &active_text,
+                                                        cx,
+                                                    ))
+                                                    .into_any_element()
+                                            }
+                                            CaptureInspectorTab::WsFrames => {
+                                                if item.ws_frames.is_empty() {
+                                                    div()
+                                                        .p_4()
+                                                        .text_xs()
+                                                        .text_color(theme::text_tertiary())
+                                                        .child("暂无原始帧记录（WebSocket、SOCKS5 TCP/UDP 及 DNS 会话将自动记录双向数据包）。")
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .p_3()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .children(item.ws_frames.iter().map(|f| {
+                                                            let is_c2s = f.direction == WsDirection::ClientToServer;
+                                                            let txt = f.payload_preview.clone();
+                                                            div()
+                                                                .id(SharedString::from(format!("wsf-{}", f.id)))
+                                                                .p_2()
+                                                                .rounded_md()
+                                                                .bg(theme::bg_input())
+                                                                .border_1()
+                                                                .border_color(theme::border_hairline())
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.copy_text(txt.clone(), "WS 帧", cx);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap_2()
+                                                                        .child(pill_badge(
+                                                                            f.direction.label(),
+                                                                            if is_c2s {
+                                                                                theme::sys_blue()
+                                                                            } else {
+                                                                                theme::sys_green()
+                                                                            },
+                                                                            if is_c2s {
+                                                                                theme::tint_blue()
+                                                                            } else {
+                                                                                theme::tint_green()
+                                                                            },
+                                                                        ))
+                                                                        .child(pill_badge(
+                                                                            f.opcode.clone(),
+                                                                            theme::sys_indigo(),
+                                                                            theme::tint_indigo(),
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .font_family(mono_font())
+                                                                                .text_xs()
+                                                                                .text_color(theme::text_tertiary())
+                                                                                .child(format!("{} B", f.size_bytes)),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(mono_font())
+                                                                        .text_xs()
+                                                                        .text_color(theme::text_primary())
+                                                                        .child(f.payload_preview.clone()),
+                                                                )
+                                                        }))
+                                                        .into_any_element()
+                                                }
+                                            }
+                                            CaptureInspectorTab::Hex => {
+                                                let hex = format_hex_dump(
+                                                    item.resp_body_preview.as_bytes(),
+                                                );
+                                                div()
+                                                    .p_3p5()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child("Hex 视图 (前 256 字节)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .p_2p5()
+                                                            .rounded_md()
+                                                            .bg(theme::bg_input())
+                                                            .font_family(mono_font())
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(hex),
+                                                    )
+                                                    .into_any_element()
+                                            }
+                                        }
+                                    }
+                                }),
+                        ),
+                ),
+        )
+}
+
+fn render_breakpoints_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let pending = app.pending_breakpoints.clone();
+    let rules = app.config.breakpoint_rules.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            format!("当前暂停等待处理的请求 ({})", pending.len()),
+            Some("Request 阶段支持真实改写 Path / Header / Body 并转发至上游".into()),
+            if pending.is_empty() {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("暂无挂起的断点请求。在下方添加匹配规则并启动抓包后，命中的请求将在此暂停等待处理。")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(pending.into_iter().enumerate().map(|(i, p)| {
+                        let id_cont = p.id;
+                        let id_mod_req = p.id;
+                        let id_mod_resp = p.id;
+                        let id_abort = p.id;
+                        let is_req_phase = p.phase == BreakpointPhase::Request;
+
+                        div()
+                            .p_3p5()
+                            .border_t_1()
+                            .border_color(if i == 0 {
+                                theme::bg_group()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(pill_badge(
+                                                p.phase.label(),
+                                                theme::sys_amber(),
+                                                theme::tint_amber(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font())
+                                                    .text_sm()
+                                                    .text_color(theme::text_primary())
+                                                    .child(format!(
+                                                        "{} {}://{}{}",
+                                                        p.method, p.scheme, p.host, p.path
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!("命中: {}", p.rule_name)),
+                                    ),
+                            )
+                            .child(if is_req_phase {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(div().flex_1().child(app.bp_req_path_input.clone()))
+                                            .child(div().flex_1().child(app.bp_req_header_input.clone())),
+                                    )
+                                    .child(app.bp_req_body_input.clone())
+                                    .child(app.bp_override_body_input.clone())
+                                    .into_any_element()
+                            } else {
+                                app.bp_override_body_input.clone().into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(if is_req_phase {
+                                        button_primary(
+                                            SharedString::from(format!("bp-mod-req-{}", p.id)),
+                                            "改写请求转发上游",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.resolve_breakpoint_modify_request(
+                                                    id_mod_req,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .child(button_subtle(
+                                        SharedString::from(format!("bp-mod-{}", p.id)),
+                                        "伪造响应 200",
+                                        cx.listener(move |this, _, _, cx| {
+                                            let body = this
+                                                .bp_override_body_input
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            this.resolve_breakpoint(
+                                                id_mod_resp,
+                                                BreakpointAction::ModifyResponse {
+                                                    status: 200,
+                                                    body,
+                                                },
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        SharedString::from(format!("bp-cont-{}", p.id)),
+                                        "放行原请求",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.resolve_breakpoint(
+                                                id_cont,
+                                                BreakpointAction::Continue,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_danger_ghost(
+                                        SharedString::from(format!("bp-abort-{}", p.id)),
+                                        "拦截 403",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.resolve_breakpoint(
+                                                id_abort,
+                                                BreakpointAction::Abort403,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                    }))
+                    .into_any_element()
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("配置匹配规则后，命中的 HTTP/HTTPS 请求将暂停等待人工处理"),
+                )
+                .child(button_primary(
+                    "btn-open-add-bp-modal",
+                    "+ 新增断点规则",
+                    cx.listener(|this, _, window, cx| {
+                        this.open_modal(ActiveModal::AddBreakpointRule, window, cx);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(inset_group(
+            format!("断点规则列表 ({})", rules.len()),
+            None,
+            div()
+                .flex()
+                .flex_col()
+                .children(rules.into_iter().enumerate().map(|(i, rule)| {
+                    let id_sw = rule.id.clone();
+                    let id_del = rule.id.clone();
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(if i == 0 {
+                            theme::bg_group()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(rule.name),
+                                        )
+                                        .child(pill_badge(
+                                            if rule.break_response { "RESP" } else { "REQ" },
+                                            theme::sys_amber(),
+                                            theme::tint_amber(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child(format!(
+                                            "host: {}  ·  path: {}",
+                                            if rule.host_contains.is_empty() {
+                                                "*"
+                                            } else {
+                                                &rule.host_contains
+                                            },
+                                            if rule.path_contains.is_empty() {
+                                                "*"
+                                            } else {
+                                                &rule.path_contains
+                                            }
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(toggle_switch(
+                                    SharedString::from(format!("bp-sw-{}", rule.id)),
+                                    rule.enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_breakpoint_rule(&id_sw);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_danger_ghost(
+                                    SharedString::from(format!("bp-del-{}", rule.id)),
+                                    "删除",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_breakpoint_rule(&id_del);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                })),
+        ))
+}
+
+fn render_repeater_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let cur_method = app.rep_method.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            "HTTP Repeater 请求编辑器 (Burp-Style)",
+            Some("直接修改 Method / URL / Header / Body 并重发，支持对比上一次响应 Diff".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .children(["GET", "POST", "PUT", "DELETE", "PATCH"].into_iter().map(|m| {
+                            let active = cur_method == m;
+                            if active {
+                                button_primary(
+                                    SharedString::from(format!("rep-m-{}", m)),
+                                    m,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.rep_method = m.to_string();
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                button_subtle(
+                                    SharedString::from(format!("rep-m-{}", m)),
+                                    m,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.rep_method = m.to_string();
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            }
+                        }))
+                        .child(div().flex_1().child(app.rep_url_input.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("经代理"),
+                                )
+                                .child(toggle_switch(
+                                    "sw-rep-proxy",
+                                    app.rep_via_proxy,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.rep_via_proxy = !this.rep_via_proxy;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(button_primary(
+                            "btn-rep-send",
+                            if app.rep_running { "发送中..." } else { "发送请求" },
+                            cx.listener(|this, _, _, cx| {
+                                this.send_repeater_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(app.rep_headers_input.clone())
+                .child(app.rep_body_input.clone()),
+        ))
+        .child(inset_group(
+            "响应结果与对比 (Response & Diff)",
+            Some("与上次响应自动保留快照，可一键切换逐行 Diff".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(match &app.rep_response {
+                    None => div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("在上方编辑请求后点击「发送请求」，或在「应用层会话」中点击「送入 Repeater」。")
+                        .into_any_element(),
+                    Some(Err(e)) => div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::tint_red())
+                        .text_xs()
+                        .text_color(theme::sys_red())
+                        .child(format!("请求失败: {}", e))
+                        .into_any_element(),
+                    Some(Ok(resp)) => {
+                        let status_ok = (200..400).contains(&resp.status);
+                        let diff_mode = app.rep_diff_mode;
+                        let body_copy = resp.body.clone();
+                        let hdr_str = resp
+                            .headers
+                            .iter()
+                            .map(|(k, v)| format!("{}: {}", k, v))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(pill_badge(
+                                                format!("HTTP {}", resp.status),
+                                                if status_ok { theme::sys_green() } else { theme::sys_red() },
+                                                if status_ok { theme::tint_green() } else { theme::tint_red() },
+                                            ))
+                                            .child(pill_badge(
+                                                format!("{} ms", resp.duration_ms),
+                                                theme::text_secondary(),
+                                                theme::bg_pill(),
+                                            ))
+                                            .child(pill_badge(
+                                                format!("{} B", resp.size_bytes),
+                                                theme::text_secondary(),
+                                                theme::bg_pill(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .child(button_subtle(
+                                                "btn-rep-diff-toggle",
+                                                if diff_mode { "显示 Body" } else { "对比上次 Diff" },
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.rep_diff_mode = !this.rep_diff_mode;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(button_subtle(
+                                                "btn-rep-copy-body",
+                                                "复制 Body",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.copy_text(body_copy.clone(), "响应体", cx);
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_tertiary())
+                                    .child(hdr_str),
+                            )
+                            .child(if diff_mode {
+                                let prev = app.rep_prev_body.as_deref().unwrap_or("");
+                                let lines = compute_line_diff(prev, &resp.body);
+                                div()
+                                    .id("rep-diff-scroll")
+                                    .max_h(px(300.0))
+                                    .overflow_y_scroll()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .children(lines.into_iter().map(|l| {
+                                        let (bg, fg) = match l.kind {
+                                            '+' => (theme::tint_green(), theme::sys_green()),
+                                            '-' => (theme::tint_red(), theme::sys_red()),
+                                            _ => (theme::bg_input(), theme::text_secondary()),
+                                        };
+                                        div()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .bg(bg)
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(format!("{} {}", l.kind, l.text))
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("rep-body-scroll")
+                                    .max_h(px(300.0))
+                                    .overflow_y_scroll()
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(resp.body.clone())
+                                    .into_any_element()
+                            })
+                            .into_any_element()
+                    }
+                }),
+        ))
+}
+
+fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let rules = app.config.rewrite_rules.clone();
+    let chaos = app.config.chaos.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Network Conditioning / Chaos Engine
+        .child(inset_group(
+            "弱网 / 混沌模拟 (Network Conditioning)",
+            Some("在抓包 / MITM 层注入延迟、限速与丢包，前端 / App / 接口联调神器".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(pill_badge(
+                                    if chaos.enabled {
+                                        format!(
+                                            "运行中 · +{}ms · {}KB/s · {}%",
+                                            chaos.delay_ms, chaos.bandwidth_kbps, chaos.drop_percent
+                                        )
+                                    } else {
+                                        "正常网络 (未注入)".into()
+                                    },
+                                    if chaos.enabled { theme::sys_amber() } else { theme::sys_green() },
+                                    if chaos.enabled { theme::tint_amber() } else { theme::tint_green() },
+                                ))
+                                .child(button_subtle(
+                                    "chaos-p-normal",
+                                    "正常",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_chaos_preset(false, 0, 0, 0, "正常网络", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "chaos-p-4g",
+                                    "弱 4G (+120ms)",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_chaos_preset(true, 120, 1024, 0, "弱 4G", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "chaos-p-3g",
+                                    "3G 慢网 (+350ms)",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_chaos_preset(true, 350, 256, 2, "3G 慢网", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "chaos-p-loss",
+                                    "高丢包 (15%)",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_chaos_preset(true, 200, 0, 15, "高丢包", cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(toggle_switch(
+                            "sw-chaos-enable",
+                            chaos.enabled,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_chaos();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.chaos_host_input.clone()))
+                        .child(div().w(px(100.0)).child(app.chaos_delay_input.clone()))
+                        .child(div().w(px(120.0)).child(app.chaos_bw_input.clone()))
+                        .child(div().w(px(100.0)).child(app.chaos_drop_input.clone()))
+                        .child(button_primary(
+                            "btn-chaos-apply",
+                            "应用参数",
+                            cx.listener(|this, _, _, cx| {
+                                this.apply_chaos_inputs(cx);
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("支持 Header 改写、Map Local、Map Remote、Body 替换与 Surge 风格改写脚本"),
+                )
+                .child(button_primary(
+                    "btn-open-add-rw-modal",
+                    "+ 新增改包规则",
+                    cx.listener(|this, _, window, cx| {
+                        this.open_modal(ActiveModal::AddRewriteRule, window, cx);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(inset_group(
+            format!("改包规则列表 ({})", rules.len()),
+            Some(if app.config.rewrite_enabled {
+                "全局改包开关: ON".into()
+            } else {
+                "全局改包开关: OFF（可在顶部一键开启）".into()
+            }),
+            div()
+                .flex()
+                .flex_col()
+                .children(rules.into_iter().enumerate().map(|(i, rule)| {
+                    let rid_sw = rule.id.clone();
+                    let rid_del = rule.id.clone();
+                    let is_script = rule.script.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                    let is_mock = rule.map_local_status.is_some();
+                    let is_remote = rule.map_remote_url.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+                    let is_replace = rule.body_replace_from.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+                    let (badge_txt, badge_fg, badge_bg) = if is_script {
+                        ("SCRIPT", theme::sys_blue(), theme::tint_blue())
+                    } else if is_mock {
+                        ("MAP-LOCAL", theme::sys_amber(), theme::tint_amber())
+                    } else if is_remote {
+                        ("MAP-REMOTE", theme::sys_teal(), theme::tint_teal())
+                    } else if is_replace {
+                        ("BODY-REPLACE", theme::sys_green(), theme::tint_green())
+                    } else {
+                        ("HEADER", theme::sys_indigo(), theme::tint_indigo())
+                    };
+                    let script_preview = rule.script.clone();
+
+                    div()
+                        .px_3p5()
+                        .py_2p5()
+                        .border_t_1()
+                        .border_color(if i == 0 {
+                            theme::bg_group()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(rule.name),
+                                        )
+                                        .child(pill_badge(badge_txt, badge_fg, badge_bg)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child(format!(
+                                            "host: {}  ·  path: {}",
+                                            if rule.host_contains.is_empty() {
+                                                "*"
+                                            } else {
+                                                &rule.host_contains
+                                            },
+                                            if rule.path_contains.is_empty() {
+                                                "*"
+                                            } else {
+                                                &rule.path_contains
+                                            }
+                                        )),
+                                )
+                                .child(match script_preview {
+                                    Some(sc) if !sc.trim().is_empty() => div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .text_color(theme::sys_teal())
+                                        .child(sc)
+                                        .into_any_element(),
+                                    _ => div().into_any_element(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(toggle_switch(
+                                    SharedString::from(format!("rw-sw-{}", rule.id)),
+                                    rule.enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_rewrite_rule(&rid_sw);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_danger_ghost(
+                                    SharedString::from(format!("rw-del-{}", rule.id)),
+                                    "删除",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_rewrite_rule(&rid_del);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                })),
+        ))
+}
+
+/// Tokenized JSON syntax highlighter with click-to-copy per line.
+fn render_highlighted_body(raw: &str, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    if raw.is_empty() {
+        return div()
+            .p_2p5()
+            .rounded_md()
+            .bg(theme::bg_input())
+            .font_family(mono_font())
+            .text_xs()
+            .text_color(theme::text_tertiary())
+            .child("(空响应体)")
+            .into_any_element();
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            return div()
+                .p_2p5()
+                .rounded_md()
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .font_family(mono_font())
+                .text_xs()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(pretty.lines().enumerate().map(|(idx, line)| {
+                    let line_owned = line.to_string();
+                    let color = json_line_tokens(line);
+                    let mut row = div()
+                        .id(SharedString::from(format!("jline-{}", idx)))
+                        .px_1()
+                        .rounded_sm()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .flex_row()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_text(line_owned.trim().to_string(), "JSON 行", cx);
+                            cx.notify();
+                        }));
+                    for (seg, fg) in color {
+                        row = row.child(div().text_color(fg).child(seg));
+                    }
+                    row
+                }))
+                .into_any_element();
+        }
+    }
+
+    div()
+        .p_2p5()
+        .rounded_md()
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(theme::sys_teal())
+        .child(raw.to_string())
+        .into_any_element()
+}
+
+fn json_line_tokens(line: &str) -> Vec<(String, gpui::Rgba)> {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let mut tokens = Vec::new();
+    if indent_len > 0 {
+        tokens.push((" ".repeat(indent_len), theme::text_tertiary()));
+    }
+
+    // Detect `"key": value`
+    if trimmed.starts_with('"') {
+        if let Some(colon_pos) = trimmed.find("\":") {
+            let key_part = &trimmed[..colon_pos + 1];
+            let rest = &trimmed[colon_pos + 2..];
+            tokens.push((key_part.to_string(), theme::sys_blue()));
+            tokens.push((": ".to_string(), theme::text_tertiary()));
+            let val_trim = rest.trim_start();
+            push_json_value_token(&mut tokens, val_trim);
+            return tokens;
+        }
+    }
+    push_json_value_token(&mut tokens, trimmed);
+    tokens
+}
+
+fn push_json_value_token(tokens: &mut Vec<(String, gpui::Rgba)>, val: &str) {
+    let (core, comma) = if let Some(stripped) = val.strip_suffix(',') {
+        (stripped, true)
+    } else {
+        (val, false)
+    };
+    let fg = if core.starts_with('"') {
+        theme::sys_green()
+    } else if core == "true" || core == "false" || core == "null" {
+        theme::sys_indigo()
+    } else if core
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit() || c == '-')
+        .unwrap_or(false)
+    {
+        theme::sys_amber()
+    } else {
+        theme::text_tertiary()
+    };
+    tokens.push((core.to_string(), fg));
+    if comma {
+        tokens.push((",".to_string(), theme::text_tertiary()));
+    }
+}
+
+fn format_hex_dump(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "(空数据)".into();
+    }
+    let mut lines = Vec::new();
+    for (i, chunk) in bytes[..bytes.len().min(256)].chunks(16).enumerate() {
+        let hex: Vec<String> = chunk.iter().map(|b| format!("{:02x}", b)).collect();
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        lines.push(format!("{:04x}  {:<47}  {}", i * 16, hex.join(" "), ascii));
+    }
+    lines.join("\n")
+}
+
+fn render_headers_list(
+    headers: &[(String, String)],
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    if headers.is_empty() {
+        return div()
+            .p_4()
+            .text_xs()
+            .text_color(theme::text_tertiary())
+            .child("(无 Header)")
+            .into_any_element();
+    }
+    div()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(headers.iter().enumerate().map(|(i, (k, v))| {
+            let line = format!("{}: {}", k, v);
+            div()
+                .id(SharedString::from(format!("hdr-row-{}", i)))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .hover(|s| s.bg(theme::bg_row_hover()))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_text(line.clone(), "Header", cx);
+                    cx.notify();
+                }))
+                .child(kv_line(k, v.clone()))
+        }))
+        .into_any_element()
+}
+
+fn kv_line(k: &str, v: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .w(px(120.0))
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .child(k.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_family(mono_font())
+                .text_color(theme::text_primary())
+                .child(v),
+        )
+}
+
+fn sort_arrow(
+    col: CaptureSortColumn,
+    active: CaptureSortColumn,
+    asc: bool,
+) -> &'static str {
+    if col != active {
+        ""
+    } else if asc {
+        " ↑"
+    } else {
+        " ↓"
+    }
+}
+
+fn sort_hdr(
+    label: &'static str,
+    width: gpui::Pixels,
+    col: CaptureSortColumn,
+    active: CaptureSortColumn,
+    asc: bool,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("sort-{}", label)))
+        .w(width)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_capture_sort(col);
+            cx.notify();
+        }))
+        .child(format!("{}{}", label, sort_arrow(col, active, asc)))
+}
+
+fn proto_chip(
+    id: &'static str,
+    label: String,
+    target: CaptureProtocolFilter,
+    current: CaptureProtocolFilter,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme::sys_blue()
+        } else {
+            theme::bg_pill()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_on_accent()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .flex_shrink_0()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.capture_proto_filter = target;
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn seg_btn(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme::bg_segmented_active()
+        } else {
+            theme::bg_segmented_track()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label.into())
+}

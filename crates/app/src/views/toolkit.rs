@@ -1,0 +1,1119 @@
+use crate::clash_api::format_bytes;
+use crate::components::{
+    button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
+    setting_row, toggle_switch,
+};
+use crate::state::{NetPrismApp, ToolkitSubTab};
+use crate::theme;
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+
+pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let sub = app.toolkit_sub_tab;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Surge-style segmented header bar
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .p(px(3.0))
+                        .rounded_lg()
+                        .bg(theme::bg_segmented_track())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(seg_tab(
+                            "tk-radar",
+                            "端口与路由",
+                            sub == ToolkitSubTab::Radar,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::Radar;
+                                if this.listening_ports.is_empty() && !this.radar_loading {
+                                    this.refresh_network_radar();
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-dnstls",
+                            "DNS 与 TLS",
+                            sub == ToolkitSubTab::DnsTls,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-scan",
+                            "探测与路径",
+                            sub == ToolkitSubTab::ScanPath,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-sock",
+                            "Socket 与转发",
+                            sub == ToolkitSubTab::SocketFwd,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-dec",
+                            "编解码与 Diff",
+                            sub == ToolkitSubTab::DecoderDiff,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(pill_badge(
+                    "极客网络瑞士军刀 · Native Rust",
+                    theme::sys_blue(),
+                    theme::tint_blue(),
+                )),
+        )
+        .child(match sub {
+            ToolkitSubTab::Radar => render_radar_pane(app, cx).into_any_element(),
+            ToolkitSubTab::DnsTls => render_dns_tls_pane(app, cx).into_any_element(),
+            ToolkitSubTab::ScanPath => render_scan_path_pane(app, cx).into_any_element(),
+            ToolkitSubTab::SocketFwd => render_socket_fwd_pane(app, cx).into_any_element(),
+            ToolkitSubTab::DecoderDiff => render_decoder_diff_pane(app, cx).into_any_element(),
+        })
+}
+
+// =========================================================================
+// 1. Local Ports, Interfaces, Routing Table & TUN Conflict Shield
+// =========================================================================
+
+fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let checks = app.conflict_checks.clone();
+    let ports = app.listening_ports.clone();
+    let ifaces = app.net_interfaces.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Conflict & Health Shield
+        .child(inset_group(
+            "TUN / VPN 冲突自检护盾",
+            Some("一键排查活跃 utun 网卡冲突、端口占用、Helper 与 CA 信任状态".into()),
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3p5()
+                        .py_2p5()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(if checks.is_empty() {
+                                    "点击右侧按钮立即执行本机网络环境体检"
+                                } else {
+                                    "已扫描虚拟网卡、核心端口、Helper 与证书状态"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(button_subtle(
+                                    "btn-copy-term-env-radar",
+                                    "复制终端代理变量",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_terminal_proxy_env(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_primary(
+                                    "btn-refresh-radar",
+                                    if app.radar_loading { "扫描中..." } else { "刷新雷达" },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.refresh_network_radar();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .children(checks.into_iter().map(|c| {
+                    setting_row(
+                        c.title,
+                        Some(c.detail.into()),
+                        pill_badge(
+                            c.status,
+                            if c.ok { theme::sys_green() } else { theme::sys_amber() },
+                            if c.ok { theme::tint_green() } else { theme::tint_amber() },
+                        ),
+                        true,
+                    )
+                })),
+        ))
+        // Listening Ports Table
+        .child(inset_group(
+            format!("本机监听端口与进程 (lsof / ss) · {}", ports.len()),
+            Some("一眼看清每个监听端口的归属进程与 PID，支持一键终止冲突进程".into()),
+            if ports.is_empty() {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child("暂无扫描结果，请点击上方「刷新雷达」。")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("radar-ports-scroll")
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(ports.into_iter().take(80).map(|lp| {
+                        let pid = lp.pid;
+                        div()
+                            .px_3p5()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .font_family(mono_font())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_sm()
+                                            .text_color(theme::sys_blue())
+                                            .child(format!(":{}", lp.port)),
+                                    )
+                                    .child(pill_badge(
+                                        lp.protocol,
+                                        theme::text_secondary(),
+                                        theme::bg_pill(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(170.0))
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(theme::text_primary())
+                                            .child(lp.process),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!("PID {} · {}", lp.pid, lp.bind_addr)),
+                                    ),
+                            )
+                            .child(button_danger_ghost(
+                                SharedString::from(format!("kill-pid-{}-{}", lp.pid, lp.port)),
+                                "结束进程",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.kill_listening_pid(pid);
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
+                    .into_any_element()
+            },
+        ))
+        // Interfaces + Routing Table
+        .child(inset_group(
+            format!("网络接口与内核路由表 ({})", ifaces.len()),
+            Some("查看物理网卡、utun 虚拟网卡 IP 及 IPv4 默认路由".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(ifaces.into_iter().map(|i| {
+                            let label = if !i.ipv4.is_empty() {
+                                format!("{} · {}", i.name, i.ipv4)
+                            } else {
+                                format!("{} ({})", i.name, i.status)
+                            };
+                            pill_badge(
+                                label,
+                                if i.is_tun { theme::sys_indigo() } else { theme::text_primary() },
+                                if i.is_tun { theme::tint_indigo() } else { theme::bg_pill() },
+                            )
+                        })),
+                )
+                .child(if app.routing_table.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("点击「刷新雷达」读取内核路由表。")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("radar-rt-scroll")
+                        .max_h(px(210.0))
+                        .overflow_y_scroll()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(app.routing_table.clone())
+                        .into_any_element()
+                }),
+        ))
+}
+
+// =========================================================================
+// 2. Multi-Source Parallel DNS Lab & TLS Deep Inspector
+// =========================================================================
+
+fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let cur_rt = app.dns_lab_type.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            "多源并行 DNS 实验室 (dig / 防污染对比)",
+            Some("同时对比 OS 解析器、本地 DNS、Cloudflare (1.1.1.1) 与 Google (8.8.8.8)".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.dns_lab_domain_input.clone()))
+                        .child(button_primary(
+                            "btn-run-dns-lab",
+                            if app.dns_lab_running { "查询中..." } else { "并行对比查询" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_dns_lab_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1p5()
+                        .children(["A", "AAAA", "CNAME", "MX", "TXT", "NS"].into_iter().map(|rt| {
+                            let active = cur_rt == rt;
+                            chip_btn(
+                                SharedString::from(format!("dns-rt-{}", rt)),
+                                rt,
+                                active,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dns_lab_type = rt.to_string();
+                                    cx.notify();
+                                }),
+                            )
+                        })),
+                )
+                .child(match &app.dns_lab_report {
+                    None => div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("输入域名并选择记录类型后点击「并行对比查询」。")
+                        .into_any_element(),
+                    Some(rep) => div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rep.mismatch_warning.iter().map(|w| {
+                            div()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(theme::tint_amber())
+                                .border_1()
+                                .border_color(theme::sys_amber())
+                                .text_xs()
+                                .text_color(theme::sys_amber())
+                                .child(format!("⚠ {}", w))
+                        }))
+                        .children(rep.results.iter().map(|r| {
+                            let ok = r.error.is_none() && !r.answers.is_empty();
+                            div()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .child(r.resolver.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_1p5()
+                                                .child(pill_badge(
+                                                    r.rcode.clone(),
+                                                    if ok { theme::sys_green() } else { theme::sys_amber() },
+                                                    if ok { theme::tint_green() } else { theme::tint_amber() },
+                                                ))
+                                                .child(pill_badge(
+                                                    format!("{} ms", r.latency_ms),
+                                                    theme::text_secondary(),
+                                                    theme::bg_pill(),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(if let Some(err) = &r.error {
+                                            err.clone()
+                                        } else if r.answers.is_empty() {
+                                            "(无记录)".into()
+                                        } else {
+                                            r.answers.join("\n")
+                                        }),
+                                )
+                        }))
+                        .into_any_element(),
+                }),
+        ))
+        // TLS / SSL Deep Inspector
+        .child(inset_group(
+            "TLS / SSL 证书与握手深度体检 (testssl)",
+            Some("实时提取 TLS 版本、密码套件、ALPN、证书链、SAN 域名与有效期".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(app.tls_host_input.clone()))
+                        .child(button_primary(
+                            "btn-run-tls-inspect",
+                            if app.tls_running { "检测中..." } else { "检查 TLS" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_tls_inspect_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(match &app.tls_result {
+                    None => div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("输入如 github.com:443 后点击「检查 TLS」。")
+                        .into_any_element(),
+                    Some(Err(e)) => div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::tint_red())
+                        .text_xs()
+                        .text_color(theme::sys_red())
+                        .child(format!("TLS 检测失败: {}", e))
+                        .into_any_element(),
+                    Some(Ok(info)) => div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(pill_badge(
+                                    info.protocol_version.clone(),
+                                    theme::sys_green(),
+                                    theme::tint_green(),
+                                ))
+                                .child(pill_badge(
+                                    format!("ALPN: {}", info.alpn),
+                                    theme::sys_blue(),
+                                    theme::tint_blue(),
+                                ))
+                                .child(pill_badge(
+                                    format!("握手 {} ms", info.handshake_ms),
+                                    theme::text_secondary(),
+                                    theme::bg_pill(),
+                                ))
+                                .child(pill_badge(
+                                    if info.is_trusted { "系统受信任" } else { "未受信任" },
+                                    if info.is_trusted { theme::sys_green() } else { theme::sys_amber() },
+                                    if info.is_trusted { theme::tint_green() } else { theme::tint_amber() },
+                                )),
+                        )
+                        .child(kv_info("密码套件", &info.cipher_suite))
+                        .child(kv_info("Subject CN", &info.subject_cn))
+                        .child(kv_info("签发机构", &info.issuer))
+                        .child(kv_info("证书链长度", &format!("{} 张", info.chain_len)))
+                        .child(kv_info("生效时间", &info.not_before))
+                        .child(kv_info("过期时间", &info.not_after))
+                        .child(kv_info(
+                            "SAN 域名",
+                            &if info.san_dns.is_empty() {
+                                "-".into()
+                            } else {
+                                info.san_dns.join(", ")
+                            },
+                        ))
+                        .children(info.warning.iter().map(|w| {
+                            div()
+                                .text_xs()
+                                .text_color(theme::sys_amber())
+                                .child(format!("⚠ {}", w))
+                        }))
+                        .into_any_element(),
+                }),
+        ))
+}
+
+// =========================================================================
+// 3. TCP Port & Service Banner Scanner + Traceroute
+// =========================================================================
+
+fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            "并发端口与服务指纹探测 (Nmap-Style Audit)",
+            Some("仅用于本机或您授权测试的服务自查，自动读取 SSH/HTTP/DB 服务 Banner".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().w(px(210.0)).child(app.scan_host_input.clone()))
+                        .child(div().flex_1().child(app.scan_ports_input.clone()))
+                        .child(button_primary(
+                            "btn-run-scan",
+                            if app.scan_running { "探测中..." } else { "开始探测" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_port_scan_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(preset_ports_btn("pp-dev", "开发常用", "22,80,443,3000,5000,7890,8000,8080,8443,9090,18888", cx))
+                        .child(preset_ports_btn("pp-db", "数据库与缓存", "1433,3306,5432,6379,9200,27017", cx))
+                        .child(preset_ports_btn("pp-ops", "远程运维", "21,22,23,25,53,445,3389,5900,6443", cx)),
+                )
+                .child(if app.scan_results.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("暂无开放端口结果。")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(app.scan_results.iter().map(|r| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .w(px(64.0))
+                                                .font_family(mono_font())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_sm()
+                                                .text_color(theme::sys_green())
+                                                .child(format!(":{}", r.port)),
+                                        )
+                                        .child(pill_badge(
+                                            r.service.clone(),
+                                            theme::sys_blue(),
+                                            theme::tint_blue(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(mono_font())
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(if r.banner.is_empty() {
+                                                    "(无 Banner 回显)".into()
+                                                } else {
+                                                    r.banner.clone()
+                                                }),
+                                        ),
+                                )
+                                .child(pill_badge(
+                                    format!("{} ms", r.latency_ms),
+                                    theme::text_secondary(),
+                                    theme::bg_pill(),
+                                ))
+                        }))
+                        .into_any_element()
+                }),
+        ))
+        .child(inset_group(
+            "逐跳路由追踪 (Traceroute)",
+            Some("查看数据包经过的每一跳路由器与延迟".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().flex_1().child(app.trace_host_input.clone()))
+                        .child(button_primary(
+                            "btn-run-trace",
+                            if app.trace_running { "追踪中..." } else { "开始追踪" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_traceroute_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(if app.trace_output.is_empty() {
+                            "输入目标 IP 或域名后点击「开始追踪」。".into()
+                        } else {
+                            app.trace_output.clone()
+                        }),
+                ),
+        ))
+}
+
+// =========================================================================
+// 4. Raw Socket Client (nc) & Local TCP Port Forwarder
+// =========================================================================
+
+fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let cur_proto = app.sock_proto.clone();
+    let forwards = app.active_forwards.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            "Raw Socket 调试终端 (Netcat / Socat)",
+            Some("向任意 TCP / UDP / TLS 端口发送 Text 或 Hex 原始报文并查看回包".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .children(["TCP", "UDP", "TLS"].into_iter().map(|p| {
+                            let active = cur_proto == p;
+                            chip_btn(
+                                SharedString::from(format!("sock-p-{}", p)),
+                                p,
+                                active,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.sock_proto = p.to_string();
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .child(div().flex_1().child(app.sock_host_input.clone()))
+                        .child(div().w(px(90.0)).child(app.sock_port_input.clone()))
+                        .child(button_subtle(
+                            "btn-sock-hex-toggle",
+                            if app.sock_hex_mode { "Hex 模式" } else { "Text 模式" },
+                            cx.listener(|this, _, _, cx| {
+                                this.sock_hex_mode = !this.sock_hex_mode;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_primary(
+                            "btn-sock-send",
+                            if app.sock_running { "通信中..." } else { "发送" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_raw_socket_now(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(app.sock_payload_input.clone())
+                .child(
+                    div()
+                        .id("sock-output-scroll")
+                        .max_h(px(210.0))
+                        .overflow_y_scroll()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child(if app.sock_output.is_empty() {
+                            "回包内容 (Text + Hex) 将在此显示。".into()
+                        } else {
+                            app.sock_output.clone()
+                        }),
+                ),
+        ))
+        .child(inset_group(
+            format!("本地 TCP 端口转发器 (免 ssh -L) · {}", forwards.len()),
+            Some("将本地端口映射到远端地址，可选择经 NetPrism 当前代理端口转发".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(130.0)).child(app.fwd_local_input.clone()))
+                        .child(div().flex_1().child(app.fwd_remote_input.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("经代理"),
+                                )
+                                .child(toggle_switch(
+                                    "sw-fwd-proxy",
+                                    app.fwd_via_proxy,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.fwd_via_proxy = !this.fwd_via_proxy;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(button_primary(
+                            "btn-fwd-add",
+                            "启动转发",
+                            cx.listener(|this, _, _, cx| {
+                                this.add_port_forward(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(forwards.into_iter().map(|f| {
+                    let fid = f.id.clone();
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(format!(
+                                            "127.0.0.1:{} → {}:{}",
+                                            f.local_port, f.remote_host, f.remote_port
+                                        )),
+                                )
+                                .child(pill_badge(
+                                    if f.via_proxy { "经代理" } else { "直连" },
+                                    if f.via_proxy { theme::sys_blue() } else { theme::sys_green() },
+                                    if f.via_proxy { theme::tint_blue() } else { theme::tint_green() },
+                                ))
+                                .child(pill_badge(
+                                    format!("{} 连接 · {}", f.active_conns, format_bytes(f.total_bytes)),
+                                    theme::text_secondary(),
+                                    theme::bg_pill(),
+                                )),
+                        )
+                        .child(button_danger_ghost(
+                            SharedString::from(format!("stop-{}", f.id)),
+                            "停止",
+                            cx.listener(move |this, _, _, cx| {
+                                this.stop_port_forward(&fid);
+                                cx.notify();
+                            }),
+                        ))
+                })),
+        ))
+}
+
+// =========================================================================
+// 5. CyberChef / Burp Decoder & Line-by-Line Diff Comparer
+// =========================================================================
+
+fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let cur_mode = app.decoder_mode.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(inset_group(
+            "极客编解码与哈希 (Decoder)",
+            Some("纯本地毫秒级转换：Base64 / URL / Hex / JWT / JSON / SHA-256 / MD5".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(app.decoder_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(
+                            [
+                                ("b64_decode", "Base64 解码"),
+                                ("b64_encode", "Base64 编码"),
+                                ("url_decode", "URL 解码"),
+                                ("url_encode", "URL 编码"),
+                                ("jwt_decode", "JWT 解析"),
+                                ("hex_decode", "Hex 解码"),
+                                ("hex_encode", "Hex 编码"),
+                                ("json_pretty", "JSON 美化"),
+                                ("sha256", "SHA-256"),
+                                ("md5", "MD5"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                let active = cur_mode == mode;
+                                chip_btn(
+                                    SharedString::from(format!("dec-{}", mode)),
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_decoder(mode, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(mono_font())
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .child(if app.decoder_output.is_empty() {
+                                    "转换结果将在此显示。".into()
+                                } else {
+                                    app.decoder_output.clone()
+                                }),
+                        )
+                        .child(button_subtle(
+                            "btn-dec-copy",
+                            "复制",
+                            cx.listener(|this, _, _, cx| {
+                                let out = this.decoder_output.clone();
+                                if !out.is_empty() {
+                                    this.copy_text(out, "转换结果", cx);
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        ))
+        .child(inset_group(
+            "文本逐行 Diff 对比器 (Comparer)",
+            Some("高亮展示两段响应体或配置之间的新增 / 删除行".into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().flex_1().child(app.diff_left_input.clone()))
+                        .child(div().flex_1().child(app.diff_right_input.clone()))
+                        .child(button_primary(
+                            "btn-run-diff",
+                            "对比差异",
+                            cx.listener(|this, _, _, cx| {
+                                this.run_line_diff(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(if app.diff_lines.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child("输入左右文本并点击「对比差异」。")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("diff-lines-scroll")
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .children(app.diff_lines.iter().map(|l| {
+                            let (bg, fg) = match l.kind {
+                                '+' => (theme::tint_green(), theme::sys_green()),
+                                '-' => (theme::tint_red(), theme::sys_red()),
+                                _ => (theme::bg_input(), theme::text_secondary()),
+                            };
+                            div()
+                                .px_2p5()
+                                .py_0p5()
+                                .bg(bg)
+                                .font_family(mono_font())
+                                .text_xs()
+                                .text_color(fg)
+                                .child(format!("{} {}", l.kind, l.text))
+                        }))
+                        .into_any_element()
+                }),
+        ))
+}
+
+fn seg_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme::bg_segmented_active()
+        } else {
+            theme::bg_segmented_track()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn chip_btn(
+    id: SharedString,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme::sys_blue()
+        } else {
+            theme::bg_pill()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_on_accent()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn preset_ports_btn(
+    id: &'static str,
+    label: &'static str,
+    ports: &'static str,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
+    button_subtle(
+        id,
+        label,
+        cx.listener(move |this, _, _, cx| {
+            this.scan_ports_input
+                .update(cx, |tf, cx| tf.set_value(ports, cx));
+            cx.notify();
+        }),
+    )
+}
+
+fn kv_info(k: &str, v: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .w(px(90.0))
+                .flex_shrink_0()
+                .text_color(theme::text_tertiary())
+                .child(k.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_family(mono_font())
+                .text_color(theme::text_primary())
+                .child(v.to_string()),
+        )
+}
