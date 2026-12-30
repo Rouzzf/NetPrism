@@ -52,7 +52,7 @@ impl SingBoxCompiler {
             "route": Value::Object(route),
             "experimental": {
                 "clash_api": {
-                    "external_controller": "127.0.0.1:9090"
+                    "external_controller": format!("127.0.0.1:{}", config.clash_api_port)
                 }
             }
         })
@@ -1208,6 +1208,7 @@ mod tests {
             target_outbound: "DIRECT".into(),
             note: "SSH 直连".into(),
             enabled: true,
+            source_id: None,
         });
 
         let compiled = SingBoxCompiler::compile(&cfg);
@@ -1324,6 +1325,7 @@ mod tests {
             target_outbound: "MISSING-NODE".into(),
             note: "stale".into(),
             enabled: true,
+            source_id: None,
         });
 
         let compiled = SingBoxCompiler::compile(&cfg);

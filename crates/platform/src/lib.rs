@@ -315,41 +315,62 @@ pub fn install_ca_cert_interactive(cert_path: &Path) -> Result<String, String> {
     }
 }
 
-/// Applies or clears the OS HTTP/HTTPS/SOCKS system proxy (with local/LAN bypass domains).
+/// Applies or clears the OS HTTP/HTTPS/SOCKS system proxy using the default LAN bypass list.
 pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String, String> {
+    let defaults = [
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "*.local".to_string(),
+        "169.254/16".to_string(),
+        "10.0.0.0/8".to_string(),
+        "172.16.0.0/12".to_string(),
+        "192.168.0.0/16".to_string(),
+        "*.lan".to_string(),
+        "*.internal".to_string(),
+        "*.orb.local".to_string(),
+        "*.ts.net".to_string(),
+    ];
+    apply_system_proxy_with_bypass(host, port, enable, &defaults)
+}
+
+/// Applies or clears the OS HTTP/HTTPS/SOCKS system proxy with a custom bypass domain list.
+pub fn apply_system_proxy_with_bypass(
+    host: &str,
+    port: u16,
+    enable: bool,
+    bypass: &[String],
+) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let service = detect_macos_primary_service();
         let port_str = port.to_string();
-        let mut cmds: Vec<Vec<&str>> = if enable {
+        let mut cmds: Vec<Vec<String>> = if enable {
             vec![
-                vec!["-setwebproxy", &service, host, &port_str],
-                vec!["-setsecurewebproxy", &service, host, &port_str],
-                vec!["-setsocksfirewallproxy", &service, host, &port_str],
+                vec!["-setwebproxy".into(), service.clone(), host.into(), port_str.clone()],
+                vec!["-setsecurewebproxy".into(), service.clone(), host.into(), port_str.clone()],
+                vec!["-setsocksfirewallproxy".into(), service.clone(), host.into(), port_str.clone()],
             ]
         } else {
             vec![
-                vec!["-setwebproxystate", &service, "off"],
-                vec!["-setsecurewebproxystate", &service, "off"],
-                vec!["-setsocksfirewallproxystate", &service, "off"],
+                vec!["-setwebproxystate".into(), service.clone(), "off".into()],
+                vec!["-setsecurewebproxystate".into(), service.clone(), "off".into()],
+                vec!["-setsocksfirewallproxystate".into(), service.clone(), "off".into()],
             ]
         };
         if enable {
-            cmds.push(vec![
-                "-setproxybypassdomains",
-                &service,
-                "127.0.0.1",
-                "localhost",
-                "*.local",
-                "169.254/16",
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "*.lan",
-                "*.internal",
-                "*.orb.local",
-                "*.ts.net",
-            ]);
+            let mut bypass_cmd = vec!["-setproxybypassdomains".into(), service.clone()];
+            let clean_bypass: Vec<String> = bypass
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if clean_bypass.is_empty() {
+                bypass_cmd.push("127.0.0.1".into());
+                bypass_cmd.push("localhost".into());
+            } else {
+                bypass_cmd.extend(clean_bypass);
+            }
+            cmds.push(bypass_cmd);
         }
         for args in cmds {
             let out = std::process::Command::new("networksetup")
@@ -361,7 +382,7 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
             }
         }
         Ok(if enable {
-            format!("已为 [{}] 开启系统代理 {}:{}（含内网 Bypass）", service, host, port)
+            format!("已为 [{}] 开启系统代理 {}:{}（{} 项绕过域名）", service, host, port, bypass.len())
         } else {
             format!("已关闭 [{}] 系统代理", service)
         })
@@ -371,19 +392,30 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         if enable {
             let server = format!("{}:{}", host, port);
-            let bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;*.local;<local>";
+            let mut bypass_parts: Vec<String> = bypass
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if bypass_parts.is_empty() {
+                bypass_parts.extend(["localhost".into(), "127.*".into(), "192.168.*".into()]);
+            }
+            if !bypass_parts.iter().any(|s| s == "<local>") {
+                bypass_parts.push("<local>".into());
+            }
+            let bypass_str = bypass_parts.join(";");
             let _ = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
                 .output();
             let _ = std::process::Command::new("reg")
-                .args(["add", key, "/v", "ProxyOverride", "/d", bypass, "/f"])
+                .args(["add", key, "/v", "ProxyOverride", "/d", &bypass_str, "/f"])
                 .output();
             let out = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyServer", "/d", &server, "/f"])
                 .output()
                 .map_err(|e| format!("执行 reg 失败: {}", e))?;
             if out.status.success() {
-                Ok(format!("已开启 Windows 系统代理 {}（含内网 Bypass）", server))
+                Ok(format!("已开启 Windows 系统代理 {}（含 {} 项绕过）", server, bypass_parts.len()))
             } else {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
@@ -401,8 +433,150 @@ pub fn apply_system_proxy(host: &str, port: u16, enable: bool) -> Result<String,
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (host, port, enable);
+        let _ = (host, port, enable, bypass);
         Err("当前平台暂不支持一键切换系统代理".into())
+    }
+}
+
+/// Checks whether NetPrism is configured to launch automatically at OS login.
+pub fn is_launch_at_login_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library/LaunchAgents/com.netprism.desktop.plist")
+                    .exists()
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NetPrism",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Enables or disables launch at OS login (macOS LaunchAgent / Windows HKCU Run).
+pub fn set_launch_at_login(enable: bool) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| "无法获取 HOME 目录".to_string())?;
+        let agents_dir = PathBuf::from(home).join("Library/LaunchAgents");
+        let plist_path = agents_dir.join("com.netprism.desktop.plist");
+        if !enable {
+            let _ = std::fs::remove_file(&plist_path);
+            return Ok("已关闭开机自动启动".into());
+        }
+        std::fs::create_dir_all(&agents_dir)
+            .map_err(|e| format!("无法创建 LaunchAgents 目录: {}", e))?;
+        let exe = std::env::current_exe()
+            .ok()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("/Applications/NetPrism.app/Contents/MacOS/netprism-app"));
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.netprism.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#,
+            exe.display()
+        );
+        std::fs::write(&plist_path, plist)
+            .map_err(|e| format!("写入 LaunchAgent 失败: {}", e))?;
+        Ok("已开启开机自动启动 (LaunchAgent)".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enable {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取当前程序路径: {}", e))?;
+            let val = format!("\"{}\"", exe.display());
+            let out = std::process::Command::new("reg")
+                .args(["add", key, "/v", "NetPrism", "/t", "REG_SZ", "/d", &val, "/f"])
+                .output()
+                .map_err(|e| format!("执行 reg 失败: {}", e))?;
+            if out.status.success() {
+                Ok("已开启 Windows 开机自动启动".into())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", key, "/v", "NetPrism", "/f"])
+                .output();
+            Ok("已关闭 Windows 开机自动启动".into())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = enable;
+        Err("当前平台暂不支持开机自启".into())
+    }
+}
+
+/// Opens a native OS file picker for importing JSON / `.conf` / subscription files.
+pub fn pick_text_file_native(prompt: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let safe = prompt.replace('"', "'");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", safe);
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let safe = prompt.replace('\'', "");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; $d.Filter = 'Config Files (*.json;*.conf;*.yaml;*.txt)|*.json;*.conf;*.yaml;*.txt|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+            safe
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = prompt;
+        None
     }
 }
 

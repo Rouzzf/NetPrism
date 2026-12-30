@@ -245,6 +245,13 @@ fn render_packets_wireshark_pane(
     let filter_expr = app.wireshark_filter_input.read(cx).value().to_string();
     let all_packets = app.packet_entries();
     let total_count = all_packets.len();
+    let cnt_tcp = all_packets.iter().filter(|p| p.l4_proto.eq_ignore_ascii_case("TCP")).count();
+    let cnt_udp = all_packets.iter().filter(|p| p.l4_proto.eq_ignore_ascii_case("UDP")).count();
+    let cnt_tls = all_packets.iter().filter(|p| matches!(p.app_proto.as_str(), "TLS" | "HTTPS")).count();
+    let cnt_dns = all_packets.iter().filter(|p| p.app_proto == "DNS" || p.dst_port == 53).count();
+    let cnt_quic = all_packets.iter().filter(|p| p.app_proto == "QUIC").count();
+    let cnt_http = all_packets.iter().filter(|p| matches!(p.app_proto.as_str(), "HTTP" | "HTTPS")).count();
+    let cnt_err = all_packets.iter().filter(|p| p.is_error).count();
     let filtered: Vec<PacketRecord> = all_packets
         .into_iter()
         .filter(|p| matches_display_filter(p, &filter_expr))
@@ -326,14 +333,21 @@ fn render_packets_wireshark_pane(
                         .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .child(ws_filter_chip("wsf-all", "全部", "", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-tcp", "TCP", "tcp", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-udp", "UDP", "udp", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-tls", "TLS / HTTPS", "tls", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-dns", "DNS", "dns", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-quic", "QUIC", "quic", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-http", "HTTP", "http", &cur_filter_norm, cx))
-                        .child(ws_filter_chip("wsf-err", "错误 / RST", "error", &cur_filter_norm, cx)),
+                        .child(ws_filter_chip("wsf-all", format!("全部 ({})", total_count), "", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-tcp", format!("TCP ({})", cnt_tcp), "tcp", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-udp", format!("UDP ({})", cnt_udp), "udp", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-tls", format!("TLS ({})", cnt_tls), "tls", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-dns", format!("DNS ({})", cnt_dns), "dns", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-quic", format!("QUIC ({})", cnt_quic), "quic", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-http", format!("HTTP ({})", cnt_http), "http", &cur_filter_norm, cx))
+                        .child(ws_filter_chip("wsf-err", format!("错误 ({})", cnt_err), "error", &cur_filter_norm, cx))
+                        .child(
+                            div()
+                                .ml_2()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("支持 && / || / !（如 dns || tls、!dns && tcp）· 右键任意行可追踪/筛选"),
+                        ),
                 ),
         )
         // Pane 1: Wireshark Packet List Table
@@ -427,17 +441,7 @@ fn render_packets_wireshark_pane(
                             } else {
                                 pkt.info.clone()
                             };
-                            let copy_line = format!(
-                                "#{} {} {} {} -> {} {} {}B {}",
-                                pkt.id,
-                                ts_str,
-                                pkt.process_name,
-                                src_main,
-                                dst_main,
-                                pkt.app_proto,
-                                pkt.length,
-                                info_line
-                            );
+                            let pkt_ctx = pkt.clone();
 
                             div()
                                 .id(SharedString::from(format!("pkt-row-{}", pkt.id)))
@@ -465,9 +469,12 @@ fn render_packets_wireshark_pane(
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Right,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                         this.selected_packet_id = Some(pkt_id);
-                                        this.copy_text(copy_line.clone(), "数据包摘要", cx);
+                                        this.open_context_menu(
+                                            ev.position,
+                                            ContextMenuTarget::PacketRecord(pkt_ctx.clone()),
+                                        );
                                         cx.notify();
                                     }),
                                 )
@@ -822,7 +829,7 @@ fn render_packets_wireshark_pane(
 
 fn ws_filter_chip(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     expr: &'static str,
     current_norm: &str,
     cx: &mut Context<NetPrismApp>,
@@ -854,7 +861,7 @@ fn ws_filter_chip(
             this.set_wireshark_quick_filter(expr, cx);
             cx.notify();
         }))
-        .child(label)
+        .child(label.into())
 }
 
 fn packet_row_tint(pkt: &PacketRecord) -> gpui::Rgba {
@@ -1510,6 +1517,14 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                             },
                                                         )),
                                                 )
+                                                .child(kv_line(
+                                                    "Content-Type",
+                                                    item.resp_headers
+                                                        .iter()
+                                                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                                        .map(|(_, v)| v.clone())
+                                                        .unwrap_or_else(|| "-".into()),
+                                                ))
                                                 .child(kv_line("状态码", format!("{}", item.status)))
                                                 .child(kv_line("耗时", format!("{} ms", item.duration_ms)))
                                                 .child(kv_line(
@@ -2491,7 +2506,7 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                     "btn-open-add-rw-modal",
                     "+ 新增改包规则",
                     cx.listener(|this, _, window, cx| {
-                        this.open_modal(ActiveModal::AddRewriteRule, window, cx);
+                        this.open_modal(ActiveModal::EditRewriteRule(None), window, cx);
                         cx.notify();
                     }),
                 )),
@@ -2507,6 +2522,7 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                 .flex()
                 .flex_col()
                 .children(rules.into_iter().enumerate().map(|(i, rule)| {
+                    let rid_edit = rule.id.clone();
                     let rid_sw = rule.id.clone();
                     let rid_del = rule.id.clone();
                     let is_script = rule.script.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
@@ -2597,6 +2613,14 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
+                                .child(button_subtle(
+                                    SharedString::from(format!("rw-edit-{}", rule.id)),
+                                    "编辑",
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_edit_rewrite_modal(&rid_edit, window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
                                 .child(toggle_switch(
                                     SharedString::from(format!("rw-sw-{}", rule.id)),
                                     rule.enabled,

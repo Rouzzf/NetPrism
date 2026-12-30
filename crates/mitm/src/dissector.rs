@@ -696,21 +696,49 @@ pub fn build_synthetic_packet(
 }
 
 /// Evaluates a Wireshark-style display filter against a packet.
-/// Supports `&&` / `and` clauses, `==`, `!=`, `contains`, bare protocol keywords,
-/// and plain substring fallback.
+/// Supports `||` / `or`, `&&` / `and`, unary `!` / `not`, `==`, `!=`, `contains`,
+/// bare protocol keywords, and plain substring fallback.
 pub fn matches_display_filter(pkt: &PacketRecord, expr: &str) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return true;
     }
 
-    let clauses = split_filter_clauses(trimmed);
-    for clause in clauses {
-        if !eval_single_clause(pkt, &clause) {
-            return false;
+    let branches = split_or_branches(trimmed);
+    branches.iter().any(|branch| {
+        let clauses = split_filter_clauses(branch);
+        clauses.iter().all(|clause| eval_single_clause(pkt, clause))
+    })
+}
+
+fn split_or_branches(expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in expr.split("||") {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut buf: Vec<&str> = Vec::new();
+        for tok in tokens {
+            if tok.eq_ignore_ascii_case("or") {
+                if !buf.is_empty() {
+                    out.push(buf.join(" "));
+                    buf.clear();
+                }
+            } else {
+                buf.push(tok);
+            }
+        }
+        if !buf.is_empty() {
+            out.push(buf.join(" "));
         }
     }
-    true
+    if out.is_empty() {
+        vec![expr.to_string()]
+    } else {
+        out
+    }
 }
 
 fn split_filter_clauses(expr: &str) -> Vec<String> {
@@ -766,7 +794,29 @@ fn split_filter_clauses(expr: &str) -> Vec<String> {
 }
 
 fn eval_single_clause(pkt: &PacketRecord, clause: &str) -> bool {
-    let c = clause.trim();
+    let mut c = clause.trim();
+    if c.is_empty() {
+        return true;
+    }
+    let mut negated = false;
+    loop {
+        if let Some(rest) = c.strip_prefix('!') {
+            negated = !negated;
+            c = rest.trim();
+            continue;
+        }
+        if c.len() > 4 && c[..4].eq_ignore_ascii_case("not ") {
+            negated = !negated;
+            c = c[4..].trim();
+            continue;
+        }
+        break;
+    }
+    let res = eval_positive_clause(pkt, c);
+    if negated { !res } else { res }
+}
+
+fn eval_positive_clause(pkt: &PacketRecord, c: &str) -> bool {
     if c.is_empty() {
         return true;
     }
@@ -1253,6 +1303,13 @@ mod tests {
         assert!(!matches_display_filter(&pkt, "ip == 1.1.1.1"));
         assert!(!matches_display_filter(&pkt, "udp && dns"));
         assert!(matches_display_filter(&pkt, "JP-HY2"));
+        assert!(matches_display_filter(&pkt, "dns || tls"));
+        assert!(matches_display_filter(&pkt, "dns or tls"));
+        assert!(!matches_display_filter(&pkt, "dns || quic"));
+        assert!(matches_display_filter(&pkt, "!dns && tcp"));
+        assert!(!matches_display_filter(&pkt, "!tls"));
+        assert!(matches_display_filter(&pkt, "!error"));
+        assert!(matches_display_filter(&pkt, "not udp and port == 443"));
     }
 
     #[test]

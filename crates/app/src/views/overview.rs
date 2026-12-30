@@ -483,6 +483,92 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ),
                 ),
         )
+        // Row 3b: Exit IP & Connectivity Verification (Surge / Clash Verge style)
+        .child(inset_group(
+            "出口 IP 与分流验证",
+            Some(
+                app.exit_ip_info
+                    .as_ref()
+                    .map(|i| format!("上次检测 {}", i.checked_at))
+                    .unwrap_or_else(|| "并发比对直连与代理真实出口 IP".into())
+                    .into(),
+            ),
+            div()
+                .px_3p5()
+                .py_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_6()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child("直连出口 IP"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::sys_green())
+                                        .child(match &app.exit_ip_info {
+                                            Some(info) => match info.direct_ms {
+                                                Some(ms) => format!("{} ({}ms)", info.direct_ip, ms),
+                                                None => info.direct_ip.clone(),
+                                            },
+                                            None => "未检测".into(),
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child("代理出口 IP"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::sys_blue())
+                                        .child(match &app.exit_ip_info {
+                                            Some(info) => match info.proxy_ms {
+                                                Some(ms) => format!("{} ({}ms)", info.proxy_ip, ms),
+                                                None => info.proxy_ip.clone(),
+                                            },
+                                            None => "未检测".into(),
+                                        }),
+                                ),
+                        ),
+                )
+                .child(button_subtle(
+                    "ov-btn-check-ip",
+                    if app.checking_exit_ip { "检测中..." } else { "检测出口 IP" },
+                    cx.listener(|this, _, _, cx| {
+                        this.run_exit_ip_check();
+                        cx.notify();
+                    }),
+                )),
+        ))
         // Optional expanded sing-box JSON preview
         .children(app.show_config_preview.then(|| {
             inset_group(

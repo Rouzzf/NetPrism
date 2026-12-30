@@ -3,13 +3,13 @@ use crate::components::{
     button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
 };
 use crate::icons::{IconKind, icon};
-use crate::state::{NetPrismApp, NodeSortMode};
+use crate::state::{ActiveModal, NetPrismApp, NodeSortMode};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
-use netprism_core::ProxyProtocol;
+use netprism_core::{PolicyGroupKind, ProxyProtocol};
 
 pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
     let groups = app.config.policy_groups.clone();
@@ -89,6 +89,22 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             }),
                         ))
                         .child(button_subtle(
+                            "btn-add-manual-node",
+                            "+ 添加节点",
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::EditProxyNode(None), window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-add-policy-group",
+                            "+ 策略组",
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::AddPolicyGroup, window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
                             "btn-latency-all",
                             if app.testing_latency {
                                 "测速中..."
@@ -102,6 +118,52 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 cx.notify();
                             }),
                         )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("测速地址:"),
+                        )
+                        .children(
+                            [
+                                ("tu-g", "Google 204", "http://www.gstatic.com/generate_204"),
+                                ("tu-cf", "Cloudflare", "http://cp.cloudflare.com/generate_204"),
+                                ("tu-ap", "Apple", "http://captive.apple.com/hotspot-detect.html"),
+                            ]
+                            .into_iter()
+                            .map(|(id, lbl, url)| {
+                                let active = app.config.url_test_url == url;
+                                if active {
+                                    button_primary(
+                                        id,
+                                        lbl,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_url_test_url(url);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    button_subtle(
+                                        id,
+                                        lbl,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_url_test_url(url);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                }
+                            }),
+                        ),
                 )
                 .children(app.sub_last_feedback.as_ref().map(|(msg, is_err)| {
                     div()
@@ -395,10 +457,15 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                     let gid_fold = group.id.clone();
                     let gid_test = group.id.clone();
                     let gid_best = group.id.clone();
+                    let gid_del = group.id.clone();
                     let is_collapsed = collapsed_groups.contains(&group.id);
                     let is_default_grp = group.tag == default_tag;
+                    let is_auto_grp =
+                        matches!(group.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback);
+                    let live_now = app.live_group_now.get(&group.tag).cloned();
                     let selected = group.selected.clone();
                     let tag_set = group.tag.clone();
+                    let can_delete_grp = group.tag != "Proxy";
 
                     let mut members = group.members;
                     members.retain(|m| {
@@ -480,7 +547,15 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             theme::tint_teal(),
                                         ))
                                         .child(pill_badge(
-                                            format!("当前: {} ({} 项)", selected, members.len()),
+                                            if is_auto_grp {
+                                                format!(
+                                                    "自动选中: {} ({} 项)",
+                                                    live_now.as_deref().unwrap_or(selected.as_str()),
+                                                    members.len()
+                                                )
+                                            } else {
+                                                format!("当前: {} ({} 项)", selected, members.len())
+                                            },
                                             theme::sys_green(),
                                             theme::tint_green(),
                                         )),
@@ -514,7 +589,17 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 this.set_default_outbound(&tag_set);
                                                 cx.notify();
                                             }),
-                                        )),
+                                        ))
+                                        .children(can_delete_grp.then(|| {
+                                            button_danger_ghost(
+                                                SharedString::from(format!("grp-del-{}", group.id)),
+                                                "删组",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_policy_group(&gid_del);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })),
                                 ),
                         )
                         .children((!is_collapsed).then(|| {
@@ -638,6 +723,9 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     );
                                     let tag_click = node.tag.clone();
                                     let del_id = node.id.clone();
+                                    let edit_id = node.id.clone();
+                                    let copy_id = node.id.clone();
+                                    let test_id = node.id.clone();
 
                                     let (lat_label, lat_color) = match node.latency_ms {
                                         Some(ms) if ms <= 80 => {
@@ -692,11 +780,22 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 )
                                                 .child(
                                                     div()
+                                                        .id(SharedString::from(format!("nlat-{}", node.id)))
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .hover(|s| s.bg(theme::bg_pill()))
                                                         .font_family(mono_font())
                                                         .text_xs()
                                                         .flex_shrink_0()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(lat_color)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.test_single_node_latency(&test_id);
+                                                            cx.notify();
+                                                        }))
                                                         .child(lat_label),
                                                 ),
                                         )
@@ -739,19 +838,54 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                         )),
                                                 )
                                                 .child(if !is_builtin {
-                                                    button_danger_ghost(
-                                                        SharedString::from(format!(
-                                                            "del-node-{}",
-                                                            node.id
-                                                        )),
-                                                        "删",
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.delete_node(&del_id);
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .into_any_element()
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(button_subtle(
+                                                            SharedString::from(format!(
+                                                                "copy-node-{}",
+                                                                node.id
+                                                            )),
+                                                            "复制",
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.copy_node_uri(&copy_id, cx);
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(button_subtle(
+                                                            SharedString::from(format!(
+                                                                "edit-node-{}",
+                                                                node.id
+                                                            )),
+                                                            "编辑",
+                                                            cx.listener(move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_modal(
+                                                                    ActiveModal::EditProxyNode(Some(
+                                                                        edit_id.clone(),
+                                                                    )),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(button_danger_ghost(
+                                                            SharedString::from(format!(
+                                                                "del-node-{}",
+                                                                node.id
+                                                            )),
+                                                            "删",
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.delete_node(&del_id);
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .into_any_element()
                                                 } else {
                                                     div()
                                                         .text_xs()

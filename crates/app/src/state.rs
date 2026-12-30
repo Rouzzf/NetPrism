@@ -1,7 +1,8 @@
 use crate::charts::TrafficHistory;
 use crate::clash_api::{
-    ActiveConnection, ConnectionsSnapshot, close_connection, fetch_connections, format_rate,
-    select_proxy_group_member, test_proxy_delay,
+    ActiveConnection, ConnectionsSnapshot, ExitIpInfo, check_exit_ip, close_connection,
+    fetch_connections, fetch_proxy_group_now, format_rate, select_proxy_group_member,
+    test_proxy_delay,
 };
 use crate::components::TextField;
 use crate::menubar::{MenuBarAction, MenuBarController};
@@ -10,10 +11,10 @@ use anyhow::Result;
 use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Window};
 use netprism_core::{
     AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy, HostEntry, InboundMode,
-    ProfileStore, ProxyMode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind,
-    SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
-    default_sidebar_items, evaluate_route, normalize_subscription_input, parse_sgmodule,
-    parse_subscription_bundle,
+    PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode, ProxyNode, ProxyProtocol, RewriteRule,
+    RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler, SubscriptionSource, SurgeModule,
+    ThemePreset, UiFontStyle, default_sidebar_items, evaluate_route, export_surge_conf,
+    format_node_uri, normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
@@ -30,14 +31,16 @@ use netprism_mitm::{
     send_repeater_request, start_dns_capture_server, start_mitm_server, start_ponte_server,
 };
 use netprism_platform::{
-    ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp, apply_system_proxy,
-    ca_install_command_preview, default_data_dir, detect_active_system_proxy, detect_lan_ipv4,
-    extract_app_icon_png, get_routing_table_summary, install_ca_cert_interactive,
-    install_daemon_interactive, is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled,
-    is_system_proxy_enabled_for, kill_process_by_pid, list_lan_devices, list_listening_ports,
-    list_network_interfaces, list_running_apps, locate_sing_box, locate_wallpapers_dir,
-    pick_directory_native, pick_image_file_native, resolve_local_tcp_process,
+    ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp,
+    apply_system_proxy_with_bypass, ca_install_command_preview, default_data_dir,
+    detect_active_system_proxy, detect_lan_ipv4, extract_app_icon_png, get_routing_table_summary,
+    install_ca_cert_interactive, install_daemon_interactive, is_ca_trusted, is_daemon_installed,
+    is_ip_forwarding_enabled, is_launch_at_login_enabled, is_system_proxy_enabled_for,
+    kill_process_by_pid, list_lan_devices, list_listening_ports, list_network_interfaces,
+    list_running_apps, locate_sing_box, locate_wallpapers_dir, pick_directory_native,
+    pick_image_file_native, pick_text_file_native, resolve_local_tcp_process,
     run_network_diagnostics, run_traceroute, run_tun_conflict_audit, set_gateway_mode_interactive,
+    set_launch_at_login,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -48,8 +51,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 use uuid::Uuid;
-
-pub const CLASH_CONTROLLER_ADDR: &str = "127.0.0.1:9090";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -147,10 +148,28 @@ pub enum CaptureBodyMode {
     RawHttp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivitySortCol {
+    BytesDesc,
+    UpDesc,
+    DownDesc,
+    HostAsc,
+    ProcessAsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityProtoFilter {
+    All,
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     AddRouteRule,
-    AddRewriteRule,
+    EditRewriteRule(Option<String>),
+    EditProxyNode(Option<String>),
+    AddPolicyGroup,
     AddBreakpointRule,
     AddModule,
     ImportSgModule,
@@ -170,6 +189,7 @@ pub enum PickerTarget {
 pub enum ContextMenuTarget {
     CaptureFlow(CapturedExchange),
     ActiveConn(ActiveConnection),
+    PacketRecord(PacketRecord),
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +304,15 @@ pub struct NetPrismApp {
     pub ca_trusted: bool,
     pub daemon_installed: bool,
     pub system_proxy_applied: bool,
+    pub launch_at_login: bool,
+    pub live_group_now: HashMap<String, String>,
+    pub group_now_slot: Arc<RwLock<Option<HashMap<String, String>>>>,
+    pub exit_ip_info: Option<ExitIpInfo>,
+    pub checking_exit_ip: bool,
+    pub exit_ip_slot: Arc<RwLock<Option<ExitIpInfo>>>,
+    pub activity_sort: ActivitySortCol,
+    pub activity_proto_filter: ActivityProtoFilter,
+    pub cron_last_instant: HashMap<String, Instant>,
     pub egress_socks_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub has_conn_baseline: bool,
     pub pending_sub_refresh_ids: std::collections::VecDeque<String>,
@@ -324,6 +353,25 @@ pub struct NetPrismApp {
     pub node_sort_mode: NodeSortMode,
     pub node_hide_timeout: bool,
     pub collapsed_groups: std::collections::HashSet<String>,
+    pub node_edit_proto: ProxyProtocol,
+    pub node_edit_tls: bool,
+    pub node_edit_skip_cert: bool,
+    pub node_tag_input: Entity<TextField>,
+    pub node_server_input: Entity<TextField>,
+    pub node_port_input: Entity<TextField>,
+    pub node_secret_input: Entity<TextField>,
+    pub node_method_input: Entity<TextField>,
+    pub node_sni_input: Entity<TextField>,
+    pub node_ws_path_input: Entity<TextField>,
+    pub grp_new_kind: PolicyGroupKind,
+    pub grp_name_input: Entity<TextField>,
+    pub grp_members_input: Entity<TextField>,
+    pub rw_del_hdr_input: Entity<TextField>,
+    pub port_mixed_input: Entity<TextField>,
+    pub port_mitm_input: Entity<TextField>,
+    pub port_egress_input: Entity<TextField>,
+    pub port_clash_input: Entity<TextField>,
+    pub sys_bypass_input: Entity<TextField>,
     pub last_capture_len: usize,
     pub last_mitm_bytes: u64,
     pub last_bp_count: usize,
@@ -752,6 +800,22 @@ impl NetPrismApp {
         let initial_eval = None;
 
         let system_proxy_applied = is_system_proxy_enabled_for("127.0.0.1", config.mixed_port);
+        let launch_at_login = is_launch_at_login_enabled();
+        let node_tag_input = cx.new(|cx| TextField::new("节点名称，例如 HK-专线-01", "", cx));
+        let node_server_input = cx.new(|cx| TextField::new("服务器域名或 IP", "", cx));
+        let node_port_input = cx.new(|cx| TextField::new("端口 (1-65535)", "443", cx));
+        let node_secret_input = cx.new(|cx| TextField::new("密码 / UUID", "", cx));
+        let node_method_input = cx.new(|cx| TextField::new("加密方式 / Flow / 用户名", "", cx));
+        let node_sni_input = cx.new(|cx| TextField::new("SNI (可选)", "", cx));
+        let node_ws_path_input = cx.new(|cx| TextField::new("WS/gRPC Path (可选)", "", cx));
+        let grp_name_input = cx.new(|cx| TextField::new("策略组名称，例如 Streaming", "", cx));
+        let grp_members_input = cx.new(|cx| TextField::new("成员名逗号分隔，留空自动加入全部节点", "", cx));
+        let rw_del_hdr_input = cx.new(|cx| TextField::new("删除响应 Header (逗号分隔，如 X-Powered-By)", "", cx));
+        let port_mixed_input = cx.new(|cx| TextField::new("Mixed", config.mixed_port.to_string(), cx));
+        let port_mitm_input = cx.new(|cx| TextField::new("MITM", config.mitm.listen_port.to_string(), cx));
+        let port_egress_input = cx.new(|cx| TextField::new("Egress", config.mitm.egress_socks_port.to_string(), cx));
+        let port_clash_input = cx.new(|cx| TextField::new("Clash API", config.clash_api_port.to_string(), cx));
+        let sys_bypass_input = cx.new(|cx| TextField::new("绕过域名 (逗号分隔)", config.system_proxy_bypass.join(", "), cx));
         let egress_socks_enabled =
             Arc::new(std::sync::atomic::AtomicBool::new(config.proxy_enabled));
         let mut app = Self {
@@ -857,6 +921,15 @@ impl NetPrismApp {
             ca_trusted,
             daemon_installed,
             system_proxy_applied,
+            launch_at_login,
+            live_group_now: HashMap::new(),
+            group_now_slot: Arc::new(RwLock::new(None)),
+            exit_ip_info: None,
+            checking_exit_ip: false,
+            exit_ip_slot: Arc::new(RwLock::new(None)),
+            activity_sort: ActivitySortCol::BytesDesc,
+            activity_proto_filter: ActivityProtoFilter::All,
+            cron_last_instant: HashMap::new(),
             egress_socks_enabled,
             has_conn_baseline: false,
             pending_sub_refresh_ids: std::collections::VecDeque::new(),
@@ -897,6 +970,25 @@ impl NetPrismApp {
             node_sort_mode: NodeSortMode::Default,
             node_hide_timeout: false,
             collapsed_groups: std::collections::HashSet::new(),
+            node_edit_proto: ProxyProtocol::Shadowsocks,
+            node_edit_tls: false,
+            node_edit_skip_cert: false,
+            node_tag_input,
+            node_server_input,
+            node_port_input,
+            node_secret_input,
+            node_method_input,
+            node_sni_input,
+            node_ws_path_input,
+            grp_new_kind: PolicyGroupKind::Select,
+            grp_name_input,
+            grp_members_input,
+            rw_del_hdr_input,
+            port_mixed_input,
+            port_mitm_input,
+            port_egress_input,
+            port_clash_input,
+            sys_bypass_input,
             last_capture_len: 0,
             last_mitm_bytes: 0,
             last_bp_count: 0,
@@ -1208,8 +1300,9 @@ impl NetPrismApp {
                             if app.system_proxy_applied {
                                 app.system_proxy_applied = false;
                                 let port = app.config.mixed_port;
+                                let bypass = app.config.system_proxy_bypass.clone();
                                 app.tokio_rt.spawn_blocking(move || {
-                                    let _ = apply_system_proxy("127.0.0.1", port, false);
+                                    let _ = apply_system_proxy_with_bypass("127.0.0.1", port, false, &bypass);
                                 });
                             }
                             app.log_hub.push("System", LogLevel::Error, msg.clone());
@@ -1539,17 +1632,92 @@ impl NetPrismApp {
                         changed = true;
                     }
 
-                    // 6d. Refresh gateway status when OS action completes is handled in step 4; check periodic cron every 60s.
-                    if app.tick_counter % 240 == 0 {
-                        let due: Vec<String> = app
-                            .config
-                            .cron_scripts
-                            .iter()
-                            .filter(|c| c.enabled && !c.script.trim().is_empty())
-                            .map(|c| c.id.clone())
-                            .collect();
-                        for cid in due {
+                    // 6d. Per-script Cron scheduler (config + enabled modules) & subscription auto-update check.
+                    if app.tick_counter % 40 == 0 {
+                        let now = Instant::now();
+                        let mut due_ids = Vec::new();
+                        for c in app.config.cron_scripts.iter().filter(|c| c.enabled && !c.script.trim().is_empty()) {
+                            let iv = Duration::from_secs(c.interval_secs.max(30));
+                            let ready = app
+                                .cron_last_instant
+                                .get(&c.id)
+                                .map(|last| now.duration_since(*last) >= iv)
+                                .unwrap_or(true);
+                            if ready {
+                                due_ids.push(c.id.clone());
+                            }
+                        }
+                        for m in app.config.modules.iter().filter(|m| m.enabled) {
+                            for c in m.cron_scripts.iter().filter(|c| c.enabled && !c.script.trim().is_empty()) {
+                                let iv = Duration::from_secs(c.interval_secs.max(30));
+                                let ready = app
+                                    .cron_last_instant
+                                    .get(&c.id)
+                                    .map(|last| now.duration_since(*last) >= iv)
+                                    .unwrap_or(true);
+                                if ready {
+                                    due_ids.push(c.id.clone());
+                                }
+                            }
+                        }
+                        for cid in due_ids {
+                            app.cron_last_instant.insert(cid.clone(), now);
                             app.run_cron_script_now(&cid);
+                        }
+                    }
+
+                    // 6e. Auto-refresh subscriptions when `update_interval_hours` elapses.
+                    if app.tick_counter % 240 == 0 && !app.fetching_sub {
+                        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+                        let due_subs: Vec<String> = app
+                            .config
+                            .subscriptions
+                            .iter()
+                            .filter(|s| s.update_interval_hours > 0)
+                            .filter(|s| {
+                                let elapsed = now_unix.saturating_sub(s.last_updated_unix);
+                                s.last_updated_unix == 0 || elapsed >= s.update_interval_hours * 3600
+                            })
+                            .map(|s| s.id.clone())
+                            .collect();
+                        if !due_subs.is_empty() {
+                            app.log_hub.push(
+                                "System",
+                                LogLevel::Info,
+                                format!("触发 {} 个订阅源定时自动更新", due_subs.len()),
+                            );
+                            let mut q: std::collections::VecDeque<String> = due_subs.into_iter().collect();
+                            if let Some(first) = q.pop_front() {
+                                app.pending_sub_refresh_ids = q;
+                                app.refresh_subscription_inner(&first, false);
+                            }
+                        }
+                    }
+
+                    // 6f. Drain Exit IP check & live Clash API policy group `now` state.
+                    if let Some(info) = app
+                        .exit_ip_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.checking_exit_ip = false;
+                        app.status_banner = format!(
+                            "出口 IP 检测完成: 直连 {} / 代理 {}",
+                            info.direct_ip, info.proxy_ip
+                        );
+                        app.exit_ip_info = Some(info);
+                        changed = true;
+                    }
+                    if let Some(gmap) = app
+                        .group_now_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        if app.live_group_now != gmap {
+                            app.live_group_now = gmap;
+                            changed = true;
                         }
                     }
 
@@ -1722,11 +1890,21 @@ impl NetPrismApp {
 
                     // Poll Clash API every 1s when proxy is enabled.
                     if app.config.proxy_enabled && app.tick_counter % 4 == 0 {
+                        let addr = app.clash_controller_addr();
                         let slot = Arc::clone(&app.conn_snapshot_slot);
+                        let poll_groups = app.tick_counter % 12 == 0;
+                        let gslot = Arc::clone(&app.group_now_slot);
                         app.tokio_rt.spawn(async move {
-                            if let Ok(snap) = fetch_connections(CLASH_CONTROLLER_ADDR).await {
+                            if let Ok(snap) = fetch_connections(&addr).await {
                                 if let Ok(mut g) = slot.write() {
                                     *g = Some(snap);
+                                }
+                            }
+                            if poll_groups {
+                                if let Ok(gmap) = fetch_proxy_group_now(&addr).await {
+                                    if let Ok(mut g) = gslot.write() {
+                                        *g = Some(gmap);
+                                    }
                                 }
                             }
                         });
@@ -2329,6 +2507,10 @@ impl NetPrismApp {
         });
     }
 
+    pub fn clash_controller_addr(&self) -> String {
+        format!("127.0.0.1:{}", self.config.clash_api_port)
+    }
+
     pub fn open_modal(
         &mut self,
         modal: ActiveModal,
@@ -2340,7 +2522,55 @@ impl NetPrismApp {
         self.active_picker = None;
         let focus_target = match &modal {
             ActiveModal::AddRouteRule => Some(self.rule_pattern_input.read(cx).focus_handle(cx)),
-            ActiveModal::AddRewriteRule => Some(self.rw_name_input.read(cx).focus_handle(cx)),
+            ActiveModal::EditRewriteRule(None) => {
+                self.rw_name_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_host_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_path_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_body_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_map_remote_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_replace_from_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+                Some(self.rw_name_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditRewriteRule(Some(_)) => {
+                Some(self.rw_name_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditProxyNode(None) => {
+                self.node_edit_proto = ProxyProtocol::Shadowsocks;
+                self.node_edit_tls = false;
+                self.node_edit_skip_cert = false;
+                self.node_tag_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_server_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_port_input.update(cx, |tf, cx| tf.set_value("443", cx));
+                self.node_secret_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_method_input.update(cx, |tf, cx| tf.set_value("aes-256-gcm", cx));
+                self.node_sni_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_ws_path_input.update(cx, |tf, cx| tf.clear(cx));
+                Some(self.node_tag_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditProxyNode(Some(nid)) => {
+                if let Some(n) = self.config.nodes.iter().find(|n| n.id == *nid).cloned() {
+                    self.node_edit_proto = n.protocol;
+                    self.node_edit_tls = n.tls;
+                    self.node_edit_skip_cert = n.skip_cert_verify;
+                    self.node_tag_input.update(cx, |tf, cx| tf.set_value(n.tag, cx));
+                    self.node_server_input.update(cx, |tf, cx| tf.set_value(n.server, cx));
+                    self.node_port_input.update(cx, |tf, cx| tf.set_value(n.port.to_string(), cx));
+                    self.node_secret_input.update(cx, |tf, cx| tf.set_value(n.password_or_uuid, cx));
+                    self.node_method_input.update(cx, |tf, cx| tf.set_value(n.method_or_flow, cx));
+                    self.node_sni_input.update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
+                    self.node_ws_path_input.update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
+                }
+                Some(self.node_tag_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::AddPolicyGroup => {
+                self.grp_new_kind = PolicyGroupKind::Select;
+                self.grp_name_input.update(cx, |tf, cx| tf.clear(cx));
+                self.grp_members_input.update(cx, |tf, cx| tf.clear(cx));
+                Some(self.grp_name_input.read(cx).focus_handle(cx))
+            }
             ActiveModal::AddBreakpointRule => Some(self.bp_path_input.read(cx).focus_handle(cx)),
             ActiveModal::AddModule => Some(self.mod_name_input.read(cx).focus_handle(cx)),
             ActiveModal::ImportSgModule => Some(self.sgmodule_input.read(cx).focus_handle(cx)),
@@ -2588,6 +2818,7 @@ impl NetPrismApp {
                 target_outbound: outbound.to_string(),
                 note: "右键快捷添加".into(),
                 enabled: true,
+                source_id: None,
             },
         );
         self.context_menu = None;
@@ -2643,6 +2874,11 @@ impl NetPrismApp {
         let chaos_delay = cfg.chaos.delay_ms.to_string();
         let chaos_bw = cfg.chaos.bandwidth_kbps.to_string();
         let chaos_drop = cfg.chaos.drop_percent.to_string();
+        let p_mixed = cfg.mixed_port.to_string();
+        let p_mitm = cfg.mitm.listen_port.to_string();
+        let p_egress = cfg.mitm.egress_socks_port.to_string();
+        let p_clash = cfg.clash_api_port.to_string();
+        let bypass_str = cfg.system_proxy_bypass.join(", ");
 
         self.dns_local_input.update(cx, |tf, cx| tf.set_value(local_dns, cx));
         self.dns_remote_input.update(cx, |tf, cx| tf.set_value(remote_dns, cx));
@@ -2656,6 +2892,11 @@ impl NetPrismApp {
         self.chaos_delay_input.update(cx, |tf, cx| tf.set_value(chaos_delay, cx));
         self.chaos_bw_input.update(cx, |tf, cx| tf.set_value(chaos_bw, cx));
         self.chaos_drop_input.update(cx, |tf, cx| tf.set_value(chaos_drop, cx));
+        self.port_mixed_input.update(cx, |tf, cx| tf.set_value(p_mixed, cx));
+        self.port_mitm_input.update(cx, |tf, cx| tf.set_value(p_mitm, cx));
+        self.port_egress_input.update(cx, |tf, cx| tf.set_value(p_egress, cx));
+        self.port_clash_input.update(cx, |tf, cx| tf.set_value(p_clash, cx));
+        self.sys_bypass_input.update(cx, |tf, cx| tf.set_value(bypass_str, cx));
     }
 
     pub fn switch_profile(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2760,6 +3001,7 @@ impl NetPrismApp {
                 target_outbound: "DIRECT".into(),
                 note: name.clone(),
                 enabled: true,
+                source_id: None,
             }],
             rewrite_rules: Vec::new(),
             mitm_hostnames: Vec::new(),
@@ -2947,7 +3189,21 @@ impl NetPrismApp {
     }
 
     pub fn run_cron_script_now(&mut self, id: &str) {
-        let Some(c) = self.config.cron_scripts.iter().find(|c| c.id == id).cloned() else {
+        let found = self
+            .config
+            .cron_scripts
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .or_else(|| {
+                self.config
+                    .modules
+                    .iter()
+                    .flat_map(|m| m.cron_scripts.iter())
+                    .find(|c| c.id == id)
+                    .cloned()
+            });
+        let Some(c) = found else {
             return;
         };
         let kv_path = self.data_dir.join("js-kv-store.json");
@@ -3071,6 +3327,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
         if sync_system_proxy {
             let port = self.config.mixed_port;
+            let bypass = self.config.system_proxy_bypass.clone();
             if enable
                 && matches!(
                     self.config.inbound_mode,
@@ -3081,7 +3338,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 self.system_proxy_applied = true;
                 let os_slot = Arc::clone(&self.os_action_result);
                 self.tokio_rt.spawn_blocking(move || {
-                    if let Ok(ok) = apply_system_proxy("127.0.0.1", port, true) {
+                    if let Ok(ok) = apply_system_proxy_with_bypass("127.0.0.1", port, true, &bypass)
+                    {
                         if let Ok(mut g) = os_slot.write() {
                             *g = Some((ok, false));
                         }
@@ -3091,7 +3349,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 self.system_proxy_applied = false;
                 let os_slot = Arc::clone(&self.os_action_result);
                 self.tokio_rt.spawn_blocking(move || {
-                    if let Ok(ok) = apply_system_proxy("127.0.0.1", port, false) {
+                    if let Ok(ok) =
+                        apply_system_proxy_with_bypass("127.0.0.1", port, false, &bypass)
+                    {
                         if let Ok(mut g) = os_slot.write() {
                             *g = Some((ok, false));
                         }
@@ -3175,9 +3435,10 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.toggle_proxy_inner(false);
         }
         let port = self.config.mixed_port;
+        let bypass = self.config.system_proxy_bypass.clone();
         let slot = Arc::clone(&self.os_action_result);
         self.tokio_rt.spawn_blocking(move || {
-            let msg = match apply_system_proxy("127.0.0.1", port, next) {
+            let msg = match apply_system_proxy_with_bypass("127.0.0.1", port, next, &bypass) {
                 Ok(ok) => ok,
                 Err(e) => format!("系统代理操作失败: {}", e),
             };
@@ -3269,16 +3530,18 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     pub fn kill_connection(&mut self, id: &str) {
         let id_owned = id.to_string();
+        let addr = self.clash_controller_addr();
         self.tokio_rt.spawn(async move {
-            let _ = close_connection(CLASH_CONTROLLER_ADDR, Some(&id_owned)).await;
+            let _ = close_connection(&addr, Some(&id_owned)).await;
         });
         self.active_connections.retain(|c| c.id != id);
         self.status_banner = "已断开指定连接".into();
     }
 
     pub fn kill_all_connections(&mut self) {
+        let addr = self.clash_controller_addr();
         self.tokio_rt.spawn(async move {
-            let _ = close_connection(CLASH_CONTROLLER_ADDR, None).await;
+            let _ = close_connection(&addr, None).await;
         });
         self.active_connections.clear();
         self.status_banner = "已断开全部活跃连接".into();
@@ -3646,11 +3909,10 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if self.config.proxy_enabled {
             if let Some(tag) = group_tag {
                 let m = member.to_string();
+                let addr = self.clash_controller_addr();
                 let log_hub = Arc::clone(&self.log_hub);
                 self.tokio_rt.spawn(async move {
-                    if let Err(err) =
-                        select_proxy_group_member(CLASH_CONTROLLER_ADDR, &tag, &m).await
-                    {
+                    if let Err(err) = select_proxy_group_member(&addr, &tag, &m).await {
                         log_hub.push(
                             "System",
                             LogLevel::Warn,
@@ -3822,6 +4084,11 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.config
             .nodes
             .retain(|n| n.source_id.as_deref() != Some(sub_id));
+        let before_rules = self.config.route_rules.len();
+        self.config
+            .route_rules
+            .retain(|r| r.source_id.as_deref() != Some(sub_id));
+        let removed_rules = before_rules.saturating_sub(self.config.route_rules.len());
         if !removed_tags.is_empty() {
             for grp in &mut self.config.policy_groups {
                 grp.members.retain(|m| !removed_tags.contains(m));
@@ -3857,8 +4124,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
         }
         self.status_banner = format!(
-            "已移除订阅源并清理 {} 个关联节点",
-            removed_tags.len()
+            "已移除订阅源并清理 {} 个节点 / {} 条规则",
+            removed_tags.len(),
+            removed_rules
         );
         self.recompile();
     }
@@ -3898,6 +4166,33 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.run_latency_test_for_tags(None);
     }
 
+    pub fn test_single_node_latency(&mut self, node_id: &str) {
+        if let Some(tag) = self
+            .config
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| n.tag.clone())
+        {
+            self.run_latency_test_for_tags(Some(vec![tag]));
+        }
+    }
+
+    pub fn set_url_test_url(&mut self, url: &str) {
+        let clean = url.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.config.url_test_url = clean.clone();
+        for g in &mut self.config.policy_groups {
+            if matches!(g.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback) {
+                g.test_url = clean.clone();
+            }
+        }
+        self.status_banner = format!("测速地址已设为: {}", clean);
+        self.recompile();
+    }
+
     pub fn run_group_latency_test(&mut self, group_id: &str) {
         let tags: Option<Vec<String>> = self
             .config
@@ -3913,6 +4208,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         }
         let use_clash_api = self.config.proxy_enabled;
+        let controller_addr = self.clash_controller_addr();
+        let test_url = self.config.url_test_url.clone();
         self.testing_latency = true;
         self.status_banner = if use_clash_api {
             "正在通过 Clash API 并发 URL-Test 真实延迟...".into()
@@ -3938,18 +4235,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let mut handles = Vec::new();
             for (id, tag, host, port, proto) in targets {
                 let res_ref = Arc::clone(&results);
+                let c_addr = controller_addr.clone();
+                let t_url = test_url.clone();
                 handles.push(tokio::spawn(async move {
                     let lat = match proto {
                         ProxyProtocol::Direct => Some(1),
                         ProxyProtocol::Block => None,
-                        _ if use_clash_api => test_proxy_delay(
-                            CLASH_CONTROLLER_ADDR,
-                            &tag,
-                            "http://www.gstatic.com/generate_204",
-                            5000,
-                        )
-                        .await
-                        .ok(),
+                        _ if use_clash_api => test_proxy_delay(&c_addr, &tag, &t_url, 5000)
+                            .await
+                            .ok(),
                         _ if host.is_empty() || port == 0 => None,
                         _ => {
                             let start = Instant::now();
@@ -4137,9 +4431,24 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         }
                     }
                 }
+                let mut added_rules = 0;
+                if !bundle.rules.is_empty() {
+                    if let Some(ref sid) = source_id_opt {
+                        self.config
+                            .route_rules
+                            .retain(|r| r.source_id.as_deref() != Some(sid.as_str()));
+                    }
+                    // Append subscription rules AFTER user custom rules so user overrides always win.
+                    for mut rr in bundle.rules {
+                        rr.source_id = source_id_opt.clone();
+                        self.config.route_rules.push(rr);
+                        added_rules += 1;
+                    }
+                }
                 if let Some((url, meta)) = source_meta {
                     let sid = source_id_opt.unwrap_or_else(|| Uuid::new_v4().to_string());
                     let now_ts = chrono::Local::now().format("%H:%M:%S").to_string();
+                    let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
                     let display_name = meta
                         .filename
                         .filter(|s| !s.trim().is_empty())
@@ -4154,6 +4463,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     {
                         existing.name = display_name;
                         existing.last_updated = now_ts;
+                        existing.last_updated_unix = now_unix;
                         existing.node_count = total_parsed;
                         if let Some(u) = meta.upload_bytes {
                             existing.upload_bytes = u;
@@ -4179,6 +4489,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                             name: display_name,
                             url,
                             last_updated: now_ts,
+                            last_updated_unix: now_unix,
                             node_count: total_parsed,
                             upload_bytes: meta.upload_bytes.unwrap_or(0),
                             download_bytes: meta.download_bytes.unwrap_or(0),
@@ -4190,7 +4501,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     }
                 }
                 let grp_note = if added_groups > 0 {
-                    format!("，导入 {} 个策略组", added_groups)
+                    format!("，{} 个策略组", added_groups)
+                } else {
+                    String::new()
+                };
+                let rule_note = if added_rules > 0 {
+                    format!("，{} 条规则", added_rules)
                 } else {
                     String::new()
                 };
@@ -4202,8 +4518,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     String::new()
                 };
                 let msg = format!(
-                    "订阅导入成功：解析 {} 个节点，写入 {} 个{}{}",
-                    total_parsed, added, sync_note, grp_note
+                    "订阅导入成功：{} 个节点{}{}{}",
+                    added, sync_note, grp_note, rule_note
                 );
                 self.log_hub.push("System", LogLevel::Info, msg.clone());
                 self.sub_last_feedback = Some((msg.clone(), false));
@@ -4373,6 +4689,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             target_outbound: self.new_rule_target.clone(),
             note: "用户自定义规则".into(),
             enabled: true,
+            source_id: None,
         };
         self.config.route_rules.insert(0, rule);
         self.rule_pattern_input.update(cx, |tf, cx| tf.clear(cx));
@@ -4412,6 +4729,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     target_outbound: outbound.to_string(),
                     note: note.to_string(),
                     enabled: true,
+                    source_id: None,
                 },
             );
             self.status_banner = format!(
@@ -4529,7 +4847,233 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
 
     // ---- Rewrite ----
 
-    pub fn add_rewrite_rule(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn save_proxy_node(
+        &mut self,
+        editing_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tag = self.node_tag_input.read(cx).value().trim().to_string();
+        let server = self.node_server_input.read(cx).value().trim().to_string();
+        let port = self
+            .node_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        if tag.is_empty() || server.is_empty() || port == 0 {
+            self.status_banner = "请填写节点名称、服务器地址与有效端口 (1-65535)".into();
+            return false;
+        }
+        let secret = self.node_secret_input.read(cx).value().trim().to_string();
+        let method = self.node_method_input.read(cx).value().trim().to_string();
+        let sni_raw = self.node_sni_input.read(cx).value().trim().to_string();
+        let ws_raw = self.node_ws_path_input.read(cx).value().trim().to_string();
+        let node = ProxyNode {
+            id: editing_id
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().to_string()[..8])),
+            tag: tag.clone(),
+            protocol: self.node_edit_proto,
+            server,
+            port,
+            password_or_uuid: secret,
+            method_or_flow: method,
+            tls: self.node_edit_tls,
+            sni: (!sni_raw.is_empty()).then_some(sni_raw),
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: self.node_edit_proto.supports_udp(),
+            latency_ms: None,
+            skip_cert_verify: self.node_edit_skip_cert,
+            network: (!ws_raw.is_empty()).then(|| "ws".into()),
+            ws_path: (!ws_raw.is_empty()).then_some(ws_raw),
+            ws_host: None,
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
+            source_id: None,
+        };
+        if let Some(eid) = editing_id {
+            if let Some(existing) = self.config.nodes.iter_mut().find(|n| n.id == eid) {
+                let old_tag = existing.tag.clone();
+                *existing = node;
+                if old_tag != tag {
+                    for g in &mut self.config.policy_groups {
+                        for m in &mut g.members {
+                            if *m == old_tag {
+                                *m = tag.clone();
+                            }
+                        }
+                        if g.selected == old_tag {
+                            g.selected = tag.clone();
+                        }
+                    }
+                }
+            }
+            self.status_banner = format!("已更新节点: {}", tag);
+        } else {
+            if let Some(g) = self.config.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
+                if !g.members.contains(&tag) {
+                    g.members.push(tag.clone());
+                }
+            }
+            self.config.nodes.push(node);
+            self.status_banner = format!("已添加手动节点: {}", tag);
+        }
+        self.recompile();
+        true
+    }
+
+    pub fn copy_node_uri(&mut self, node_id: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.config.nodes.iter().find(|n| n.id == node_id) {
+            let uri = format_node_uri(n);
+            cx.write_to_clipboard(ClipboardItem::new_string(uri));
+            self.status_banner = format!("已复制节点分享链接: {}", n.tag);
+        }
+    }
+
+    pub fn add_policy_group(&mut self, cx: &mut Context<Self>) -> bool {
+        let name = self.grp_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.status_banner = "请输入策略组名称".into();
+            return false;
+        }
+        if self.config.policy_groups.iter().any(|g| g.tag == name) {
+            self.status_banner = format!("策略组 [{}] 已存在", name);
+            return false;
+        }
+        let raw_members = self.grp_members_input.read(cx).value().trim().to_string();
+        let members: Vec<String> = if raw_members.is_empty() {
+            let mut all: Vec<String> = self
+                .config
+                .nodes
+                .iter()
+                .filter(|n| n.protocol != ProxyProtocol::Block)
+                .map(|n| n.tag.clone())
+                .collect();
+            if all.is_empty() {
+                all.push("DIRECT".into());
+            }
+            all
+        } else {
+            raw_members
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let selected = members[0].clone();
+        self.config.policy_groups.push(PolicyGroup {
+            id: format!("grp-{}", &Uuid::new_v4().to_string()[..8]),
+            tag: name.clone(),
+            kind: self.grp_new_kind,
+            members,
+            selected,
+            test_url: self.config.url_test_url.clone(),
+        });
+        self.grp_name_input.update(cx, |tf, cx| tf.clear(cx));
+        self.grp_members_input.update(cx, |tf, cx| tf.clear(cx));
+        self.status_banner = format!("已创建策略组: {}", name);
+        self.recompile();
+        true
+    }
+
+    pub fn delete_policy_group(&mut self, group_id: &str) {
+        let Some(tag) = self
+            .config
+            .policy_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.tag.clone())
+        else {
+            return;
+        };
+        if tag == "Proxy" {
+            self.status_banner = "内置 Proxy 策略组不可删除".into();
+            return;
+        }
+        self.config.policy_groups.retain(|g| g.id != group_id);
+        for g in &mut self.config.policy_groups {
+            g.members.retain(|m| m != &tag);
+            if g.members.is_empty() {
+                g.members.push("DIRECT".into());
+            }
+            if g.selected == tag {
+                g.selected = g.members[0].clone();
+            }
+        }
+        if self.config.default_outbound == tag {
+            self.config.default_outbound = "Proxy".into();
+        }
+        self.status_banner = format!("已删除策略组: {}", tag);
+        self.recompile();
+    }
+
+    pub fn open_edit_rewrite_modal(
+        &mut self,
+        rule_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(r) = self
+            .config
+            .rewrite_rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+        {
+            self.rw_name_input.update(cx, |tf, cx| tf.set_value(r.name, cx));
+            self.rw_host_input.update(cx, |tf, cx| tf.set_value(r.host_contains, cx));
+            self.rw_path_input.update(cx, |tf, cx| tf.set_value(r.path_contains, cx));
+            self.rw_body_input
+                .update(cx, |tf, cx| tf.set_value(r.map_local_body.unwrap_or_default(), cx));
+            self.rw_map_remote_input
+                .update(cx, |tf, cx| tf.set_value(r.map_remote_url.unwrap_or_default(), cx));
+            self.rw_replace_from_input
+                .update(cx, |tf, cx| tf.set_value(r.body_replace_from.unwrap_or_default(), cx));
+            self.rw_replace_to_input
+                .update(cx, |tf, cx| tf.set_value(r.body_replace_to.unwrap_or_default(), cx));
+            self.rw_del_hdr_input
+                .update(cx, |tf, cx| tf.set_value(r.del_response_headers.join(", "), cx));
+            self.rw_script_input
+                .update(cx, |tf, cx| tf.set_value(r.script.unwrap_or_default(), cx));
+            self.open_modal(ActiveModal::EditRewriteRule(Some(rule_id.to_string())), window, cx);
+        }
+    }
+
+    pub fn quick_create_rewrite_from_flow(
+        &mut self,
+        ex: &CapturedExchange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rw_name_input
+            .update(cx, |tf, cx| tf.set_value(format!("改写 {}", ex.path), cx));
+        self.rw_host_input
+            .update(cx, |tf, cx| tf.set_value(ex.host.clone(), cx));
+        self.rw_path_input
+            .update(cx, |tf, cx| tf.set_value(ex.path.clone(), cx));
+        self.rw_body_input
+            .update(cx, |tf, cx| tf.set_value(ex.resp_body_preview.clone(), cx));
+        self.rw_map_remote_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_replace_from_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+        self.context_menu = None;
+        self.active_tab = ActiveTab::Capture;
+        self.capture_sub_tab = CaptureSubTab::Rewrites;
+        self.open_modal(ActiveModal::EditRewriteRule(None), window, cx);
+    }
+
+    pub fn save_rewrite_rule(
+        &mut self,
+        editing_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let name = self.rw_name_input.read(cx).value().trim().to_string();
         let host = self.rw_host_input.read(cx).value().trim().to_string();
         let path = self.rw_path_input.read(cx).value().trim().to_string();
@@ -4537,10 +5081,23 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let map_remote = self.rw_map_remote_input.read(cx).value().trim().to_string();
         let rep_from = self.rw_replace_from_input.read(cx).value().trim().to_string();
         let rep_to = self.rw_replace_to_input.read(cx).value().to_string();
+        let del_hdrs: Vec<String> = self
+            .rw_del_hdr_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let script = self.rw_script_input.read(cx).value().trim().to_string();
 
-        if name.is_empty() && path.is_empty() && host.is_empty() && script.is_empty() {
-            self.status_banner = "请至少填写规则名称、匹配条件或脚本".into();
+        if name.is_empty()
+            && path.is_empty()
+            && host.is_empty()
+            && script.is_empty()
+            && del_hdrs.is_empty()
+        {
+            self.status_banner = "请至少填写规则名称、匹配条件、删除头或脚本".into();
             return false;
         }
 
@@ -4554,33 +5111,54 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let is_map_remote = !map_remote.is_empty();
         let is_body_replace = !rep_from.is_empty();
         let has_script = !script.is_empty();
-        self.config.rewrite_rules.insert(
-            0,
-            RewriteRule {
-                id: Uuid::new_v4().to_string(),
-                name: rule_name.clone(),
-                enabled: true,
-                host_contains: host,
-                path_contains: path,
-                add_request_headers: if is_map_local || is_map_remote || is_body_replace || has_script {
-                    Vec::new()
-                } else {
-                    vec![("X-NetPrism-Rewrite".into(), "1".into())]
-                },
-                add_response_headers: vec![("X-Intercepted-By".into(), "NetPrism".into())],
-                map_local_status: is_map_local.then_some(200),
-                map_local_body: is_map_local.then_some(body),
-                map_local_content_type: is_map_local.then_some("application/json".into()),
-                map_remote_url: is_map_remote.then_some(map_remote),
-                body_replace_from: is_body_replace.then_some(rep_from),
-                body_replace_to: is_body_replace.then_some(rep_to),
-                script: has_script.then_some(script),
-                script_url: None,
-                url_regex: None,
-                url_redirect: None,
-                reject: false,
+        let new_rule = RewriteRule {
+            id: editing_id
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name: rule_name.clone(),
+            enabled: true,
+            host_contains: host,
+            path_contains: path,
+            add_request_headers: if is_map_local
+                || is_map_remote
+                || is_body_replace
+                || has_script
+                || !del_hdrs.is_empty()
+            {
+                Vec::new()
+            } else {
+                vec![("X-NetPrism-Rewrite".into(), "1".into())]
             },
-        );
+            del_request_headers: Vec::new(),
+            add_response_headers: if del_hdrs.is_empty() {
+                vec![("X-Intercepted-By".into(), "NetPrism".into())]
+            } else {
+                Vec::new()
+            },
+            del_response_headers: del_hdrs,
+            map_local_status: is_map_local.then_some(200),
+            map_local_body: is_map_local.then_some(body),
+            map_local_content_type: is_map_local.then_some("application/json".into()),
+            map_remote_url: is_map_remote.then_some(map_remote),
+            body_replace_from: is_body_replace.then_some(rep_from),
+            body_replace_to: is_body_replace.then_some(rep_to),
+            script: has_script.then_some(script),
+            script_url: None,
+            url_regex: None,
+            url_redirect: None,
+            url_redirect_status: None,
+            reject: false,
+        };
+
+        if let Some(eid) = editing_id {
+            if let Some(existing) = self.config.rewrite_rules.iter_mut().find(|r| r.id == eid) {
+                *existing = new_rule;
+            }
+            self.status_banner = format!("已更新改包规则: {}", rule_name);
+        } else {
+            self.config.rewrite_rules.insert(0, new_rule);
+            self.status_banner = format!("已添加改包规则: {}", rule_name);
+        }
 
         self.rw_name_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_host_input.update(cx, |tf, cx| tf.clear(cx));
@@ -4589,10 +5167,178 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.rw_map_remote_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_replace_from_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!("已添加改包规则: {}", rule_name);
         self.recompile();
         true
+    }
+
+    pub fn save_ports_and_bypass(&mut self, cx: &Context<Self>) {
+        let mixed = self.port_mixed_input.read(cx).value().trim().parse::<u16>().unwrap_or(0);
+        let mitm = self.port_mitm_input.read(cx).value().trim().parse::<u16>().unwrap_or(0);
+        let egress = self.port_egress_input.read(cx).value().trim().parse::<u16>().unwrap_or(0);
+        let clash = self.port_clash_input.read(cx).value().trim().parse::<u16>().unwrap_or(0);
+        let ports = [mixed, mitm, egress, clash];
+        if ports.iter().any(|&p| p < 1024) {
+            self.status_banner = "端口必须位于 1024–65535 之间".into();
+            return;
+        }
+        let uniq: std::collections::HashSet<u16> = ports.into_iter().collect();
+        if uniq.len() != 4 {
+            self.status_banner = "Mixed / MITM / Egress / Clash API 端口不可重复".into();
+            return;
+        }
+        let bypass: Vec<String> = self
+            .sys_bypass_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mitm_port_changed = self.config.mitm.listen_port != mitm;
+        self.config.mixed_port = mixed;
+        self.config.mitm.listen_port = mitm;
+        self.config.mitm.egress_socks_port = egress;
+        self.config.clash_api_port = clash;
+        self.config.system_proxy_bypass = bypass.clone();
+
+        if self.system_proxy_applied {
+            let slot = Arc::clone(&self.os_action_result);
+            self.tokio_rt.spawn_blocking(move || {
+                if let Ok(ok) = apply_system_proxy_with_bypass("127.0.0.1", mixed, true, &bypass) {
+                    if let Ok(mut g) = slot.write() {
+                        *g = Some((ok, false));
+                    }
+                }
+            });
+        }
+        if mitm_port_changed && self.mitm_handle.is_some() {
+            self.toggle_mitm();
+            self.toggle_mitm();
+        }
+        self.status_banner = format!(
+            "已保存端口 (Mixed :{} / MITM :{} / Egress :{} / API :{}) 与 {} 项绕过域名",
+            mixed,
+            mitm,
+            egress,
+            clash,
+            self.config.system_proxy_bypass.len()
+        );
+        self.recompile();
+    }
+
+    pub fn toggle_launch_at_login(&mut self) {
+        let next = !self.launch_at_login;
+        match set_launch_at_login(next) {
+            Ok(msg) => {
+                self.launch_at_login = next;
+                self.status_banner = msg;
+            }
+            Err(e) => {
+                self.status_banner = format!("开机自启设置失败: {}", e);
+            }
+        }
+    }
+
+    pub fn run_exit_ip_check(&mut self) {
+        if self.checking_exit_ip {
+            return;
+        }
+        self.checking_exit_ip = true;
+        let proxy_port = self.config.proxy_enabled.then_some(self.config.mixed_port);
+        let slot = Arc::clone(&self.exit_ip_slot);
+        self.status_banner = "正在并发检测直连与代理出口 IP...".into();
+        self.tokio_rt.spawn(async move {
+            let info = check_exit_ip(proxy_port).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(info);
+            }
+        });
+    }
+
+    pub fn export_profile_json(&mut self, cx: &mut Context<Self>) {
+        let dir = self.data_dir.join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(format!(
+            "netprism-profile-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        match self.config.save_to_file(&file) {
+            Ok(()) => {
+                let p = file.display().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+                self.status_banner = format!("已导出 JSON 备份并复制路径: {}", p);
+            }
+            Err(e) => self.status_banner = format!("导出 JSON 失败: {}", e),
+        }
+    }
+
+    pub fn export_profile_surge_conf(&mut self, cx: &mut Context<Self>) {
+        let dir = self.data_dir.join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(format!(
+            "netprism-{}.conf",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let text = export_surge_conf(&self.config);
+        match std::fs::write(&file, text) {
+            Ok(()) => {
+                let p = file.display().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+                self.status_banner = format!("已导出 Surge .conf 并复制路径: {}", p);
+            }
+            Err(e) => self.status_banner = format!("导出 Surge 配置失败: {}", e),
+        }
+    }
+
+    pub fn import_profile_json(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = pick_text_file_native("选择 NetPrism JSON 备份或 Surge .conf 文件") else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            self.status_banner = format!("无法读取文件: {}", path);
+            return;
+        };
+        if let Ok(loaded) = serde_json::from_str::<AppConfig>(&raw) {
+            let name = std::path::Path::new(&path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "导入配置".into());
+            if let Ok(entry) = self
+                .profile_store
+                .create_profile(&self.data_dir, &name, &loaded)
+            {
+                let was_proxy = self.config.proxy_enabled;
+                self.config = loaded;
+                self.config.proxy_enabled = was_proxy;
+                self.sync_ui_theme();
+                self.sync_config_inputs(cx);
+                self.status_banner = format!("已导入并切换至 Profile: {}", entry.name);
+                self.recompile();
+            }
+        } else {
+            self.merge_subscription_payload(&raw, None);
+        }
+    }
+
+    pub fn duplicate_active_profile(&mut self) {
+        let name = format!("{} 副本", self.profile_store.active_name());
+        let seed = self.config.clone();
+        if let Ok(entry) = self
+            .profile_store
+            .create_profile(&self.data_dir, &name, &seed)
+        {
+            self.status_banner = format!("已复制并切换至: {}", entry.name);
+            self.recompile();
+        }
+    }
+
+    pub fn filter_packets_by(&mut self, expr: String, cx: &mut Context<Self>) {
+        self.wireshark_filter_input
+            .update(cx, |tf, cx| tf.set_value(expr, cx));
+        self.context_menu = None;
     }
 
     pub fn toggle_rewrite_rule(&mut self, rule_id: &str) {
@@ -4733,7 +5479,12 @@ impl Drop for NetPrismApp {
             });
         }
         if self.system_proxy_applied {
-            let _ = apply_system_proxy("127.0.0.1", self.config.mixed_port, false);
+            let _ = apply_system_proxy_with_bypass(
+                "127.0.0.1",
+                self.config.mixed_port,
+                false,
+                &self.config.system_proxy_bypass,
+            );
         }
     }
 }

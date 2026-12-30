@@ -1165,42 +1165,269 @@ fn render_modal_sheet(
                 ActiveModal::AddRouteRule,
             )
         }
-        ActiveModal::AddRewriteRule => (
-            "新增改包规则 (Rewrite / Map / Script)",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(app.rw_name_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(div().flex_1().child(app.rw_host_input.clone()))
-                        .child(div().flex_1().child(app.rw_path_input.clone())),
-                )
-                .child(app.rw_body_input.clone())
-                .child(app.rw_map_remote_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(div().flex_1().child(app.rw_replace_from_input.clone()))
-                        .child(div().flex_1().child(app.rw_replace_to_input.clone())),
-                )
-                .child(app.rw_script_input.clone())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_tertiary())
-                        .child("支持完整 Surge JS ($request/$response/$done/console.log) 或精简 DSL (resp.json_set)"),
-                )
-                .into_any_element(),
-            "添加改包规则",
-            ActiveModal::AddRewriteRule,
-        ),
+        ActiveModal::EditRewriteRule(editing_id) => {
+            let is_edit = editing_id.is_some();
+            (
+                if is_edit {
+                    "编辑改包规则 (Rewrite / Map / Script)"
+                } else {
+                    "新增改包规则 (Rewrite / Map / Script)"
+                },
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("模板:"),
+                            )
+                            .child(button_subtle(
+                                "rwt-mock",
+                                "JSON Mock",
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("Mock JSON 响应", cx));
+                                    this.rw_path_input.update(cx, |tf, cx| tf.set_value("/api/config", cx));
+                                    this.rw_body_input.update(cx, |tf, cx| tf.set_value(r#"{"ok":true,"mock":true}"#, cx));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "rwt-del-hdr",
+                                "删响应头",
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("移除安全限制头", cx));
+                                    this.rw_del_hdr_input.update(cx, |tf, cx| tf.set_value("X-Powered-By, Content-Security-Policy", cx));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "rwt-js",
+                                "Surge JS",
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("JS 修改 JSON 字段", cx));
+                                    this.rw_script_input.update(cx, |tf, cx| {
+                                        tf.set_value(
+                                            r#"let o = JSON.parse($response.body); o.vip = true; $done({body: JSON.stringify(o)});"#,
+                                            cx,
+                                        )
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(app.rw_name_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.rw_host_input.clone()))
+                            .child(div().flex_1().child(app.rw_path_input.clone())),
+                    )
+                    .child(app.rw_body_input.clone())
+                    .child(app.rw_map_remote_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.rw_replace_from_input.clone()))
+                            .child(div().flex_1().child(app.rw_replace_to_input.clone())),
+                    )
+                    .child(app.rw_del_hdr_input.clone())
+                    .child(app.rw_script_input.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_tertiary())
+                            .child("支持多条规则叠加生效；支持完整 Surge JS ($request/$response/$done) 或精简 DSL (resp.json_set)"),
+                    )
+                    .into_any_element(),
+                if is_edit { "保存修改" } else { "添加改包规则" },
+                ActiveModal::EditRewriteRule(editing_id),
+            )
+        }
+        ActiveModal::EditProxyNode(editing_id) => {
+            use netprism_core::ProxyProtocol;
+            let is_edit = editing_id.is_some();
+            let cur_proto = app.node_edit_proto;
+            let protos = [
+                ProxyProtocol::Shadowsocks,
+                ProxyProtocol::Trojan,
+                ProxyProtocol::Vless,
+                ProxyProtocol::Vmess,
+                ProxyProtocol::Hysteria2,
+                ProxyProtocol::Tuic,
+                ProxyProtocol::Socks5,
+                ProxyProtocol::Http,
+            ];
+            (
+                if is_edit { "编辑代理节点" } else { "手动添加代理节点" },
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(protos.into_iter().map(|p| {
+                                let active = cur_proto == p;
+                                div()
+                                    .id(SharedString::from(format!("np-proto-{}", p.short_label())))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if active { theme::sys_blue() } else { theme::bg_pill() })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        theme::text_on_accent()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.node_edit_proto = p;
+                                        if matches!(
+                                            p,
+                                            ProxyProtocol::Trojan
+                                                | ProxyProtocol::Hysteria2
+                                                | ProxyProtocol::Tuic
+                                        ) {
+                                            this.node_edit_tls = true;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(p.short_label())
+                            })),
+                    )
+                    .child(app.node_tag_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.node_server_input.clone()))
+                            .child(div().w(px(120.0)).child(app.node_port_input.clone())),
+                    )
+                    .child(app.node_secret_input.clone())
+                    .child(app.node_method_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.node_sni_input.clone()))
+                            .child(div().flex_1().child(app.node_ws_path_input.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(button_subtle(
+                                "np-toggle-tls",
+                                if app.node_edit_tls { "✓ 启用 TLS" } else { "关闭 TLS" },
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.node_edit_tls = !this.node_edit_tls;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "np-toggle-insecure",
+                                if app.node_edit_skip_cert {
+                                    "✓ 跳过证书校验"
+                                } else {
+                                    "校验 TLS 证书"
+                                },
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.node_edit_skip_cert = !this.node_edit_skip_cert;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+                if is_edit { "保存节点" } else { "添加节点" },
+                ActiveModal::EditProxyNode(editing_id),
+            )
+        }
+        ActiveModal::AddPolicyGroup => {
+            use netprism_core::PolicyGroupKind;
+            let cur_kind = app.grp_new_kind;
+            (
+                "新建策略组 (Policy Group)",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .children(
+                                [
+                                    (PolicyGroupKind::Select, "手动选择 (select)"),
+                                    (PolicyGroupKind::UrlTest, "自动测速 (url-test)"),
+                                    (PolicyGroupKind::Fallback, "故障转移 (fallback)"),
+                                ]
+                                .into_iter()
+                                .map(|(k, lbl)| {
+                                    let active = cur_kind == k;
+                                    div()
+                                        .id(SharedString::from(format!("ng-k-{:?}", k)))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(if active { theme::sys_blue() } else { theme::bg_pill() })
+                                        .text_xs()
+                                        .text_color(if active {
+                                            theme::text_on_accent()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.grp_new_kind = k;
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ),
+                    )
+                    .child(app.grp_name_input.clone())
+                    .child(app.grp_members_input.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_tertiary())
+                            .child("成员名留空时自动纳入当前全部可用节点。"),
+                    )
+                    .into_any_element(),
+                "创建策略组",
+                ActiveModal::AddPolicyGroup,
+            )
+        }
         ActiveModal::AddBreakpointRule => (
             "新增断点拦截规则",
             div()
@@ -1391,7 +1618,13 @@ fn render_modal_sheet(
                                 cx.stop_propagation();
                                 let should_close = match &modal_action {
                                     ActiveModal::AddRouteRule => this.add_route_rule(cx),
-                                    ActiveModal::AddRewriteRule => this.add_rewrite_rule(cx),
+                                    ActiveModal::EditRewriteRule(id) => {
+                                        this.save_rewrite_rule(id.as_deref(), cx)
+                                    }
+                                    ActiveModal::EditProxyNode(id) => {
+                                        this.save_proxy_node(id.as_deref(), cx)
+                                    }
+                                    ActiveModal::AddPolicyGroup => this.add_policy_group(cx),
                                     ActiveModal::AddBreakpointRule => this.add_breakpoint_rule(cx),
                                     ActiveModal::AddModule => this.add_custom_module(cx),
                                     ActiveModal::ImportSgModule => {
@@ -1681,9 +1914,39 @@ fn render_context_menu(
                 let host_b = ex.host.clone();
                 let host_bp = ex.host.clone();
                 let path_bp = ex.path.clone();
+                let ex_rep = ex.clone();
+                let ex_rw = ex.clone();
                 let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
                 let curl = netprism_mitm::format_curl(ex);
                 vec![
+                    (
+                        "cm-to-rep",
+                        "送入 Repeater 改包重发".into(),
+                        Box::new(move |app, cx| {
+                            app.context_menu = None;
+                            app.send_capture_to_repeater(&ex_rep, cx);
+                        }),
+                    ),
+                    (
+                        "cm-to-rw",
+                        "以此请求创建改包规则".into(),
+                        Box::new(move |app, cx| {
+                            app.rw_name_input.update(cx, |tf, cx| {
+                                tf.set_value(format!("改写 {}", ex_rw.path), cx)
+                            });
+                            app.rw_host_input
+                                .update(cx, |tf, cx| tf.set_value(ex_rw.host.clone(), cx));
+                            app.rw_path_input
+                                .update(cx, |tf, cx| tf.set_value(ex_rw.path.clone(), cx));
+                            app.rw_body_input.update(cx, |tf, cx| {
+                                tf.set_value(ex_rw.resp_body_preview.clone(), cx)
+                            });
+                            app.context_menu = None;
+                            app.active_tab = ActiveTab::Capture;
+                            app.capture_sub_tab = state::CaptureSubTab::Rewrites;
+                            app.active_modal = Some(ActiveModal::EditRewriteRule(None));
+                        }),
+                    ),
                     (
                         "cm-add-proxy",
                         format!("域名 {} → Proxy", host),
@@ -1718,6 +1981,93 @@ fn render_context_menu(
                         "cm-copy-curl",
                         "复制 cURL 命令".into(),
                         Box::new(move |app, cx| app.copy_text(curl.clone(), "cURL", cx)),
+                    ),
+                ]
+            }
+            ContextMenuTarget::PacketRecord(pkt) => {
+                let pid = pkt.id;
+                let app_name = pkt.process_name.clone();
+                let dst_host = if !pkt.remote_host.is_empty() {
+                    pkt.remote_host.clone()
+                } else {
+                    pkt.dst_ip.clone()
+                };
+                let dst_host_p = dst_host.clone();
+                let dst_host_d = dst_host.clone();
+                let dst_host_b = dst_host.clone();
+                let dst_host_f = dst_host.clone();
+                let proto_neg = format!("!{}", pkt.app_proto.to_ascii_lowercase());
+                let summary = format!(
+                    "#{} {} {} -> {} {} {}B {}",
+                    pkt.id,
+                    pkt.process_name,
+                    pkt.display_source(),
+                    pkt.display_destination(),
+                    pkt.app_proto,
+                    pkt.length,
+                    pkt.info
+                );
+                let hex_copy: String = pkt
+                    .raw_ip_bytes
+                    .iter()
+                    .take(512)
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                vec![
+                    (
+                        "cm-pkt-follow",
+                        "Follow Stream (追踪五元组会话)".into(),
+                        Box::new(move |app, _| {
+                            app.follow_stream_packet_id = Some(pid);
+                            app.context_menu = None;
+                        }),
+                    ),
+                    (
+                        "cm-pkt-f-app",
+                        format!("仅看此应用 (app == {})", app_name),
+                        Box::new(move |app, cx| {
+                            app.filter_packets_by(format!("app == {}", app_name), cx);
+                        }),
+                    ),
+                    (
+                        "cm-pkt-f-host",
+                        format!("仅看此目标 (host contains {})", dst_host_f),
+                        Box::new(move |app, cx| {
+                            app.filter_packets_by(format!("host contains {}", dst_host_f), cx);
+                        }),
+                    ),
+                    (
+                        "cm-pkt-f-not",
+                        format!("排除此协议 ({})", proto_neg),
+                        Box::new(move |app, cx| {
+                            app.filter_packets_by(proto_neg.clone(), cx);
+                        }),
+                    ),
+                    (
+                        "cm-pkt-proxy",
+                        format!("{} → Proxy", dst_host_p),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&dst_host_p, "Proxy")),
+                    ),
+                    (
+                        "cm-pkt-direct",
+                        format!("{} → DIRECT", dst_host_d),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&dst_host_d, "DIRECT")),
+                    ),
+                    (
+                        "cm-pkt-block",
+                        format!("{} → BLOCK", dst_host_b),
+                        Box::new(move |app, _| app.quick_add_domain_rule(&dst_host_b, "BLOCK")),
+                    ),
+                    (
+                        "cm-pkt-copy",
+                        "复制数据包摘要".into(),
+                        Box::new(move |app, cx| app.copy_text(summary.clone(), "数据包摘要", cx)),
+                    ),
+                    (
+                        "cm-pkt-hex",
+                        "复制原始字节 Hex".into(),
+                        Box::new(move |app, cx| app.copy_text(hex_copy.clone(), "Hex 字节流", cx)),
                     ),
                 ]
             }

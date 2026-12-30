@@ -1,7 +1,7 @@
 use crate::charts::throughput_chart;
 use crate::clash_api::{format_bytes, format_rate};
 use crate::components::{button_danger_ghost, button_subtle, inset_group, mono_font, pill_badge};
-use crate::state::{CLASH_CONTROLLER_ADDR, ContextMenuTarget, NetPrismApp};
+use crate::state::{ActivityProtoFilter, ActivitySortCol, ContextMenuTarget, NetPrismApp};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -16,9 +16,16 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         .trim()
         .to_ascii_lowercase();
 
-    let conns: Vec<_> = app
+    let proto_filter = app.activity_proto_filter;
+    let sort_col = app.activity_sort;
+    let mut conns: Vec<_> = app
         .active_connections
         .iter()
+        .filter(|c| match proto_filter {
+            ActivityProtoFilter::All => true,
+            ActivityProtoFilter::Tcp => c.network.eq_ignore_ascii_case("TCP"),
+            ActivityProtoFilter::Udp => c.network.eq_ignore_ascii_case("UDP"),
+        })
         .filter(|c| {
             query.is_empty()
                 || c.process.to_ascii_lowercase().contains(&query)
@@ -30,6 +37,14 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         })
         .cloned()
         .collect();
+    conns.sort_by(|a, b| match sort_col {
+        ActivitySortCol::BytesDesc => (b.upload_bytes + b.download_bytes)
+            .cmp(&(a.upload_bytes + a.download_bytes)),
+        ActivitySortCol::UpDesc => b.upload_bytes.cmp(&a.upload_bytes),
+        ActivitySortCol::DownDesc => b.download_bytes.cmp(&a.download_bytes),
+        ActivitySortCol::HostAsc => a.host.cmp(&b.host),
+        ActivitySortCol::ProcessAsc => a.process.cmp(&b.process),
+    });
 
     div()
         .flex()
@@ -70,6 +85,41 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().child(app.activity_filter_input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .children(
+                            [
+                                ("act-p-all", "全部", ActivityProtoFilter::All),
+                                ("act-p-tcp", "TCP", ActivityProtoFilter::Tcp),
+                                ("act-p-udp", "UDP", ActivityProtoFilter::Udp),
+                            ]
+                            .into_iter()
+                            .map(|(id, lbl, pf)| {
+                                let active = proto_filter == pf;
+                                div()
+                                    .id(id)
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if active { theme::sys_blue() } else { theme::bg_pill() })
+                                    .text_xs()
+                                    .text_color(if active {
+                                        theme::text_on_accent()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activity_proto_filter = pf;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                            }),
+                        ),
+                )
                 .child(button_subtle(
                     "btn-act-kill-all",
                     "全部断开",
@@ -82,7 +132,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         // Surge-style active connections table with right-click context menu
         .child(inset_group(
             format!("活动连接 ({})", conns.len()),
-            Some(format!("右键任意连接可快捷加规则 / 断开 · Clash API {}", CLASH_CONTROLLER_ADDR).into()),
+            Some(format!("右键任意连接可快捷加规则 / 断开 · Clash API {}", app.clash_controller_addr()).into()),
             div()
                 .flex()
                 .flex_col()
@@ -99,13 +149,62 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_tertiary())
-                        .child(div().w(px(120.0)).child("进程 / 应用"))
-                        .child(div().flex_1().child("目标 Host:Port"))
-                        .child(div().w(px(54.0)).child("协议"))
-                        .child(div().w(px(130.0)).child("命中规则"))
-                        .child(div().w(px(155.0)).child("出站链路"))
-                        .child(div().w(px(110.0)).child("流量"))
-                        .child(div().w(px(48.0)).child("操作")),
+                        .child(
+                            div()
+                                .id("act-sort-proc")
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity_sort = ActivitySortCol::ProcessAsc;
+                                    cx.notify();
+                                }))
+                                .child(if sort_col == ActivitySortCol::ProcessAsc {
+                                    "进程 / 应用 ↑"
+                                } else {
+                                    "进程 / 应用"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("act-sort-host")
+                                .flex_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity_sort = ActivitySortCol::HostAsc;
+                                    cx.notify();
+                                }))
+                                .child(if sort_col == ActivitySortCol::HostAsc {
+                                    "目标 Host:Port ↑"
+                                } else {
+                                    "目标 Host:Port"
+                                }),
+                        )
+                        .child(div().w(px(54.0)).flex_shrink_0().child("协议"))
+                        .child(div().w(px(130.0)).flex_shrink_0().child("命中规则"))
+                        .child(div().w(px(155.0)).flex_shrink_0().child("出站链路"))
+                        .child(
+                            div()
+                                .id("act-sort-bytes")
+                                .w(px(110.0))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity_sort = match this.activity_sort {
+                                        ActivitySortCol::BytesDesc => ActivitySortCol::UpDesc,
+                                        ActivitySortCol::UpDesc => ActivitySortCol::DownDesc,
+                                        _ => ActivitySortCol::BytesDesc,
+                                    };
+                                    cx.notify();
+                                }))
+                                .child(match sort_col {
+                                    ActivitySortCol::BytesDesc => "流量 ↓",
+                                    ActivitySortCol::UpDesc => "上行 ↓",
+                                    ActivitySortCol::DownDesc => "下行 ↓",
+                                    _ => "流量",
+                                }),
+                        )
+                        .child(div().w(px(48.0)).flex_shrink_0().child("操作")),
                 )
                 .child(if conns.is_empty() {
                     div()

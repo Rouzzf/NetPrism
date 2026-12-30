@@ -1,4 +1,6 @@
-use crate::model::{PolicyGroup, PolicyGroupKind, ProxyNode, ProxyProtocol};
+use crate::model::{
+    AppConfig, PolicyGroup, PolicyGroupKind, ProxyNode, ProxyProtocol, RouteRule, RuleKind,
+};
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -13,6 +15,7 @@ use uuid::Uuid;
 pub struct ParsedSubscription {
     pub nodes: Vec<ProxyNode>,
     pub groups: Vec<PolicyGroup>,
+    pub rules: Vec<RouteRule>,
 }
 
 /// Cleans pasted subscription input: trims whitespace/quotes/backticks and unwraps
@@ -130,12 +133,13 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
         return Ok(ParsedSubscription::default());
     }
 
-    // 1. Surge [Proxy] / [Proxy Group] section
+    // 1. Surge [Proxy] / [Proxy Group] / [Rule] section
     if trimmed.contains("[Proxy]") || trimmed.contains("[proxy]") {
         let nodes = parse_surge_conf(trimmed);
         if !nodes.is_empty() {
             let groups = parse_surge_groups(trimmed);
-            return Ok(ParsedSubscription { nodes, groups });
+            let rules = parse_surge_rules(trimmed);
+            return Ok(ParsedSubscription { nodes, groups, rules });
         }
     }
 
@@ -146,6 +150,7 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
                 return Ok(ParsedSubscription {
                     nodes,
                     groups: Vec::new(),
+                    rules: Vec::new(),
                 });
             }
         }
@@ -165,6 +170,7 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
         return Ok(ParsedSubscription {
             nodes: uri_nodes,
             groups: Vec::new(),
+            rules: Vec::new(),
         });
     }
 
@@ -467,7 +473,12 @@ fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
         let nodes = extract_clash_nodes_from_yaml(&doc);
         if !nodes.is_empty() {
             let groups = extract_clash_groups_from_yaml(&doc, &nodes);
-            return ParsedSubscription { nodes, groups };
+            let rules = extract_clash_rules_from_yaml(&doc);
+            return ParsedSubscription {
+                nodes,
+                groups,
+                rules,
+            };
         }
     }
     // Fallback: extract only the `proxies:` section (handles duplicate keys in `rules:` etc.).
@@ -481,10 +492,99 @@ fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
             } else {
                 Vec::new()
             };
-            return ParsedSubscription { nodes, groups };
+            let rules = if let Some(r_slice) = extract_yaml_section_block(input, "rules:") {
+                serde_yaml::from_str::<YamlValue>(&r_slice)
+                    .map(|rdoc| extract_clash_rules_from_yaml(&rdoc))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return ParsedSubscription {
+                nodes,
+                groups,
+                rules,
+            };
         }
     }
     ParsedSubscription::default()
+}
+
+fn parse_subscription_rule_line(line: &str, note: &str) -> Option<RouteRule> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let kind = match parts[0].to_ascii_uppercase().as_str() {
+        "DOMAIN" => RuleKind::Domain,
+        "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
+        "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
+        "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
+        "DST-PORT" | "DEST-PORT" => RuleKind::Port,
+        "GEOSITE" => RuleKind::GeoSite,
+        "GEOIP" => RuleKind::GeoIp,
+        _ => return None,
+    };
+    let pattern = parts[1].trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    // Skip trailing flags like `no-resolve`.
+    let raw_target = parts[2].trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target_outbound = match raw_target.to_ascii_uppercase().as_str() {
+        "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" | "REJECT-NO-DROP" | "BLOCK" => {
+            "BLOCK".to_string()
+        }
+        "DIRECT" => "DIRECT".to_string(),
+        "PROXY" => "Proxy".to_string(),
+        _ => raw_target.to_string(),
+    };
+    Some(RouteRule {
+        id: format!("rr-sub-{}", &Uuid::new_v4().to_string()[..8]),
+        kind,
+        pattern: pattern.to_string(),
+        target_outbound,
+        note: note.to_string(),
+        enabled: true,
+        source_id: None,
+    })
+}
+
+fn extract_clash_rules_from_yaml(doc: &YamlValue) -> Vec<RouteRule> {
+    let Some(list) = doc.get("rules").and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|item| item.as_str())
+        .filter_map(|line| parse_subscription_rule_line(line, "订阅规则"))
+        .collect()
+}
+
+fn parse_surge_rules(input: &str) -> Vec<RouteRule> {
+    let mut in_rule = false;
+    let mut rules = Vec::new();
+    for raw in input.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_rule = line.eq_ignore_ascii_case("[Rule]");
+            continue;
+        }
+        if in_rule {
+            if let Some(rr) = parse_subscription_rule_line(line, "Surge 规则") {
+                rules.push(rr);
+            }
+        }
+    }
+    rules
 }
 
 fn extract_yaml_section_block(input: &str, section_key: &str) -> Option<String> {
@@ -1042,6 +1142,383 @@ fn percent_decode_lossy(input: &str) -> String {
         .unwrap_or_else(|| input.to_string())
 }
 
+fn percent_encode_uri(input: &str) -> String {
+    input
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{:02X}", b)
+            }
+        })
+        .collect()
+}
+
+/// Formats a `ProxyNode` back into a shareable standard URI (`ss://`, `trojan://`, `vless://`,
+/// `vmess://`, `hysteria2://`, `tuic://`, `socks5://`, `http://`).
+pub fn format_node_uri(node: &ProxyNode) -> String {
+    let tag_enc = percent_encode_uri(&node.tag);
+    let host = if node.server.contains(':') && !node.server.starts_with('[') {
+        format!("[{}]", node.server)
+    } else {
+        node.server.clone()
+    };
+    match node.protocol {
+        ProxyProtocol::Direct => "direct://".into(),
+        ProxyProtocol::Block => "reject://".into(),
+        ProxyProtocol::Shadowsocks => {
+            let method = if node.method_or_flow.is_empty() {
+                "aes-256-gcm"
+            } else {
+                node.method_or_flow.as_str()
+            };
+            let cred = URL_SAFE_NO_PAD.encode(format!("{}:{}", method, node.password_or_uuid));
+            format!("ss://{}@{}:{}#{}", cred, host, node.port, tag_enc)
+        }
+        ProxyProtocol::Trojan => {
+            let mut params = Vec::new();
+            if let Some(ref sni) = node.sni {
+                params.push(format!("sni={}", percent_encode_uri(sni)));
+            }
+            if node.skip_cert_verify {
+                params.push("allowInsecure=1".into());
+            }
+            if let Some(ref net) = node.network {
+                params.push(format!("type={}", net));
+            }
+            if let Some(ref p) = node.ws_path {
+                params.push(format!("path={}", percent_encode_uri(p)));
+            }
+            if let Some(ref h) = node.ws_host {
+                params.push(format!("host={}", percent_encode_uri(h)));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!(
+                "trojan://{}@{}:{}{}#{}",
+                percent_encode_uri(&node.password_or_uuid),
+                host,
+                node.port,
+                qs,
+                tag_enc
+            )
+        }
+        ProxyProtocol::Vless => {
+            let mut params = Vec::new();
+            if node.reality_public_key.is_some() {
+                params.push("security=reality".into());
+            } else if node.tls {
+                params.push("security=tls".into());
+            }
+            if !node.method_or_flow.is_empty() {
+                params.push(format!("flow={}", percent_encode_uri(&node.method_or_flow)));
+            }
+            if let Some(ref sni) = node.sni {
+                params.push(format!("sni={}", percent_encode_uri(sni)));
+            }
+            if let Some(ref pbk) = node.reality_public_key {
+                params.push(format!("pbk={}", percent_encode_uri(pbk)));
+            }
+            if let Some(ref sid) = node.reality_short_id {
+                params.push(format!("sid={}", percent_encode_uri(sid)));
+            }
+            if let Some(ref net) = node.network {
+                params.push(format!("type={}", net));
+            }
+            if let Some(ref p) = node.ws_path {
+                params.push(format!("path={}", percent_encode_uri(p)));
+            }
+            if let Some(ref h) = node.ws_host {
+                params.push(format!("host={}", percent_encode_uri(h)));
+            }
+            if let Some(ref g) = node.grpc_service_name {
+                params.push(format!("serviceName={}", percent_encode_uri(g)));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!(
+                "vless://{}@{}:{}{}#{}",
+                percent_encode_uri(&node.password_or_uuid),
+                host,
+                node.port,
+                qs,
+                tag_enc
+            )
+        }
+        ProxyProtocol::Vmess => {
+            let obj = serde_json::json!({
+                "v": "2",
+                "ps": node.tag,
+                "add": node.server,
+                "port": node.port.to_string(),
+                "id": node.password_or_uuid,
+                "aid": node.alter_id.to_string(),
+                "scy": if node.method_or_flow.is_empty() { "auto" } else { node.method_or_flow.as_str() },
+                "net": node.network.as_deref().unwrap_or("tcp"),
+                "host": node.ws_host.as_deref().unwrap_or(""),
+                "path": node.ws_path.as_deref().or(node.grpc_service_name.as_deref()).unwrap_or(""),
+                "tls": if node.tls { "tls" } else { "" },
+                "sni": node.sni.as_deref().unwrap_or(""),
+                "allowInsecure": if node.skip_cert_verify { "1" } else { "0" },
+            });
+            format!("vmess://{}", STANDARD_NO_PAD.encode(obj.to_string()))
+        }
+        ProxyProtocol::Hysteria2 => {
+            let mut params = Vec::new();
+            if let Some(ref sni) = node.sni {
+                params.push(format!("sni={}", percent_encode_uri(sni)));
+            }
+            if node.skip_cert_verify {
+                params.push("insecure=1".into());
+            }
+            if let Some(ref obfs) = node.obfs {
+                params.push(format!("obfs={}", percent_encode_uri(obfs)));
+            }
+            if let Some(ref opw) = node.obfs_password {
+                params.push(format!("obfs-password={}", percent_encode_uri(opw)));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!(
+                "hysteria2://{}@{}:{}{}#{}",
+                percent_encode_uri(&node.password_or_uuid),
+                host,
+                node.port,
+                qs,
+                tag_enc
+            )
+        }
+        ProxyProtocol::Tuic => {
+            let mut params = Vec::new();
+            if let Some(ref sni) = node.sni {
+                params.push(format!("sni={}", percent_encode_uri(sni)));
+            }
+            if !node.alpn.is_empty() {
+                params.push(format!("alpn={}", node.alpn.join(",")));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!(
+                "tuic://{}:{}@{}:{}{}#{}",
+                percent_encode_uri(&node.password_or_uuid),
+                percent_encode_uri(&node.method_or_flow),
+                host,
+                node.port,
+                qs,
+                tag_enc
+            )
+        }
+        ProxyProtocol::Socks5 | ProxyProtocol::Http => {
+            let scheme = if node.protocol == ProxyProtocol::Socks5 {
+                "socks5"
+            } else if node.tls {
+                "https"
+            } else {
+                "http"
+            };
+            let auth = if !node.method_or_flow.is_empty() {
+                if !node.password_or_uuid.is_empty() {
+                    format!(
+                        "{}:{}@",
+                        percent_encode_uri(&node.method_or_flow),
+                        percent_encode_uri(&node.password_or_uuid)
+                    )
+                } else {
+                    format!("{}@", percent_encode_uri(&node.method_or_flow))
+                }
+            } else {
+                String::new()
+            };
+            format!("{}://{}{}:{}#{}", scheme, auth, host, node.port, tag_enc)
+        }
+    }
+}
+
+/// Exports the active `AppConfig` as a clean Surge-compatible `.conf` profile
+/// (`[General]`, `[Proxy]`, `[Proxy Group]`, `[Rule]`).
+pub fn export_surge_conf(config: &AppConfig) -> String {
+    let mut out = String::new();
+    out.push_str("[General]\n");
+    out.push_str(&format!(
+        "dns-server = {}, {}\n",
+        config.dns.local_dns, config.dns.fallback_dns
+    ));
+    out.push_str(&format!("allow-wifi-access = {}\n", config.allow_lan));
+    out.push_str(&format!("http-listen = 127.0.0.1:{}\n", config.mixed_port));
+    out.push_str(&format!("socks5-listen = 127.0.0.1:{}\n", config.mixed_port));
+    if !config.system_proxy_bypass.is_empty() {
+        out.push_str(&format!(
+            "skip-proxy = {}\n",
+            config.system_proxy_bypass.join(", ")
+        ));
+    }
+    out.push_str(&format!("internet-test-url = {}\n", config.url_test_url));
+
+    out.push_str("\n[Proxy]\n");
+    for n in &config.nodes {
+        match n.protocol {
+            ProxyProtocol::Direct => out.push_str("DIRECT = direct\n"),
+            ProxyProtocol::Block => out.push_str("REJECT = reject\n"),
+            ProxyProtocol::Shadowsocks => {
+                let method = if n.method_or_flow.is_empty() {
+                    "aes-256-gcm"
+                } else {
+                    n.method_or_flow.as_str()
+                };
+                out.push_str(&format!(
+                    "{} = ss, {}, {}, encrypt-method={}, password={}, udp-relay={}\n",
+                    n.tag, n.server, n.port, method, n.password_or_uuid, n.udp
+                ));
+            }
+            ProxyProtocol::Trojan => {
+                let mut extra = Vec::new();
+                if let Some(ref sni) = n.sni {
+                    extra.push(format!("sni={}", sni));
+                }
+                if n.skip_cert_verify {
+                    extra.push("skip-cert-verify=true".into());
+                }
+                if n.network.as_deref() == Some("ws") {
+                    extra.push("ws=true".into());
+                    if let Some(ref p) = n.ws_path {
+                        extra.push(format!("ws-path={}", p));
+                    }
+                    if let Some(ref h) = n.ws_host {
+                        extra.push(format!("ws-headers=Host:{}", h));
+                    }
+                }
+                let tail = if extra.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", extra.join(", "))
+                };
+                out.push_str(&format!(
+                    "{} = trojan, {}, {}, password={}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, tail
+                ));
+            }
+            ProxyProtocol::Hysteria2 => {
+                let mut extra = Vec::new();
+                if let Some(ref sni) = n.sni {
+                    extra.push(format!("sni={}", sni));
+                }
+                if n.skip_cert_verify {
+                    extra.push("skip-cert-verify=true".into());
+                }
+                let tail = if extra.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", extra.join(", "))
+                };
+                out.push_str(&format!(
+                    "{} = hysteria2, {}, {}, password={}{}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, tail
+                ));
+            }
+            ProxyProtocol::Vmess => {
+                out.push_str(&format!(
+                    "{} = vmess, {}, {}, username={}, tls={}, skip-cert-verify={}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.tls, n.skip_cert_verify
+                ));
+            }
+            ProxyProtocol::Vless => {
+                out.push_str(&format!(
+                    "{} = vless, {}, {}, uuid={}, tls={}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.tls
+                ));
+            }
+            ProxyProtocol::Tuic => {
+                out.push_str(&format!(
+                    "{} = tuic, {}, {}, uuid={}, password={}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, n.method_or_flow
+                ));
+            }
+            ProxyProtocol::Socks5 => {
+                let auth = if !n.method_or_flow.is_empty() {
+                    format!(", username={}, password={}", n.method_or_flow, n.password_or_uuid)
+                } else {
+                    String::new()
+                };
+                let kind = if n.tls { "socks5-tls" } else { "socks5" };
+                out.push_str(&format!("{} = {}, {}, {}{}\n", n.tag, kind, n.server, n.port, auth));
+            }
+            ProxyProtocol::Http => {
+                let auth = if !n.method_or_flow.is_empty() {
+                    format!(", username={}, password={}", n.method_or_flow, n.password_or_uuid)
+                } else {
+                    String::new()
+                };
+                let kind = if n.tls { "https" } else { "http" };
+                out.push_str(&format!("{} = {}, {}, {}{}\n", n.tag, kind, n.server, n.port, auth));
+            }
+        }
+    }
+
+    out.push_str("\n[Proxy Group]\n");
+    for g in &config.policy_groups {
+        let gtype = match g.kind {
+            PolicyGroupKind::Select => "select",
+            PolicyGroupKind::UrlTest => "url-test",
+            PolicyGroupKind::Fallback => "fallback",
+        };
+        let members: Vec<String> = g
+            .members
+            .iter()
+            .map(|m| if m == "BLOCK" { "REJECT".into() } else { m.clone() })
+            .collect();
+        if matches!(g.kind, PolicyGroupKind::UrlTest | PolicyGroupKind::Fallback) {
+            out.push_str(&format!(
+                "{} = {}, {}, url={}, interval=300\n",
+                g.tag,
+                gtype,
+                members.join(", "),
+                g.test_url
+            ));
+        } else {
+            out.push_str(&format!("{} = {}, {}\n", g.tag, gtype, members.join(", ")));
+        }
+    }
+
+    out.push_str("\n[Rule]\n");
+    for r in config.route_rules.iter().filter(|r| r.enabled) {
+        let kind = match r.kind {
+            RuleKind::Domain => "DOMAIN",
+            RuleKind::DomainSuffix => "DOMAIN-SUFFIX",
+            RuleKind::DomainKeyword => "DOMAIN-KEYWORD",
+            RuleKind::IpCidr => "IP-CIDR",
+            RuleKind::Port => "DEST-PORT",
+            RuleKind::GeoSite => "GEOSITE",
+            RuleKind::GeoIp => "GEOIP",
+        };
+        let target = if r.target_outbound == "BLOCK" {
+            "REJECT"
+        } else {
+            r.target_outbound.as_str()
+        };
+        out.push_str(&format!("{},{},{}\n", kind, r.pattern, target));
+    }
+    let final_target = if config.default_outbound == "BLOCK" {
+        "REJECT"
+    } else {
+        config.default_outbound.as_str()
+    };
+    out.push_str(&format!("FINAL,{}\n", final_target));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1748,71 @@ Auto = url-test, HK-S, JP-S, url=https://www.gstatic.com/generate_204
             let path = std::env::temp_dir().join("netprism-check-sub-groups.json");
             std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
             let out = std::process::Command::new(bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn parses_clash_and_surge_rules_and_roundtrips_export_and_uri() {
+        let clash = r#"
+proxies:
+  - { name: "HK-Edge", type: trojan, server: hk.example.com, port: 443, password: pw, sni: hk.example.com }
+  - { name: "JP-HY2", type: hysteria2, server: jp.example.com, port: 8443, password: pw2, sni: jp.example.com }
+proxy-groups:
+  - { name: "Auto", type: url-test, proxies: ["HK-Edge", "JP-HY2"], url: "https://www.gstatic.com/generate_204" }
+rules:
+  - DOMAIN-SUFFIX,example.org,Auto
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - DST-PORT,22,DIRECT
+  - GEOSITE,category-ads-all,REJECT
+  - GEOIP,cn,DIRECT
+  - MATCH,Auto
+"#;
+        let bundle = parse_subscription_bundle(clash).unwrap();
+        assert_eq!(bundle.rules.len(), 5);
+        assert_eq!(bundle.rules[0].kind, RuleKind::DomainSuffix);
+        assert_eq!(bundle.rules[0].target_outbound, "Auto");
+        assert_eq!(bundle.rules[1].kind, RuleKind::IpCidr);
+        assert_eq!(bundle.rules[1].target_outbound, "DIRECT");
+        assert_eq!(bundle.rules[2].kind, RuleKind::Port);
+        assert_eq!(bundle.rules[3].target_outbound, "BLOCK");
+        assert_eq!(bundle.rules[4].kind, RuleKind::GeoIp);
+
+        let mut cfg = AppConfig::clean_default();
+        cfg.nodes.extend(bundle.nodes.clone());
+        cfg.policy_groups.extend(bundle.groups.clone());
+        cfg.route_rules = bundle.rules.clone();
+        let surge_text = export_surge_conf(&cfg);
+        assert!(surge_text.contains("[Proxy]"));
+        assert!(surge_text.contains("[Proxy Group]"));
+        assert!(surge_text.contains("[Rule]"));
+        let reparsed = parse_subscription_bundle(&surge_text).unwrap();
+        assert!(reparsed.nodes.iter().any(|n| n.tag == "HK-Edge"));
+        assert!(reparsed.rules.iter().any(|r| r.pattern == "example.org"));
+
+        let uri = format_node_uri(&bundle.nodes[0]);
+        assert!(uri.starts_with("trojan://"));
+        let uri_nodes = parse_subscription(&uri).unwrap();
+        assert_eq!(uri_nodes.len(), 1);
+        assert_eq!(uri_nodes[0].tag, "HK-Edge");
+        assert_eq!(uri_nodes[0].port, 443);
+
+        let manifest_assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/sing-box");
+        if manifest_assets.exists() {
+            let compiled = SingBoxCompiler::compile(&cfg);
+            let path = std::env::temp_dir().join("netprism-check-sub-rules.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+            let out = std::process::Command::new(&manifest_assets)
                 .args(["check", "-c"])
                 .arg(&path)
                 .output()

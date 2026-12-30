@@ -114,6 +114,7 @@ fn parse_rule_line(line: &str) -> Option<RouteRule> {
         "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
         "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
+        "DEST-PORT" | "DST-PORT" => RuleKind::Port,
         "GEOSITE" => RuleKind::GeoSite,
         "GEOIP" => RuleKind::GeoIp,
         _ => return None,
@@ -133,6 +134,7 @@ fn parse_rule_line(line: &str) -> Option<RouteRule> {
         target_outbound: target,
         note: "sgmodule".into(),
         enabled: true,
+        source_id: None,
     })
 }
 
@@ -145,6 +147,12 @@ fn parse_url_rewrite_line(line: &str) -> Option<RewriteRule> {
     let target = cols[1];
     let action = cols[2].to_ascii_lowercase();
     let is_reject = action.starts_with("reject");
+    let redirect_status = match action.as_str() {
+        "301" => Some(301),
+        "307" => Some(307),
+        "302" => Some(302),
+        _ => None,
+    };
 
     Some(RewriteRule {
         id: Uuid::new_v4().to_string(),
@@ -153,7 +161,9 @@ fn parse_url_rewrite_line(line: &str) -> Option<RewriteRule> {
         host_contains: String::new(),
         path_contains: String::new(),
         add_request_headers: Vec::new(),
+        del_request_headers: Vec::new(),
         add_response_headers: Vec::new(),
+        del_response_headers: Vec::new(),
         map_local_status: None,
         map_local_body: None,
         map_local_content_type: None,
@@ -168,37 +178,56 @@ fn parse_url_rewrite_line(line: &str) -> Option<RewriteRule> {
         } else {
             Some(target.to_string())
         },
+        url_redirect_status: redirect_status,
         reject: is_reject,
     })
 }
 
 fn parse_header_rewrite_line(line: &str) -> Option<RewriteRule> {
     let cols: Vec<&str> = line.splitn(5, char::is_whitespace).collect();
-    if cols.len() < 5 {
+    if cols.len() < 4 {
         return None;
     }
     let phase = cols[0].to_ascii_lowercase();
     let regex_or_url = cols[1].to_string();
     let op = cols[2].to_ascii_lowercase();
     let key = cols[3].trim().to_string();
-    let val = cols[4].trim().trim_matches('"').to_string();
-    if !op.contains("header-add") && !op.contains("header-replace") {
+    let is_del = op.contains("header-del");
+    let is_add_rep = op.contains("header-add") || op.contains("header-replace");
+    if !is_del && !is_add_rep {
         return None;
     }
+    let is_resp = phase.contains("response");
 
-    let (req_h, resp_h) = if phase.contains("response") {
-        (Vec::new(), vec![(key.clone(), val)])
+    let (req_h, del_req_h, resp_h, del_resp_h) = if is_del {
+        if is_resp {
+            (Vec::new(), Vec::new(), Vec::new(), vec![key.clone()])
+        } else {
+            (Vec::new(), vec![key.clone()], Vec::new(), Vec::new())
+        }
     } else {
-        (vec![(key.clone(), val)], Vec::new())
+        let val = cols.get(4)?.trim().trim_matches('"').to_string();
+        if is_resp {
+            (Vec::new(), Vec::new(), vec![(key.clone(), val)], Vec::new())
+        } else {
+            (vec![(key.clone(), val)], Vec::new(), Vec::new(), Vec::new())
+        }
     };
     Some(RewriteRule {
         id: Uuid::new_v4().to_string(),
-        name: format!("Header {} ({})", key, phase),
+        name: format!(
+            "Header {} {} ({})",
+            if is_del { "DEL" } else { "SET" },
+            key,
+            phase
+        ),
         enabled: true,
         host_contains: String::new(),
         path_contains: String::new(),
         add_request_headers: req_h,
+        del_request_headers: del_req_h,
         add_response_headers: resp_h,
+        del_response_headers: del_resp_h,
         map_local_status: None,
         map_local_body: None,
         map_local_content_type: None,
@@ -209,6 +238,7 @@ fn parse_header_rewrite_line(line: &str) -> Option<RewriteRule> {
         script_url: None,
         url_regex: Some(regex_or_url),
         url_redirect: None,
+        url_redirect_status: None,
         reject: false,
     })
 }
@@ -260,7 +290,9 @@ fn parse_script_line(line: &str) -> Option<(Option<RewriteRule>, Option<CronScri
             host_contains: String::new(),
             path_contains: String::new(),
             add_request_headers: Vec::new(),
+            del_request_headers: Vec::new(),
             add_response_headers: Vec::new(),
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -271,6 +303,7 @@ fn parse_script_line(line: &str) -> Option<(Option<RewriteRule>, Option<CronScri
             script_url,
             url_regex: pattern,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }),
         None,
@@ -332,6 +365,30 @@ hostname = %APPEND% api.example.com, *.dev.local, -*.apple.com
         assert!(!should_mitm_host("push.apple.com", &m.mitm_hostnames));
         assert!(should_mitm_host("sub.dev.local", &m.mitm_hostnames));
         assert!(!should_mitm_host("other.com", &m.mitm_hostnames));
+    }
+
+    #[test]
+    fn parses_header_del_redirect_status_and_dest_port_rules() {
+        let sample = r#"
+#!name=Extra Directives
+[Rule]
+DEST-PORT,22,DIRECT
+DST-PORT,5353,DIRECT
+
+[URL Rewrite]
+^https?://a\.example\.com/(.*)$ https://b.example.com/$1 307
+
+[Header Rewrite]
+http-response ^https://api\.example\.com/ header-del X-Powered-By
+http-request ^https://api\.example\.com/ header-del User-Agent
+"#;
+        let m = parse_sgmodule(sample);
+        assert_eq!(m.rules.len(), 2);
+        assert_eq!(m.rules[0].kind, RuleKind::Port);
+        assert_eq!(m.rules[0].pattern, "22");
+        assert_eq!(m.rewrite_rules[0].url_redirect_status, Some(307));
+        assert_eq!(m.rewrite_rules[1].del_response_headers, vec!["X-Powered-By"]);
+        assert_eq!(m.rewrite_rules[2].del_request_headers, vec!["User-Agent"]);
     }
 
     trait DescExt {

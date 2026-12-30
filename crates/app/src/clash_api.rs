@@ -275,3 +275,131 @@ pub fn format_bytes(bytes: u64) -> String {
 pub fn format_rate(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
+
+/// Fetches the live `now` selected outbound for every policy group via Clash API (`GET /proxies`).
+pub async fn fetch_proxy_group_now(
+    controller_addr: &str,
+) -> Result<std::collections::HashMap<String, String>> {
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(800),
+        TcpStream::connect(controller_addr),
+    )
+    .await??;
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/proxies")
+        .header("host", controller_addr)
+        .header("connection", "close")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+
+    let resp = sender.send_request(req).await?;
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    let json: Value = serde_json::from_slice(&bytes)?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(proxies) = json["proxies"].as_object() {
+        for (tag, info) in proxies {
+            if let Some(now) = info["now"].as_str().filter(|s| !s.is_empty()) {
+                map.insert(tag.clone(), now.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Debug, Clone)]
+pub struct ExitIpInfo {
+    pub direct_ip: String,
+    pub direct_ms: Option<u32>,
+    pub proxy_ip: String,
+    pub proxy_ms: Option<u32>,
+    pub checked_at: String,
+}
+
+async fn query_ip_http(proxy_port: Option<u16>) -> Result<(String, u32)> {
+    let start = std::time::Instant::now();
+    let targets = [("api.ipify.org", "/"), ("ifconfig.me", "/ip")];
+    for (host, path) in targets {
+        let tcp_res = if let Some(port) = proxy_port {
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+        } else {
+            tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((host, 80))).await
+        };
+        let Ok(Ok(tcp)) = tcp_res else {
+            continue;
+        };
+        let Ok((mut sender, conn)) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await
+        else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let uri = if proxy_port.is_some() {
+            format!("http://{}{}", host, path)
+        } else {
+            path.to_string()
+        };
+        let Ok(req) = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("host", host)
+            .header("user-agent", "curl/8.4.0")
+            .header("connection", "close")
+            .body(Empty::<hyper::body::Bytes>::new())
+        else {
+            continue;
+        };
+        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), sender.send_request(req)).await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(body) = resp.into_body().collect().await {
+            let ip = String::from_utf8_lossy(&body.to_bytes()).trim().to_string();
+            if !ip.is_empty() && ip.len() <= 64 && !ip.contains('<') {
+                return Ok((ip, start.elapsed().as_millis().max(1) as u32));
+            }
+        }
+    }
+    anyhow::bail!("查询超时")
+}
+
+/// Checks direct and proxied outbound exit IP + RTT concurrently.
+pub async fn check_exit_ip(proxy_port: Option<u16>) -> ExitIpInfo {
+    let direct_fut = query_ip_http(None);
+    let proxy_fut = async {
+        match proxy_port {
+            Some(p) => query_ip_http(Some(p)).await,
+            None => Err(anyhow::anyhow!("代理未运行")),
+        }
+    };
+    let (d_res, p_res) = tokio::join!(direct_fut, proxy_fut);
+    let (direct_ip, direct_ms) = match d_res {
+        Ok((ip, ms)) => (ip, Some(ms)),
+        Err(_) => ("不可达".into(), None),
+    };
+    let (proxy_ip, proxy_ms) = match p_res {
+        Ok((ip, ms)) => (ip, Some(ms)),
+        Err(e) => (e.to_string(), None),
+    };
+    ExitIpInfo {
+        direct_ip,
+        direct_ms,
+        proxy_ip,
+        proxy_ms,
+        checked_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+    }
+}

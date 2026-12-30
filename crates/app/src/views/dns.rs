@@ -124,7 +124,65 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                                 cx.notify();
                             }),
                         )),
+                    true,
+                ))
+                .child(setting_row(
+                    "开机自动启动 (Launch at Login)",
+                    Some("macOS 写入 LaunchAgents · Windows 写入 HKCU Run 注册表项".into()),
+                    toggle_switch(
+                        "sw-launch-login",
+                        app.launch_at_login,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_launch_at_login();
+                            cx.notify();
+                        }),
+                    ),
                     false,
+                )),
+        ))
+        // Profile Backup, Export & Surge .conf Migration
+        .child(inset_group(
+            "配置备份与迁移 (Profiles / Surge .conf)",
+            Some("一键导出 JSON 完整配置、兼容 Surge 的 .conf，或导入本地配置文件".into()),
+            div()
+                .px_3p5()
+                .py_3()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(button_primary(
+                    "btn-export-json",
+                    "导出 JSON 备份",
+                    cx.listener(|this, _, _, cx| {
+                        this.export_profile_json(cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(button_subtle(
+                    "btn-export-surge",
+                    "导出 Surge .conf",
+                    cx.listener(|this, _, _, cx| {
+                        this.export_profile_surge_conf(cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(button_subtle(
+                    "btn-import-json",
+                    "导入 JSON / .conf",
+                    cx.listener(|this, _, _, cx| {
+                        this.import_profile_json(cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(button_subtle(
+                    "btn-dup-profile",
+                    "复制当前 Profile",
+                    cx.listener(|this, _, _, cx| {
+                        this.duplicate_active_profile();
+                        cx.notify();
+                    }),
                 )),
         ))
         // Zero-Friction TUN & Anti-Deadlock Protection (Termius / SSH / Docker / Tailscale)
@@ -751,22 +809,77 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                         )),
                     true,
                 ))
-                .child(setting_row(
-                    "本地端口分配",
-                    Some(
-                        format!(
-                            "混合入站 :{}  ·  MITM :{}  ·  回流 SOCKS5 :{}",
-                            app.config.mixed_port,
-                            app.config.mitm.listen_port,
-                            app.config.mitm.egress_socks_port
-                        )
-                        .into(),
-                    ),
+                .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::sys_green())
-                        .child("自动保存"),
-                    false,
-                )),
+                        .p_3p5()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("核心端口与系统代理绕过域名（避免端口冲突，保存后立即生效）"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(theme::text_tertiary()).child("Mixed 端口"))
+                                        .child(app.port_mixed_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(theme::text_tertiary()).child("MITM 端口"))
+                                        .child(app.port_mitm_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(theme::text_tertiary()).child("Egress SOCKS5"))
+                                        .child(app.port_egress_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(theme::text_tertiary()).child("Clash API"))
+                                        .child(app.port_clash_input.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().child(app.sys_bypass_input.clone()))
+                                .child(button_primary(
+                                    "btn-save-ports-bypass",
+                                    "保存端口与绕过",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.save_ports_and_bypass(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
         ))
 }

@@ -42,30 +42,46 @@ pub struct MapRemoteTarget {
 pub struct RewriteEngine;
 
 impl RewriteEngine {
+    pub fn matching_rules<'a>(
+        rules: &'a [RewriteRule],
+        host: &str,
+        path: &str,
+    ) -> Vec<&'a RewriteRule> {
+        let host_lower = host.to_ascii_lowercase();
+        let path_lower = path.to_ascii_lowercase();
+
+        rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter(|r| {
+                if let Some(pat) = r.url_regex.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty())
+                {
+                    let full_url = format!("{}{}", host, path);
+                    if let Ok(re) = Regex::new(pat) {
+                        if re.is_match(&full_url)
+                            || re.is_match(&format!("https://{}", full_url))
+                            || re.is_match(&format!("http://{}", full_url))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                let host_ok = r.host_contains.is_empty()
+                    || host_lower.contains(&r.host_contains.to_ascii_lowercase());
+                let path_ok = r.path_contains.is_empty()
+                    || path_lower.contains(&r.path_contains.to_ascii_lowercase());
+                host_ok && path_ok
+            })
+            .collect()
+    }
+
     pub fn find_matching_rule<'a>(
         rules: &'a [RewriteRule],
         host: &str,
         path: &str,
     ) -> Option<&'a RewriteRule> {
-        let host_lower = host.to_ascii_lowercase();
-        let path_lower = path.to_ascii_lowercase();
-
-        rules.iter().filter(|r| r.enabled).find(|r| {
-            if let Some(pat) = r.url_regex.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                let full_url = format!("{}{}", host, path);
-                if let Ok(re) = Regex::new(pat) {
-                    if re.is_match(&full_url) || re.is_match(&format!("https://{}", full_url)) || re.is_match(&format!("http://{}", full_url)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            let host_ok = r.host_contains.is_empty()
-                || host_lower.contains(&r.host_contains.to_ascii_lowercase());
-            let path_ok = r.path_contains.is_empty()
-                || path_lower.contains(&r.path_contains.to_ascii_lowercase());
-            host_ok && path_ok
-        })
+        Self::matching_rules(rules, host, path).into_iter().next()
     }
 
     pub fn apply_url_rewrite(rules: &[RewriteRule], full_url: &str) -> Option<UrlRewriteAction> {
@@ -92,8 +108,9 @@ impl RewriteEngine {
                 .filter(|s| !s.is_empty())
             {
                 let loc = re.replace(full_url, target).to_string();
+                let status = r.url_redirect_status.unwrap_or(302);
                 return Some(UrlRewriteAction::Redirect {
-                    status: 302,
+                    status,
                     location: loc,
                     rule_name: r.name.clone(),
                 });
@@ -108,14 +125,23 @@ impl RewriteEngine {
         path: &str,
         headers: &mut Vec<(String, String)>,
     ) -> Option<String> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
-        if rule.add_request_headers.is_empty() {
-            return None;
+        let mut names = Vec::new();
+        for rule in Self::matching_rules(rules, host, path) {
+            if rule.del_request_headers.is_empty() && rule.add_request_headers.is_empty() {
+                continue;
+            }
+            for dk in &rule.del_request_headers {
+                let dkt = dk.trim();
+                if !dkt.is_empty() {
+                    headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(dkt));
+                }
+            }
+            for (k, v) in &rule.add_request_headers {
+                upsert_header(headers, k, v);
+            }
+            names.push(rule.name.clone());
         }
-        for (k, v) in &rule.add_request_headers {
-            upsert_header(headers, k, v);
-        }
-        Some(rule.name.clone())
+        (!names.is_empty()).then(|| names.join(" + "))
     }
 
     pub fn apply_response_headers(
@@ -124,18 +150,29 @@ impl RewriteEngine {
         path: &str,
         headers: &mut Vec<(String, String)>,
     ) -> Option<String> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
-        if rule.add_response_headers.is_empty() {
-            return None;
+        let mut names = Vec::new();
+        for rule in Self::matching_rules(rules, host, path) {
+            if rule.del_response_headers.is_empty() && rule.add_response_headers.is_empty() {
+                continue;
+            }
+            for dk in &rule.del_response_headers {
+                let dkt = dk.trim();
+                if !dkt.is_empty() {
+                    headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(dkt));
+                }
+            }
+            for (k, v) in &rule.add_response_headers {
+                upsert_header(headers, k, v);
+            }
+            names.push(rule.name.clone());
         }
-        for (k, v) in &rule.add_response_headers {
-            upsert_header(headers, k, v);
-        }
-        Some(rule.name.clone())
+        (!names.is_empty()).then(|| names.join(" + "))
     }
 
     pub fn map_local(rules: &[RewriteRule], host: &str, path: &str) -> Option<MapLocalResponse> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
+        let rule = Self::matching_rules(rules, host, path)
+            .into_iter()
+            .find(|r| r.map_local_status.is_some())?;
         let status = rule.map_local_status?;
         let body = rule
             .map_local_body
@@ -159,11 +196,10 @@ impl RewriteEngine {
     /// Redirects matching request to another upstream URL (`Map Remote`).
     /// Preserves the original request path/query if target URL path is empty or `/`.
     pub fn map_remote(rules: &[RewriteRule], host: &str, path: &str) -> Option<MapRemoteTarget> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
+        let rule = Self::matching_rules(rules, host, path)
+            .into_iter()
+            .find(|r| r.map_remote_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))?;
         let raw_target = rule.map_remote_url.as_deref()?.trim();
-        if raw_target.is_empty() {
-            return None;
-        }
         let parsed = Url::parse(raw_target).ok()?;
         let scheme = parsed.scheme().to_ascii_lowercase();
         if !matches!(scheme.as_str(), "http" | "https") {
@@ -190,24 +226,26 @@ impl RewriteEngine {
         })
     }
 
-    /// Performs literal UTF-8 find-and-replace on matching response bodies.
+    /// Performs literal UTF-8 find-and-replace across all matching rules sequentially.
     pub fn apply_body_replace(
         rules: &[RewriteRule],
         host: &str,
         path: &str,
         body: &[u8],
     ) -> Option<(Vec<u8>, String)> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
-        let from = rule.body_replace_from.as_deref()?.trim();
-        if from.is_empty() {
-            return None;
+        let mut text = std::str::from_utf8(body).ok()?.to_string();
+        let mut matched_names = Vec::new();
+        for rule in Self::matching_rules(rules, host, path) {
+            let Some(from) = rule.body_replace_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let to = rule.body_replace_to.as_deref().unwrap_or("");
+            if text.contains(from) {
+                text = text.replace(from, to);
+                matched_names.push(rule.name.clone());
+            }
         }
-        let to = rule.body_replace_to.as_deref().unwrap_or("");
-        let text = std::str::from_utf8(body).ok()?;
-        if !text.contains(from) {
-            return None;
-        }
-        Some((text.replace(from, to).into_bytes(), rule.name.clone()))
+        (!matched_names.is_empty()).then(|| (text.into_bytes(), matched_names.join(" + ")))
     }
 
     /// Executes Surge-style lightweight rewrite script statements for the Request phase.
@@ -221,57 +259,57 @@ impl RewriteEngine {
         req_headers: &mut Vec<(String, String)>,
         req_body: &mut Vec<u8>,
     ) -> Option<String> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
-        let script = rule.script.as_deref()?.trim();
-        if script.is_empty() || is_js_script(script) {
-            return None;
-        }
-        let mut modified = false;
-        for stmt in split_script_statements(script) {
-            if let Some(args) = strip_call(&stmt, "req.header") {
-                let parts = split_args(args);
-                if parts.len() == 2 {
-                    if let (Some(k), Some(v)) = (unquote(&parts[0]), unquote(&parts[1])) {
-                        upsert_header(req_headers, &k, &v);
+        let mut matched_names = Vec::new();
+        for rule in Self::matching_rules(rules, host, path) {
+            let Some(script) = rule.script.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_js_script(s)) else {
+                continue;
+            };
+            let mut modified = false;
+            for stmt in split_script_statements(script) {
+                if let Some(args) = strip_call(&stmt, "req.header") {
+                    let parts = split_args(args);
+                    if parts.len() == 2 {
+                        if let (Some(k), Some(v)) = (unquote(&parts[0]), unquote(&parts[1])) {
+                            upsert_header(req_headers, &k, &v);
+                            modified = true;
+                        }
+                    }
+                } else if let Some(args) = strip_call(&stmt, "req.del_header") {
+                    if let Some(k) = unquote(args) {
+                        req_headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(&k));
                         modified = true;
                     }
-                }
-            } else if let Some(args) = strip_call(&stmt, "req.del_header") {
-                if let Some(k) = unquote(args) {
-                    req_headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(&k));
-                    modified = true;
-                }
-            } else if let Some(args) = strip_call(&stmt, "req.path") {
-                if let Some(p) = unquote(args) {
-                    if !p.is_empty() {
-                        *req_path = p;
+                } else if let Some(args) = strip_call(&stmt, "req.path") {
+                    if let Some(p) = unquote(args) {
+                        if !p.is_empty() {
+                            *req_path = p;
+                            modified = true;
+                        }
+                    }
+                } else if let Some(args) = strip_call(&stmt, "req.body") {
+                    if let Some(b) = unquote(args) {
+                        *req_body = b.into_bytes();
                         modified = true;
                     }
-                }
-            } else if let Some(args) = strip_call(&stmt, "req.body") {
-                if let Some(b) = unquote(args) {
-                    *req_body = b.into_bytes();
-                    modified = true;
-                }
-            } else if let Some(args) = strip_call(&stmt, "req.replace") {
-                let parts = split_args(args);
-                if parts.len() == 2 {
-                    if let (Some(from), Some(to)) = (unquote(&parts[0]), unquote(&parts[1])) {
-                        if let Ok(text) = std::str::from_utf8(req_body) {
-                            if text.contains(&from) {
-                                *req_body = text.replace(&from, &to).into_bytes();
-                                modified = true;
+                } else if let Some(args) = strip_call(&stmt, "req.replace") {
+                    let parts = split_args(args);
+                    if parts.len() == 2 {
+                        if let (Some(from), Some(to)) = (unquote(&parts[0]), unquote(&parts[1])) {
+                            if let Ok(text) = std::str::from_utf8(req_body) {
+                                if text.contains(&from) {
+                                    *req_body = text.replace(&from, &to).into_bytes();
+                                    modified = true;
+                                }
                             }
                         }
                     }
                 }
             }
+            if modified {
+                matched_names.push(rule.name.clone());
+            }
         }
-        if modified {
-            Some(rule.name.clone())
-        } else {
-            None
-        }
+        (!matched_names.is_empty()).then(|| matched_names.join(" + "))
     }
 
     /// Executes Surge-style lightweight rewrite script statements for the Response phase.
@@ -285,79 +323,79 @@ impl RewriteEngine {
         resp_headers: &mut Vec<(String, String)>,
         resp_body: &mut Vec<u8>,
     ) -> Option<String> {
-        let rule = Self::find_matching_rule(rules, host, path)?;
-        let script = rule.script.as_deref()?.trim();
-        if script.is_empty() || is_js_script(script) {
-            return None;
-        }
-        let mut modified = false;
-        for stmt in split_script_statements(script) {
-            if let Some(args) = strip_call(&stmt, "resp.header") {
-                let parts = split_args(args);
-                if parts.len() == 2 {
-                    if let (Some(k), Some(v)) = (unquote(&parts[0]), unquote(&parts[1])) {
-                        upsert_header(resp_headers, &k, &v);
+        let mut matched_names = Vec::new();
+        for rule in Self::matching_rules(rules, host, path) {
+            let Some(script) = rule.script.as_deref().map(str::trim).filter(|s| !s.is_empty() && !is_js_script(s)) else {
+                continue;
+            };
+            let mut modified = false;
+            for stmt in split_script_statements(script) {
+                if let Some(args) = strip_call(&stmt, "resp.header") {
+                    let parts = split_args(args);
+                    if parts.len() == 2 {
+                        if let (Some(k), Some(v)) = (unquote(&parts[0]), unquote(&parts[1])) {
+                            upsert_header(resp_headers, &k, &v);
+                            modified = true;
+                        }
+                    }
+                } else if let Some(args) = strip_call(&stmt, "resp.del_header") {
+                    if let Some(k) = unquote(args) {
+                        resp_headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(&k));
                         modified = true;
                     }
-                }
-            } else if let Some(args) = strip_call(&stmt, "resp.del_header") {
-                if let Some(k) = unquote(args) {
-                    resp_headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(&k));
-                    modified = true;
-                }
-            } else if let Some(args) = strip_call(&stmt, "resp.status") {
-                if let Ok(code) = args.trim().parse::<u16>() {
-                    if (100..=599).contains(&code) {
-                        *status = code;
+                } else if let Some(args) = strip_call(&stmt, "resp.status") {
+                    if let Ok(code) = args.trim().parse::<u16>() {
+                        if (100..=599).contains(&code) {
+                            *status = code;
+                            modified = true;
+                        }
+                    }
+                } else if let Some(args) = strip_call(&stmt, "resp.body") {
+                    if let Some(b) = unquote(args) {
+                        *resp_body = b.into_bytes();
                         modified = true;
                     }
-                }
-            } else if let Some(args) = strip_call(&stmt, "resp.body") {
-                if let Some(b) = unquote(args) {
-                    *resp_body = b.into_bytes();
-                    modified = true;
-                }
-            } else if let Some(args) = strip_call(&stmt, "resp.replace") {
-                let parts = split_args(args);
-                if parts.len() == 2 {
-                    if let (Some(from), Some(to)) = (unquote(&parts[0]), unquote(&parts[1])) {
-                        if let Ok(text) = std::str::from_utf8(resp_body) {
-                            if text.contains(&from) {
-                                *resp_body = text.replace(&from, &to).into_bytes();
-                                modified = true;
+                } else if let Some(args) = strip_call(&stmt, "resp.replace") {
+                    let parts = split_args(args);
+                    if parts.len() == 2 {
+                        if let (Some(from), Some(to)) = (unquote(&parts[0]), unquote(&parts[1])) {
+                            if let Ok(text) = std::str::from_utf8(resp_body) {
+                                if text.contains(&from) {
+                                    *resp_body = text.replace(&from, &to).into_bytes();
+                                    modified = true;
+                                }
                             }
                         }
                     }
-                }
-            } else if let Some(args) = strip_call(&stmt, "resp.json_set") {
-                let parts = split_args(args);
-                if parts.len() == 2 {
-                    if let Some(dot_path) = unquote(&parts[0]) {
-                        let raw_val = parts[1].trim();
-                        let json_val = serde_json::from_str::<serde_json::Value>(raw_val)
-                            .unwrap_or_else(|_| {
-                                serde_json::Value::String(
-                                    unquote(raw_val).unwrap_or_else(|| raw_val.to_string()),
-                                )
-                            });
-                        if let Ok(mut root) =
-                            serde_json::from_slice::<serde_json::Value>(resp_body)
-                        {
-                            set_json_path(&mut root, &dot_path, json_val);
-                            if let Ok(serialized) = serde_json::to_vec(&root) {
-                                *resp_body = serialized;
-                                modified = true;
+                } else if let Some(args) = strip_call(&stmt, "resp.json_set") {
+                    let parts = split_args(args);
+                    if parts.len() == 2 {
+                        if let Some(dot_path) = unquote(&parts[0]) {
+                            let raw_val = parts[1].trim();
+                            let json_val = serde_json::from_str::<serde_json::Value>(raw_val)
+                                .unwrap_or_else(|_| {
+                                    serde_json::Value::String(
+                                        unquote(raw_val).unwrap_or_else(|| raw_val.to_string()),
+                                    )
+                                });
+                            if let Ok(mut root) =
+                                serde_json::from_slice::<serde_json::Value>(resp_body)
+                            {
+                                set_json_path(&mut root, &dot_path, json_val);
+                                if let Ok(serialized) = serde_json::to_vec(&root) {
+                                    *resp_body = serialized;
+                                    modified = true;
+                                }
                             }
                         }
                     }
                 }
             }
+            if modified {
+                matched_names.push(rule.name.clone());
+            }
         }
-        if modified {
-            Some(rule.name.clone())
-        } else {
-            None
-        }
+        (!matched_names.is_empty()).then(|| matched_names.join(" + "))
     }
 }
 
@@ -533,7 +571,9 @@ mod tests {
                 host_contains: "api.local".into(),
                 path_contains: String::new(),
                 add_request_headers: vec![("X-Debug".into(), "yes".into())],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Resp".into(), "ok".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
@@ -544,6 +584,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
             RewriteRule {
@@ -553,7 +594,9 @@ mod tests {
                 host_contains: String::new(),
                 path_contains: "/mock/config".into(),
                 add_request_headers: vec![],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Mock".into(), "1".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: Some(200),
                 map_local_body: Some("{\"mock\":true}".into()),
                 map_local_content_type: Some("application/json".into()),
@@ -564,6 +607,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
         ];
@@ -589,7 +633,9 @@ mod tests {
                 host_contains: "prod.example.com".into(),
                 path_contains: "/v1/".into(),
                 add_request_headers: vec![],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![],
+                del_response_headers: Vec::new(),
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
@@ -600,6 +646,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
             RewriteRule {
@@ -609,7 +656,9 @@ mod tests {
                 host_contains: "api.example.com".into(),
                 path_contains: String::new(),
                 add_request_headers: vec![],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![],
+                del_response_headers: Vec::new(),
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
@@ -620,6 +669,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
         ];
@@ -653,7 +703,9 @@ mod tests {
             host_contains: "api.test".into(),
             path_contains: "/profile".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -676,6 +728,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }];
 
@@ -711,5 +764,98 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(parsed["user"]["vip"], true);
         assert_eq!(parsed["tier"], "pro");
+    }
+
+    #[test]
+    fn chains_multiple_matching_rules_without_shadowing() {
+        let rules = vec![
+            RewriteRule {
+                id: "h".into(),
+                name: "Headers".into(),
+                enabled: true,
+                host_contains: "api.chain.test".into(),
+                path_contains: String::new(),
+                add_request_headers: vec![("X-Chain".into(), "1".into())],
+                del_request_headers: vec!["X-Remove".into()],
+                add_response_headers: vec![("X-Resp-Chain".into(), "yes".into())],
+                del_response_headers: vec!["X-Powered-By".into()],
+                map_local_status: None,
+                map_local_body: None,
+                map_local_content_type: None,
+                map_remote_url: None,
+                body_replace_from: None,
+                body_replace_to: None,
+                script: None,
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                url_redirect_status: None,
+                reject: false,
+            },
+            RewriteRule {
+                id: "br".into(),
+                name: "Body".into(),
+                enabled: true,
+                host_contains: "api.chain.test".into(),
+                path_contains: "/v1/".into(),
+                add_request_headers: vec![],
+                del_request_headers: vec![],
+                add_response_headers: vec![],
+                del_response_headers: vec![],
+                map_local_status: None,
+                map_local_body: None,
+                map_local_content_type: None,
+                map_remote_url: None,
+                body_replace_from: Some("false".into()),
+                body_replace_to: Some("true".into()),
+                script: None,
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                url_redirect_status: None,
+                reject: false,
+            },
+            RewriteRule {
+                id: "ml".into(),
+                name: "Mock".into(),
+                enabled: true,
+                host_contains: "api.chain.test".into(),
+                path_contains: "/v1/mock".into(),
+                add_request_headers: vec![],
+                del_request_headers: vec![],
+                add_response_headers: vec![],
+                del_response_headers: vec![],
+                map_local_status: Some(200),
+                map_local_body: Some(r#"{"ok":true}"#.into()),
+                map_local_content_type: Some("application/json".into()),
+                map_remote_url: None,
+                body_replace_from: None,
+                body_replace_to: None,
+                script: None,
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                url_redirect_status: None,
+                reject: false,
+            },
+        ];
+
+        let mut req_h = vec![("X-Remove".into(), "bye".into())];
+        let _ = RewriteEngine::apply_request_headers(&rules, "api.chain.test", "/v1/mock", &mut req_h);
+        assert!(req_h.iter().any(|(k, v)| k == "X-Chain" && v == "1"));
+        assert!(!req_h.iter().any(|(k, _)| k == "X-Remove"));
+
+        let mut resp_h = vec![("X-Powered-By".into(), "PHP".into())];
+        let _ = RewriteEngine::apply_response_headers(&rules, "api.chain.test", "/v1/mock", &mut resp_h);
+        assert!(resp_h.iter().any(|(k, v)| k == "X-Resp-Chain" && v == "yes"));
+        assert!(!resp_h.iter().any(|(k, _)| k == "X-Powered-By"));
+
+        let (body, name) = RewriteEngine::apply_body_replace(&rules, "api.chain.test", "/v1/info", br#"{"vip":false}"#).unwrap();
+        assert_eq!(name, "Body");
+        assert_eq!(String::from_utf8(body).unwrap(), r#"{"vip":true}"#);
+
+        let ml = RewriteEngine::map_local(&rules, "api.chain.test", "/v1/mock").unwrap();
+        assert_eq!(ml.rule_name, "Mock");
+        assert_eq!(ml.status, 200);
     }
 }

@@ -975,75 +975,78 @@ async fn forward_and_capture(
         matched_rule = Some(name);
     }
 
-    // 0b. Execute real Surge JavaScript request scripts (via sandboxed boa_engine) when matched.
-    if let Some(js_rule) = RewriteEngine::find_matching_rule(&rules_snapshot, host, &effective_path)
-    {
-        if let Some(sc) = js_rule.script.as_deref() {
-            if is_js_script(sc) && sc.contains("$request") {
-                let script_owned = sc.to_string();
-                let rule_name = js_rule.name.clone();
-                let req_in = JsRequestInput {
-                    url: full_url_for_match.clone(),
-                    method: method_str.clone(),
-                    headers: req_headers.clone(),
-                    body: String::from_utf8_lossy(&req_body_vec).to_string(),
-                };
-                let kv_p = ctx.kv_path.clone();
-                if let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
-                    run_surge_js_request_with_kv(&script_owned, &req_in, kv_p.as_deref())
-                })
-                .await
-                {
-                    for line in out.logs {
-                        ctx.log(LogLevel::Info, format!("[{}] {}", rule_name, line));
-                    }
-                    for (t, sub, body) in out.notifications {
-                        ctx.log(LogLevel::Info, format!("[通知:{}] {} {}", t, sub, body));
-                    }
-                    if let Some((sc_status, sc_headers, sc_body)) = out.short_circuit_response {
-                        let body_bytes = sc_body.into_bytes();
-                        let duration_ms = started.elapsed().as_millis() as u64;
-                        let id = record_exchange(
-                            ctx,
-                            method_str,
-                            scheme.to_string(),
-                            host.to_string(),
-                            effective_path,
-                            sc_status,
-                            req_headers,
-                            sc_headers.clone(),
-                            &req_body_vec,
-                            &body_bytes,
-                            duration_ms,
-                            true,
-                            Some(format!("JS: {}", rule_name)),
-                            process_name.map(|s| s.to_string()),
-                        );
-                        if let Ok(mut st) = ctx.store.write() {
-                            st.set_http_version(id, http_ver_str);
-                        }
-                        let mut b = Response::builder()
-                            .status(StatusCode::from_u16(sc_status).unwrap_or(StatusCode::OK));
-                        for (k, v) in sc_headers {
-                            if let (Ok(hn), Ok(hv)) =
-                                (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
-                            {
-                                b = b.header(hn, hv);
-                            }
-                        }
-                        return b.body(Full::new(Bytes::from(body_bytes))).unwrap();
-                    }
-                    if let Some(h) = out.headers {
-                        req_headers = h;
-                        rewritten = true;
-                        matched_rule = Some(format!("JS: {}", rule_name));
-                    }
-                    if let Some(b) = out.body {
-                        req_body_vec = b.into_bytes();
-                        rewritten = true;
-                        matched_rule = Some(format!("JS: {}", rule_name));
+    // 0b. Execute ALL matching Surge JavaScript request scripts (via sandboxed boa_engine).
+    let js_req_rules: Vec<(String, String)> =
+        RewriteEngine::matching_rules(&rules_snapshot, host, &effective_path)
+            .into_iter()
+            .filter_map(|r| {
+                let sc = r.script.as_deref()?;
+                (is_js_script(sc) && sc.contains("$request"))
+                    .then(|| (r.name.clone(), sc.to_string()))
+            })
+            .collect();
+    for (rule_name, script_owned) in js_req_rules {
+        let req_in = JsRequestInput {
+            url: full_url_for_match.clone(),
+            method: method_str.clone(),
+            headers: req_headers.clone(),
+            body: String::from_utf8_lossy(&req_body_vec).to_string(),
+        };
+        let kv_p = ctx.kv_path.clone();
+        let rn_log = rule_name.clone();
+        if let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
+            run_surge_js_request_with_kv(&script_owned, &req_in, kv_p.as_deref())
+        })
+        .await
+        {
+            for line in out.logs {
+                ctx.log(LogLevel::Info, format!("[{}] {}", rn_log, line));
+            }
+            for (t, sub, body) in out.notifications {
+                ctx.log(LogLevel::Info, format!("[通知:{}] {} {}", t, sub, body));
+            }
+            if let Some((sc_status, sc_headers, sc_body)) = out.short_circuit_response {
+                let body_bytes = sc_body.into_bytes();
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let id = record_exchange(
+                    ctx,
+                    method_str,
+                    scheme.to_string(),
+                    host.to_string(),
+                    effective_path,
+                    sc_status,
+                    req_headers,
+                    sc_headers.clone(),
+                    &req_body_vec,
+                    &body_bytes,
+                    duration_ms,
+                    true,
+                    Some(format!("JS: {}", rn_log)),
+                    process_name.map(|s| s.to_string()),
+                );
+                if let Ok(mut st) = ctx.store.write() {
+                    st.set_http_version(id, http_ver_str);
+                }
+                let mut b = Response::builder()
+                    .status(StatusCode::from_u16(sc_status).unwrap_or(StatusCode::OK));
+                for (k, v) in sc_headers {
+                    if let (Ok(hn), Ok(hv)) =
+                        (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+                    {
+                        b = b.header(hn, hv);
                     }
                 }
+                return b.body(Full::new(Bytes::from(body_bytes))).unwrap();
+            }
+            if let Some(h) = out.headers {
+                req_headers = h;
+                rewritten = true;
+                matched_rule = Some(format!("JS: {}", rn_log));
+            }
+            if let Some(b) = out.body {
+                req_body_vec = b.into_bytes();
+                rewritten = true;
+                matched_rule = Some(format!("JS: {}", rn_log));
             }
         }
     }
@@ -1274,68 +1277,71 @@ async fn forward_and_capture(
         ctx.log(LogLevel::Info, format!("响应脚本改写命中 [{}]: {}{}", name, host, effective_path));
     }
 
-    // Apply real Surge JavaScript response scripts (via sandboxed boa_engine) if matched.
-    if let Some(js_rule) = RewriteEngine::find_matching_rule(&rules_snapshot, host, &effective_path)
-    {
-        if let Some(sc) = js_rule.script.as_deref() {
-            if is_js_script(sc) && (sc.contains("$response") || sc.contains("$done")) {
-                let script_owned = sc.to_string();
-                let rule_name = js_rule.name.clone();
-                let req_in = JsRequestInput {
-                    url: format!("{}://{}{}", scheme, host, effective_path),
-                    method: method_str.clone(),
-                    headers: req_headers.clone(),
-                    body: String::from_utf8_lossy(&req_body_bytes).to_string(),
-                };
-                let resp_in = JsResponseInput {
-                    status: status.as_u16(),
-                    headers: resp_headers.clone(),
-                    body: String::from_utf8_lossy(&resp_body_vec).to_string(),
-                };
-                let kv_p = ctx.kv_path.clone();
-                match tokio::task::spawn_blocking(move || {
-                    run_surge_js_response_with_kv(&script_owned, &req_in, &resp_in, kv_p.as_deref())
-                })
-                .await
-                {
-                    Ok(Ok(out)) => {
-                        for line in out.logs {
-                            ctx.log(LogLevel::Info, format!("[JS:{}] {}", rule_name, line));
-                        }
-                        for (t, sub, body) in out.notifications {
-                            ctx.log(LogLevel::Info, format!("[通知:{}] {} {}", t, sub, body));
-                        }
-                        if let Some(st) = out.status {
-                            status = StatusCode::from_u16(st).unwrap_or(status);
-                            rewritten = true;
-                        }
-                        if let Some(hdrs) = out.headers {
-                            for (k, v) in hdrs {
-                                if let Some((_, existing)) = resp_headers
-                                    .iter_mut()
-                                    .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
-                                {
-                                    *existing = v;
-                                } else {
-                                    resp_headers.push((k, v));
-                                }
-                            }
-                            rewritten = true;
-                        }
-                        if let Some(b) = out.body {
-                            resp_body_vec = b.into_bytes();
-                            body_mutated = true;
-                            rewritten = true;
-                        }
-                        matched_rule = Some(format!("JS: {}", rule_name));
-                    }
-                    Ok(Err(e)) => {
-                        ctx.log(LogLevel::Error, format!("[JS:{}] {}", rule_name, e));
-                    }
-                    Err(e) => {
-                        ctx.log(LogLevel::Error, format!("[JS:{}] task join error: {}", rule_name, e));
-                    }
+    // Apply ALL matching Surge JavaScript response scripts (via sandboxed boa_engine).
+    let js_resp_rules: Vec<(String, String)> =
+        RewriteEngine::matching_rules(&rules_snapshot, host, &effective_path)
+            .into_iter()
+            .filter_map(|r| {
+                let sc = r.script.as_deref()?;
+                (is_js_script(sc) && (sc.contains("$response") || sc.contains("$done")))
+                    .then(|| (r.name.clone(), sc.to_string()))
+            })
+            .collect();
+    for (rule_name, script_owned) in js_resp_rules {
+        let req_in = JsRequestInput {
+            url: format!("{}://{}{}", scheme, host, effective_path),
+            method: method_str.clone(),
+            headers: req_headers.clone(),
+            body: String::from_utf8_lossy(&req_body_bytes).to_string(),
+        };
+        let resp_in = JsResponseInput {
+            status: status.as_u16(),
+            headers: resp_headers.clone(),
+            body: String::from_utf8_lossy(&resp_body_vec).to_string(),
+        };
+        let kv_p = ctx.kv_path.clone();
+        let rn_log = rule_name.clone();
+        match tokio::task::spawn_blocking(move || {
+            run_surge_js_response_with_kv(&script_owned, &req_in, &resp_in, kv_p.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(out)) => {
+                for line in out.logs {
+                    ctx.log(LogLevel::Info, format!("[JS:{}] {}", rn_log, line));
                 }
+                for (t, sub, body) in out.notifications {
+                    ctx.log(LogLevel::Info, format!("[通知:{}] {} {}", t, sub, body));
+                }
+                if let Some(st) = out.status {
+                    status = StatusCode::from_u16(st).unwrap_or(status);
+                    rewritten = true;
+                }
+                if let Some(hdrs) = out.headers {
+                    for (k, v) in hdrs {
+                        if let Some((_, existing)) = resp_headers
+                            .iter_mut()
+                            .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+                        {
+                            *existing = v;
+                        } else {
+                            resp_headers.push((k, v));
+                        }
+                    }
+                    rewritten = true;
+                }
+                if let Some(b) = out.body {
+                    resp_body_vec = b.into_bytes();
+                    body_mutated = true;
+                    rewritten = true;
+                }
+                matched_rule = Some(format!("JS: {}", rn_log));
+            }
+            Ok(Err(e)) => {
+                ctx.log(LogLevel::Error, format!("[JS:{}] {}", rn_log, e));
+            }
+            Err(e) => {
+                ctx.log(LogLevel::Error, format!("[JS:{}] task join error: {}", rn_log, e));
             }
         }
     }
@@ -1921,7 +1927,9 @@ mod tests {
                 host_contains: "127.0.0.1".into(),
                 path_contains: "/hello".into(),
                 add_request_headers: vec![("X-NetPrism-Debug".into(), "true".into())],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Intercepted".into(), "yes".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
@@ -1932,6 +1940,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
             RewriteRule {
@@ -1941,7 +1950,9 @@ mod tests {
                 host_contains: String::new(),
                 path_contains: "/mock/config".into(),
                 add_request_headers: vec![],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Mock".into(), "true".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: Some(200),
                 map_local_body: Some("{\"mocked\":1}".into()),
                 map_local_content_type: Some("application/json".into()),
@@ -1952,6 +1963,7 @@ mod tests {
                 script_url: None,
             url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
         ]));
@@ -2188,7 +2200,9 @@ mod tests {
             host_contains: "secure.example.test".into(),
             path_contains: "/secret".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![("X-TLS-MITM".into(), "decrypted".into())],
+            del_response_headers: Vec::new(),
             map_local_status: Some(200),
             map_local_body: Some("{\"tls\":\"decrypted\"}".into()),
             map_local_content_type: Some("application/json".into()),
@@ -2199,6 +2213,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 
@@ -2335,7 +2350,9 @@ mod tests {
             host_contains: "api.openai.com".into(),
             path_contains: "/v1/me".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -2346,6 +2363,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 
@@ -2510,7 +2528,9 @@ mod tests {
             host_contains: "127.0.0.1".into(),
             path_contains: "/account".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -2524,6 +2544,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 
@@ -2710,7 +2731,9 @@ mod tests {
             host_contains: "127.0.0.1".into(),
             path_contains: "/gz".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -2721,6 +2744,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 
@@ -2783,7 +2807,9 @@ mod tests {
             host_contains: "h2.example.test".into(),
             path_contains: "/ping".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: Some(200),
             map_local_body: Some(r#"{"proto":"http2"}"#.into()),
             map_local_content_type: Some("application/json".into()),
@@ -2794,6 +2820,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 
@@ -2918,7 +2945,9 @@ mod tests {
             host_contains: "127.0.0.1".into(),
             path_contains: "/surge-js".into(),
             add_request_headers: vec![],
+            del_request_headers: Vec::new(),
             add_response_headers: vec![],
+            del_response_headers: Vec::new(),
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
@@ -2932,6 +2961,7 @@ mod tests {
             script_url: None,
             url_regex: None,
             url_redirect: None,
+            url_redirect_status: None,
             reject: false,
         }]));
 

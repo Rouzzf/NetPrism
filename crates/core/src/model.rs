@@ -406,6 +406,8 @@ pub struct RouteRule {
     pub note: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -414,6 +416,8 @@ pub struct SubscriptionSource {
     pub name: String,
     pub url: String,
     pub last_updated: String,
+    #[serde(default)]
+    pub last_updated_unix: u64,
     pub node_count: usize,
     #[serde(default)]
     pub upload_bytes: u64,
@@ -655,7 +659,11 @@ pub struct RewriteRule {
     #[serde(default)]
     pub add_request_headers: Vec<(String, String)>,
     #[serde(default)]
+    pub del_request_headers: Vec<String>,
+    #[serde(default)]
     pub add_response_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub del_response_headers: Vec<String>,
     #[serde(default)]
     pub map_local_status: Option<u16>,
     #[serde(default)]
@@ -676,6 +684,8 @@ pub struct RewriteRule {
     pub url_regex: Option<String>,
     #[serde(default)]
     pub url_redirect: Option<String>,
+    #[serde(default)]
+    pub url_redirect_status: Option<u16>,
     #[serde(default)]
     pub reject: bool,
 }
@@ -1047,6 +1057,12 @@ pub struct AppConfig {
     pub mode: ProxyMode,
     pub inbound_mode: InboundMode,
     pub mixed_port: u16,
+    #[serde(default = "default_clash_api_port")]
+    pub clash_api_port: u16,
+    #[serde(default = "default_url_test_url")]
+    pub url_test_url: String,
+    #[serde(default = "default_system_proxy_bypass")]
+    pub system_proxy_bypass: Vec<String>,
     pub default_outbound: String,
     pub nodes: Vec<ProxyNode>,
     pub app_rules: Vec<AppRule>,
@@ -1092,6 +1108,30 @@ fn default_ponte_port() -> u16 {
 
 fn default_ponte_token() -> String {
     "netprism-ponte-token".into()
+}
+
+fn default_clash_api_port() -> u16 {
+    9090
+}
+
+fn default_url_test_url() -> String {
+    "http://www.gstatic.com/generate_204".into()
+}
+
+pub fn default_system_proxy_bypass() -> Vec<String> {
+    vec![
+        "127.0.0.1".into(),
+        "localhost".into(),
+        "*.local".into(),
+        "169.254/16".into(),
+        "10.0.0.0/8".into(),
+        "172.16.0.0/12".into(),
+        "192.168.0.0/16".into(),
+        "*.lan".into(),
+        "*.internal".into(),
+        "*.orb.local".into(),
+        "*.ts.net".into(),
+    ]
 }
 
 impl AppConfig {
@@ -1147,6 +1187,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "OpenAI API 与网页".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-github".into(),
@@ -1155,6 +1196,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "代码托管加速".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-steam".into(),
@@ -1163,6 +1205,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "Steam 游戏下载直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-lan-192".into(),
@@ -1171,6 +1214,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "局域网直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-lan-10".into(),
@@ -1179,6 +1223,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "内网直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-ads".into(),
@@ -1187,6 +1232,7 @@ impl AppConfig {
                 target_outbound: "BLOCK".into(),
                 note: "广告与跟踪域名拦截".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-cn".into(),
@@ -1195,6 +1241,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "国内站点直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gi-cn".into(),
@@ -1203,6 +1250,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "国内 IP 直连".into(),
                 enabled: true,
+                source_id: None,
             },
         ]
     }
@@ -1338,7 +1386,9 @@ impl AppConfig {
                 host_contains: "127.0.0.1".into(),
                 path_contains: String::new(),
                 add_request_headers: vec![("X-NetPrism-Debug".into(), "true".into())],
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Intercepted-By".into(), "NetPrism".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
@@ -1349,6 +1399,7 @@ impl AppConfig {
                 script_url: None,
                 url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
             RewriteRule {
@@ -1358,7 +1409,9 @@ impl AppConfig {
                 host_contains: String::new(),
                 path_contains: "/mock/config".into(),
                 add_request_headers: Vec::new(),
+                del_request_headers: Vec::new(),
                 add_response_headers: vec![("X-Mocked".into(), "1".into())],
+                del_response_headers: Vec::new(),
                 map_local_status: Some(200),
                 map_local_body: Some(r#"{"feature_flag":true,"env":"netprism-local"}"#.into()),
                 map_local_content_type: Some("application/json".into()),
@@ -1369,6 +1422,7 @@ impl AppConfig {
                 script_url: None,
                 url_regex: None,
                 url_redirect: None,
+                url_redirect_status: None,
                 reject: false,
             },
         ];
@@ -1378,6 +1432,9 @@ impl AppConfig {
             mode: ProxyMode::Rule,
             inbound_mode: InboundMode::Tun,
             mixed_port: 7890,
+            clash_api_port: default_clash_api_port(),
+            url_test_url: default_url_test_url(),
+            system_proxy_bypass: default_system_proxy_bypass(),
             default_outbound: "Proxy".into(),
             nodes,
             app_rules,
@@ -1426,6 +1483,7 @@ impl AppConfig {
                         target_outbound: "BLOCK".into(),
                         note: "AdBlock Module".into(),
                         enabled: true,
+                        source_id: None,
                     },
                     RouteRule {
                         id: "m-ad-2".into(),
@@ -1434,6 +1492,7 @@ impl AppConfig {
                         target_outbound: "BLOCK".into(),
                         note: "AdBlock Module".into(),
                         enabled: true,
+                        source_id: None,
                     },
                 ],
                 rewrite_rules: Vec::new(),
@@ -1453,6 +1512,7 @@ impl AppConfig {
                         target_outbound: "DIRECT".into(),
                         note: "Game CDN".into(),
                         enabled: true,
+                        source_id: None,
                     },
                     RouteRule {
                         id: "m-gc-2".into(),
@@ -1461,6 +1521,7 @@ impl AppConfig {
                         target_outbound: "DIRECT".into(),
                         note: "Battle.net CDN".into(),
                         enabled: true,
+                        source_id: None,
                     },
                     RouteRule {
                         id: "m-gc-3".into(),
@@ -1469,6 +1530,7 @@ impl AppConfig {
                         target_outbound: "DIRECT".into(),
                         note: "Epic CDN".into(),
                         enabled: true,
+                        source_id: None,
                     },
                 ],
                 rewrite_rules: Vec::new(),
@@ -1488,6 +1550,7 @@ impl AppConfig {
                         target_outbound: "Proxy".into(),
                         note: "AI Module".into(),
                         enabled: true,
+                        source_id: None,
                     },
                     RouteRule {
                         id: "m-ai-2".into(),
@@ -1496,6 +1559,7 @@ impl AppConfig {
                         target_outbound: "Proxy".into(),
                         note: "AI Module".into(),
                         enabled: true,
+                        source_id: None,
                     },
                     RouteRule {
                         id: "m-ai-3".into(),
@@ -1504,6 +1568,7 @@ impl AppConfig {
                         target_outbound: "Proxy".into(),
                         note: "AI Module".into(),
                         enabled: true,
+                        source_id: None,
                     },
                 ],
                 rewrite_rules: Vec::new(),
@@ -1523,7 +1588,9 @@ impl AppConfig {
                     host_contains: "127.0.0.1".into(),
                     path_contains: String::new(),
                     add_request_headers: vec![("X-NetPrism-Module".into(), "dev".into())],
+                    del_request_headers: Vec::new(),
                     add_response_headers: Vec::new(),
+                    del_response_headers: Vec::new(),
                     map_local_status: None,
                     map_local_body: None,
                     map_local_content_type: None,
@@ -1534,6 +1601,7 @@ impl AppConfig {
                     script_url: None,
                     url_regex: None,
                     url_redirect: None,
+                    url_redirect_status: None,
                     reject: false,
                 }],
                 mitm_hostnames: Vec::new(),
@@ -1581,6 +1649,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "Google 搜索 / Gmail / Drive".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-youtube".into(),
@@ -1589,6 +1658,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "YouTube 视频与流媒体".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-openai".into(),
@@ -1597,6 +1667,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "OpenAI / ChatGPT".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-anthropic".into(),
@@ -1605,6 +1676,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "Claude / Anthropic".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-github".into(),
@@ -1613,6 +1685,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "GitHub 代码与 Release".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-telegram".into(),
@@ -1621,6 +1694,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "Telegram 即时通讯".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-netflix".into(),
@@ -1629,6 +1703,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "Netflix 流媒体".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-twitter".into(),
@@ -1637,6 +1712,7 @@ impl AppConfig {
                 target_outbound: "Proxy".into(),
                 note: "X / Twitter".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-ads".into(),
@@ -1645,6 +1721,7 @@ impl AppConfig {
                 target_outbound: "BLOCK".into(),
                 note: "广告与跟踪拦截".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-port-ssh".into(),
@@ -1653,6 +1730,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "SSH 默认直连（避免 TUN 干扰）".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gi-private".into(),
@@ -1661,6 +1739,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "局域网 / Docker / Tailscale 直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gs-cn".into(),
@@ -1669,6 +1748,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "国内站点直连".into(),
                 enabled: true,
+                source_id: None,
             },
             RouteRule {
                 id: "rr-gi-cn".into(),
@@ -1677,6 +1757,7 @@ impl AppConfig {
                 target_outbound: "DIRECT".into(),
                 note: "国内 IP 直连".into(),
                 enabled: true,
+                source_id: None,
             },
         ]
     }
@@ -1699,6 +1780,9 @@ impl AppConfig {
             mode: ProxyMode::Rule,
             inbound_mode: InboundMode::SystemProxy,
             mixed_port: 7890,
+            clash_api_port: default_clash_api_port(),
+            url_test_url: default_url_test_url(),
+            system_proxy_bypass: default_system_proxy_bypass(),
             default_outbound: "Proxy".into(),
             nodes: vec![ProxyNode::direct(), ProxyNode::block()],
             app_rules: Vec::new(),
@@ -1793,6 +1877,15 @@ impl AppConfig {
         }
         if config.ui.tray_tiles.is_empty() {
             config.ui.tray_tiles = default_tray_tiles();
+        }
+        if config.clash_api_port == 0 {
+            config.clash_api_port = default_clash_api_port();
+        }
+        if config.url_test_url.trim().is_empty() {
+            config.url_test_url = default_url_test_url();
+        }
+        if config.system_proxy_bypass.is_empty() {
+            config.system_proxy_bypass = default_system_proxy_bypass();
         }
         // Auto-upgrade old bare 5-rule default configs to include practical built-in rules.
         let is_bare_old_default = config.route_rules.len() <= 5
