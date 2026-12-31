@@ -10,8 +10,9 @@ use crate::state::{
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    StatefulInteractiveElement, Styled, div, px, relative, uniform_list,
 };
+use std::sync::Arc;
 use netprism_mitm::{
     BreakpointAction, BreakpointPhase, CaptureProtocol, PacketRecord, WsDirection,
     compute_line_diff, matches_display_filter,
@@ -263,7 +264,6 @@ fn render_packets_wireshark_pane(
     let filtered: Vec<PacketRecord> = all_packets
         .into_iter()
         .filter(|p| matches_display_filter(p, &filter_expr))
-        .take(500)
         .collect();
     let matched_count = filtered.len();
 
@@ -271,6 +271,9 @@ fn render_packets_wireshark_pane(
         .selected_packet_id
         .and_then(|id| filtered.iter().find(|p| p.id == id).cloned())
         .or_else(|| filtered.first().cloned());
+    let selected_pkt_id = selected.as_ref().map(|s| s.id);
+    let filtered_arc = Arc::new(filtered);
+    let pkt_app_entity = cx.entity().clone();
 
     let paused = app.wireshark_paused;
     let cur_filter_norm = filter_expr.trim().to_ascii_lowercase();
@@ -394,7 +397,7 @@ fn render_packets_wireshark_pane(
                         .child(div().w(px(62.0)).flex_shrink_0().child("长度"))
                         .child(div().flex_1().child("出站链路 / 摘要 (Info)")),
                 )
-                .child(if filtered.is_empty() {
+                .child(if filtered_arc.is_empty() {
                     div()
                         .flex_1()
                         .flex()
@@ -426,138 +429,153 @@ fn render_packets_wireshark_pane(
                         )
                         .into_any_element()
                 } else {
-                    div()
-                        .id("wireshark-packet-list")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .children(filtered.iter().map(|pkt| {
-                            let is_sel = selected.as_ref().map(|s| s.id == pkt.id).unwrap_or(false);
-                            let pkt_id = pkt.id;
-                            let row_bg = if is_sel {
-                                theme::bg_card_selected()
-                            } else {
-                                packet_row_tint(pkt)
-                            };
-                            let (proto_fg, proto_bg) = packet_proto_colors(pkt);
-                            let ts_str = format_pkt_timestamp(pkt.timestamp_ms);
-                            let dst_main = pkt.display_destination();
-                            let src_main = pkt.display_source();
-                            let info_line = if !pkt.rule_chain.is_empty() {
-                                format!("[{}] {}", pkt.rule_chain, pkt.info)
-                            } else {
-                                pkt.info.clone()
-                            };
-                            let pkt_ctx = pkt.clone();
-
-                            div()
-                                .id(SharedString::from(format!("pkt-row-{}", pkt.id)))
-                                .px_2p5()
-                                .py_1()
-                                .bg(row_bg)
-                                .border_b_1()
-                                .border_color(theme::border_subtle())
-                                .border_l_2()
-                                .border_color(if is_sel {
-                                    theme::sys_blue()
+                    let rows = Arc::clone(&filtered_arc);
+                    let ent = pkt_app_entity.clone();
+                    uniform_list("wireshark-packet-list", rows.len(), move |range, _window, _cx| {
+                        range
+                            .map(|ix| {
+                                let pkt = &rows[ix];
+                                let is_sel = selected_pkt_id == Some(pkt.id);
+                                let pkt_id = pkt.id;
+                                let row_bg = if is_sel {
+                                    theme::bg_card_selected()
                                 } else {
-                                    theme::border_subtle()
-                                })
-                                .hover(|s| s.bg(theme::bg_row_hover()))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_packet_id = Some(pkt_id);
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                        this.selected_packet_id = Some(pkt_id);
-                                        this.open_context_menu(
-                                            ev.position,
-                                            ContextMenuTarget::PacketRecord(pkt_ctx.clone()),
-                                        );
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(46.0))
-                                        .flex_shrink_0()
-                                        .font_family(mono_font())
-                                        .text_color(theme::text_tertiary())
-                                        .child(pkt.id.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(80.0))
-                                        .flex_shrink_0()
-                                        .font_family(mono_font())
-                                        .text_color(theme::text_secondary())
-                                        .child(ts_str),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(124.0))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::text_primary())
-                                        .child(pkt.process_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(138.0))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_family(mono_font())
-                                        .text_color(theme::text_secondary())
-                                        .child(src_main),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(210.0))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_family(mono_font())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::text_primary())
-                                        .child(dst_main),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(58.0))
-                                        .flex_shrink_0()
-                                        .child(pill_badge(pkt.app_proto.clone(), proto_fg, proto_bg)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(62.0))
-                                        .flex_shrink_0()
-                                        .font_family(mono_font())
-                                        .text_color(theme::text_secondary())
-                                        .child(format!("{} B", pkt.length)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_family(mono_font())
-                                        .text_color(if pkt.is_error {
-                                            theme::sys_red()
-                                        } else {
-                                            theme::text_secondary()
-                                        })
-                                        .child(info_line),
-                                )
-                        }))
-                        .into_any_element()
+                                    packet_row_tint(pkt)
+                                };
+                                let (proto_fg, proto_bg) = packet_proto_colors(pkt);
+                                let ts_str = format_pkt_timestamp(pkt.timestamp_ms);
+                                let dst_main = pkt.display_destination();
+                                let src_main = pkt.display_source();
+                                let info_line = if !pkt.rule_chain.is_empty() {
+                                    format!("[{}] {}", pkt.rule_chain, pkt.info)
+                                } else {
+                                    pkt.info.clone()
+                                };
+                                let pkt_ctx = pkt.clone();
+                                let ent_click = ent.clone();
+                                let ent_rclick = ent.clone();
+
+                                div()
+                                    .id(SharedString::from(format!("pkt-row-{}", pkt.id)))
+                                    .w_full()
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .bg(row_bg)
+                                    .border_b_1()
+                                    .border_color(theme::border_subtle())
+                                    .border_l_2()
+                                    .border_color(if is_sel {
+                                        theme::sys_blue()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .on_click(move |_, _, cx| {
+                                        ent_click.update(cx, |this, cx| {
+                                            this.selected_packet_id = Some(pkt_id);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        move |ev: &gpui::MouseDownEvent, _, cx| {
+                                            let pkt_c = pkt_ctx.clone();
+                                            ent_rclick.update(cx, |this, cx| {
+                                                this.selected_packet_id = Some(pkt_id);
+                                                this.open_context_menu(
+                                                    ev.position,
+                                                    ContextMenuTarget::PacketRecord(pkt_c),
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(46.0))
+                                            .flex_shrink_0()
+                                            .font_family(mono_font())
+                                            .text_color(theme::text_tertiary())
+                                            .child(pkt.id.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(80.0))
+                                            .flex_shrink_0()
+                                            .font_family(mono_font())
+                                            .text_color(theme::text_secondary())
+                                            .child(ts_str),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(124.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(pkt.process_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(138.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_family(mono_font())
+                                            .text_color(theme::text_secondary())
+                                            .child(src_main),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(210.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_family(mono_font())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(dst_main),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(58.0))
+                                            .flex_shrink_0()
+                                            .child(pill_badge(
+                                                pkt.app_proto.clone(),
+                                                proto_fg,
+                                                proto_bg,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(62.0))
+                                            .flex_shrink_0()
+                                            .font_family(mono_font())
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("{} B", pkt.length)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .font_family(mono_font())
+                                            .text_color(if pkt.is_error {
+                                                theme::sys_red()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .child(info_line),
+                                    )
+                            })
+                            .collect()
+                    })
+                    .w_full()
+                    .flex_1()
+                    .into_any_element()
                 }),
         )
         // Pane 2 & 3: Bottom Split — Protocol Dissection Tree + 16-Byte Hex/ASCII Dump
@@ -1093,7 +1111,6 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
 
     let max_dur_ms = entries
         .iter()
-        .take(500)
         .map(|e| e.duration_ms)
         .max()
         .unwrap_or(1)
@@ -1103,6 +1120,9 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         .selected_capture_id
         .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
         .or_else(|| entries.first().cloned());
+    let selected_flow_id = selected.as_ref().map(|s| s.id);
+    let flow_app_entity = cx.entity().clone();
+    let entries_arc = Arc::new(entries);
 
     let ins_tab = app.capture_inspector_tab;
     let ratio = app.capture_split_ratio.clamp(0.30, 0.75);
@@ -1300,8 +1320,8 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 .child(sort_hdr("体积", px(52.0), CaptureSortColumn::Size, sort_col, sort_asc, cx))
                                 .child(sort_hdr("耗时", px(46.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
                         )
-                        // Scrollable rows (up to 500 entries)
-                        .child(if entries.is_empty() {
+                        // Virtualized scrollable rows (all retained entries)
+                        .child(if entries_arc.is_empty() {
                             div()
                                 .p_5()
                                 .text_xs()
@@ -1309,196 +1329,209 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 .child("暂无捕获流量。启动抓包或打开代理核心后，所有 HTTP/HTTPS/H2/WebSocket、原始 TCP、UDP 与 DNS 流量将实时显示在此。")
                                 .into_any_element()
                         } else {
-                            div()
-                                .id("capture-flows-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .children(entries.iter().take(500).enumerate().map(|(i, item)| {
-                                    let id = item.id;
-                                    let item_ctx = item.clone();
-                                    let is_sel = selected.as_ref().map(|s| s.id == id).unwrap_or(false);
-                                    let st_color = if item.status >= 400 {
-                                        theme::sys_red()
-                                    } else if item.status == 101 {
-                                        theme::sys_indigo()
-                                    } else if item.rewritten {
-                                        theme::sys_amber()
-                                    } else {
-                                        theme::sys_green()
-                                    };
-                                    let total_bytes = item.req_body_len + item.resp_body_len;
-                                    let size_txt = if total_bytes >= 1024 {
-                                        format!("{:.1}K", total_bytes as f64 / 1024.0)
-                                    } else {
-                                        format!("{}B", total_bytes)
-                                    };
-                                    let proc_txt = item
-                                        .process_name
-                                        .clone()
-                                        .unwrap_or_else(|| "-".into());
-                                    let method_colors = |m: &str| match m {
-                                        "GET" => (theme::sys_blue(), theme::tint_blue()),
-                                        "POST" => (theme::sys_green(), theme::tint_green()),
-                                        "PUT" | "PATCH" => (theme::sys_amber(), theme::tint_amber()),
-                                        "DELETE" => (theme::sys_red(), theme::tint_red()),
-                                        _ => (theme::text_secondary(), theme::bg_pill()),
-                                    };
-                                    let (proto_label, p_fg, p_bg) = match item.protocol {
-                                        CaptureProtocol::Http => {
-                                            let (fg, bg) = method_colors(&item.method);
-                                            (item.method.as_str(), fg, bg)
-                                        }
-                                        CaptureProtocol::Https => {
-                                            let (fg, bg) = method_colors(&item.method);
-                                            (item.method.as_str(), fg, bg)
-                                        }
-                                        CaptureProtocol::Http2 => ("H2", theme::sys_indigo(), theme::tint_indigo()),
-                                        CaptureProtocol::WebSocket => ("WS", theme::sys_indigo(), theme::tint_indigo()),
-                                        CaptureProtocol::Tcp => ("TCP", theme::sys_teal(), theme::tint_teal()),
-                                        CaptureProtocol::Udp => ("UDP", theme::sys_green(), theme::tint_green()),
-                                        CaptureProtocol::Dns => ("DNS", theme::sys_amber(), theme::tint_amber()),
-                                    };
-                                    let dur_ratio = (item.duration_ms as f32 / max_dur_ms as f32).clamp(0.06, 1.0);
-                                    let status_display = if item.status == 0
-                                        && matches!(item.protocol, CaptureProtocol::Tcp | CaptureProtocol::Udp)
-                                    {
-                                        "—".into()
-                                    } else {
-                                        format!("{}{}", item.status, if item.rewritten { "*" } else { "" })
-                                    };
-
-                                    div()
-                                        .id(SharedString::from(format!("flow-{}", id)))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .border_t_1()
-                                        .border_color(if i == 0 {
-                                            theme::bg_group()
-                                        } else {
-                                            theme::border_hairline()
-                                        })
-                                        .border_l_2()
-                                        .border_color(if is_sel {
-                                            theme::sys_blue()
-                                        } else {
-                                            theme::border_subtle()
-                                        })
-                                        .bg(if is_sel {
-                                            theme::bg_card_selected()
-                                        } else if item.status >= 500 {
-                                            theme::tint_red()
-                                        } else if item.status >= 400 {
-                                            theme::tint_amber()
+                            let rows = Arc::clone(&entries_arc);
+                            let ent = flow_app_entity.clone();
+                            uniform_list("capture-flows-scroll", rows.len(), move |range, _window, _cx| {
+                                range
+                                    .map(|i| {
+                                        let item = &rows[i];
+                                        let id = item.id;
+                                        let item_ctx = item.clone();
+                                        let is_sel = selected_flow_id == Some(id);
+                                        let st_color = if item.status >= 400 {
+                                            theme::sys_red()
+                                        } else if item.status == 101 {
+                                            theme::sys_indigo()
                                         } else if item.rewritten {
-                                            theme::tint_indigo()
-                                        } else if item.duration_ms >= slow_threshold {
-                                            theme::tint_amber()
+                                            theme::sys_amber()
                                         } else {
-                                            theme::bg_group()
-                                        })
-                                        .hover(|s| s.bg(theme::bg_row_hover()))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .font_family(mono_font())
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_capture_id = Some(id);
-                                            cx.notify();
-                                        }))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                this.selected_capture_id = Some(id);
-                                                this.open_context_menu(
-                                                    ev.position,
-                                                    ContextMenuTarget::CaptureFlow(item_ctx.clone()),
-                                                );
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(34.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme::text_tertiary())
-                                                .child(format!("{}", item.id)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(54.0))
-                                                .flex_shrink_0()
-                                                .child(pill_badge(proto_label, p_fg, p_bg)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(46.0))
-                                                .flex_shrink_0()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(st_color)
-                                                .child(status_display),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(100.0))
-                                                .overflow_hidden()
-                                                .text_color(theme::text_primary())
-                                                .child(format!("{}{}", item.host, item.path)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(68.0))
-                                                .flex_shrink_0()
-                                                .overflow_hidden()
-                                                .text_color(theme::text_tertiary())
-                                                .child(proc_txt),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(52.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme::text_secondary())
-                                                .child(size_txt),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(50.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_color(theme::text_tertiary())
-                                                        .child(format!("{}ms", item.duration_ms)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(3.0))
-                                                        .rounded_full()
-                                                        .bg(theme::bg_input())
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            div()
-                                                                .w(relative(dur_ratio))
-                                                                .h_full()
-                                                                .rounded_full()
-                                                                .bg(if item.duration_ms >= 500 {
-                                                                    theme::sys_amber()
-                                                                } else {
-                                                                    theme::sys_teal()
-                                                                }),
-                                                        ),
-                                                ),
-                                        )
-                                }))
-                                .into_any_element()
+                                            theme::sys_green()
+                                        };
+                                        let total_bytes = item.req_body_len + item.resp_body_len;
+                                        let size_txt = if total_bytes >= 1024 {
+                                            format!("{:.1}K", total_bytes as f64 / 1024.0)
+                                        } else {
+                                            format!("{}B", total_bytes)
+                                        };
+                                        let proc_txt = item
+                                            .process_name
+                                            .clone()
+                                            .unwrap_or_else(|| "-".into());
+                                        let method_colors = |m: &str| match m {
+                                            "GET" => (theme::sys_blue(), theme::tint_blue()),
+                                            "POST" => (theme::sys_green(), theme::tint_green()),
+                                            "PUT" | "PATCH" => (theme::sys_amber(), theme::tint_amber()),
+                                            "DELETE" => (theme::sys_red(), theme::tint_red()),
+                                            _ => (theme::text_secondary(), theme::bg_pill()),
+                                        };
+                                        let (proto_label, p_fg, p_bg) = match item.protocol {
+                                            CaptureProtocol::Http => {
+                                                let (fg, bg) = method_colors(&item.method);
+                                                (item.method.as_str(), fg, bg)
+                                            }
+                                            CaptureProtocol::Https => {
+                                                let (fg, bg) = method_colors(&item.method);
+                                                (item.method.as_str(), fg, bg)
+                                            }
+                                            CaptureProtocol::Http2 => ("H2", theme::sys_indigo(), theme::tint_indigo()),
+                                            CaptureProtocol::WebSocket => ("WS", theme::sys_indigo(), theme::tint_indigo()),
+                                            CaptureProtocol::Tcp => ("TCP", theme::sys_teal(), theme::tint_teal()),
+                                            CaptureProtocol::Udp => ("UDP", theme::sys_green(), theme::tint_green()),
+                                            CaptureProtocol::Dns => ("DNS", theme::sys_amber(), theme::tint_amber()),
+                                        };
+                                        let dur_ratio = (item.duration_ms as f32 / max_dur_ms as f32).clamp(0.06, 1.0);
+                                        let status_display = if item.status == 0
+                                            && matches!(item.protocol, CaptureProtocol::Tcp | CaptureProtocol::Udp)
+                                        {
+                                            "—".into()
+                                        } else {
+                                            format!("{}{}", item.status, if item.rewritten { "*" } else { "" })
+                                        };
+                                        let ent_click = ent.clone();
+                                        let ent_rclick = ent.clone();
+
+                                        div()
+                                            .id(SharedString::from(format!("flow-{}", id)))
+                                            .w_full()
+                                            .h(px(36.0))
+                                            .px_2p5()
+                                            .border_t_1()
+                                            .border_color(if i == 0 {
+                                                theme::bg_group()
+                                            } else {
+                                                theme::border_hairline()
+                                            })
+                                            .border_l_2()
+                                            .border_color(if is_sel {
+                                                theme::sys_blue()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .bg(if is_sel {
+                                                theme::bg_card_selected()
+                                            } else if item.status >= 500 {
+                                                theme::tint_red()
+                                            } else if item.status >= 400 {
+                                                theme::tint_amber()
+                                            } else if item.rewritten {
+                                                theme::tint_indigo()
+                                            } else if item.duration_ms >= slow_threshold {
+                                                theme::tint_amber()
+                                            } else {
+                                                theme::bg_group()
+                                            })
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                ent_click.update(cx, |this, cx| {
+                                                    this.selected_capture_id = Some(id);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                move |ev: &gpui::MouseDownEvent, _, cx| {
+                                                    let item_c = item_ctx.clone();
+                                                    ent_rclick.update(cx, |this, cx| {
+                                                        this.selected_capture_id = Some(id);
+                                                        this.open_context_menu(
+                                                            ev.position,
+                                                            ContextMenuTarget::CaptureFlow(item_c),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(34.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::text_tertiary())
+                                                    .child(format!("{}", item.id)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(54.0))
+                                                    .flex_shrink_0()
+                                                    .child(pill_badge(proto_label, p_fg, p_bg)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(46.0))
+                                                    .flex_shrink_0()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(st_color)
+                                                    .child(status_display),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(100.0))
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_color(theme::text_primary())
+                                                    .child(format!("{}{}", item.host, item.path)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(68.0))
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_color(theme::text_tertiary())
+                                                    .child(proc_txt),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(52.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(size_txt),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(50.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme::text_tertiary())
+                                                            .child(format!("{}ms", item.duration_ms)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(3.0))
+                                                            .rounded_full()
+                                                            .bg(theme::bg_input())
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .w(relative(dur_ratio))
+                                                                    .h_full()
+                                                                    .rounded_full()
+                                                                    .bg(if item.duration_ms >= 500 {
+                                                                        theme::sys_amber()
+                                                                    } else {
+                                                                        theme::sys_teal()
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .w_full()
+                            .flex_1()
+                            .into_any_element()
                         }),
                 )
                 // Draggable split-pane divider

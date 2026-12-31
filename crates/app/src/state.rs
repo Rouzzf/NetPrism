@@ -51,7 +51,8 @@ use netprism_platform::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -591,11 +592,94 @@ pub struct NetPrismApp {
     pub host_ip_input: Entity<TextField>,
 }
 
+static ACTIVE_SYS_PROXY_ON: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SYS_PROXY_PORT: AtomicU16 = AtomicU16::new(7890);
+
+fn proxy_lockfile_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("proxy.active.lock")
+}
+
+fn sync_sys_proxy_lockfile(data_dir: &Path, enabled: bool, port: u16) {
+    ACTIVE_SYS_PROXY_ON.store(enabled, Ordering::SeqCst);
+    ACTIVE_SYS_PROXY_PORT.store(port, Ordering::SeqCst);
+    let lock = proxy_lockfile_path(data_dir);
+    if enabled {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(&lock, format!("127.0.0.1:{}", port));
+    } else {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
+/// Checks for a stale `proxy.active.lock` left behind by a crash or SIGKILL and cleans up the OS proxy.
+fn recover_stale_proxy_on_startup(
+    data_dir: &Path,
+    fallback_port: u16,
+    bypass: &[String],
+) -> Option<String> {
+    let lock = proxy_lockfile_path(data_dir);
+    if !lock.exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&lock).unwrap_or_default();
+    let port = raw
+        .trim()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(fallback_port);
+    let _ = apply_system_proxy_with_bypass("127.0.0.1", port, false, bypass);
+    let _ = std::fs::remove_file(&lock);
+    ACTIVE_SYS_PROXY_ON.store(false, Ordering::SeqCst);
+    ACTIVE_SYS_PROXY_PORT.store(port, Ordering::SeqCst);
+    Some(format!(
+        "检测到上次异常退出残留的系统代理锁 (:{})，已自动关闭系统代理以防断网",
+        port
+    ))
+}
+
+/// Installs a global panic hook that restores OS proxy settings, removes `proxy.active.lock`,
+/// and records the panic + backtrace to `<data_dir>/crash.log` (rotating above 512 KB).
+pub fn install_production_panic_hook(data_dir: PathBuf) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if ACTIVE_SYS_PROXY_ON.swap(false, Ordering::SeqCst) {
+            let port = ACTIVE_SYS_PROXY_PORT.load(Ordering::SeqCst);
+            let _ = apply_system_proxy_with_bypass("127.0.0.1", port, false, &[]);
+        }
+        let _ = std::fs::remove_file(proxy_lockfile_path(&data_dir));
+
+        let log_path = data_dir.join("crash.log");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let too_big = std::fs::metadata(&log_path)
+            .map(|m| m.len() > 512 * 1024)
+            .unwrap_or(false);
+        let mut file_opts = std::fs::OpenOptions::new();
+        file_opts.create(true).write(true);
+        if too_big {
+            file_opts.truncate(true);
+        } else {
+            file_opts.append(true);
+        }
+        if let Ok(mut f) = file_opts.open(&log_path) {
+            use std::io::Write;
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(f, "\n=== NetPrism Panic @ {} ===\n{}\n{}\n", ts, info, bt);
+        }
+        prev(info);
+    }));
+}
+
 impl NetPrismApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let data_dir = default_data_dir();
         let profile_store = ProfileStore::load_or_init(&data_dir);
         let mut config = profile_store.load_profile(&data_dir, &profile_store.active_id);
+        let stale_proxy_notice = recover_stale_proxy_on_startup(
+            &data_dir,
+            config.mixed_port,
+            &config.system_proxy_bypass,
+        );
         // Transient runtime flags must never report false running state across restarts.
         config.proxy_enabled = false;
         config.mitm.enabled = false;
@@ -958,7 +1042,16 @@ impl NetPrismApp {
 
         let initial_eval = None;
 
-        let system_proxy_applied = is_system_proxy_enabled_for("127.0.0.1", config.mixed_port);
+        let system_proxy_applied = if stale_proxy_notice.is_some() {
+            false
+        } else {
+            is_system_proxy_enabled_for("127.0.0.1", config.mixed_port)
+        };
+        if let Some(ref msg) = stale_proxy_notice {
+            log_hub.push("System", LogLevel::Warn, msg.clone());
+        }
+        ACTIVE_SYS_PROXY_ON.store(system_proxy_applied, Ordering::SeqCst);
+        ACTIVE_SYS_PROXY_PORT.store(config.mixed_port, Ordering::SeqCst);
         let launch_at_login = is_launch_at_login_enabled();
         let node_tag_input = cx.new(|cx| TextField::new("节点名称，例如 HK-专线-01", "", cx));
         let node_server_input = cx.new(|cx| TextField::new("服务器域名或 IP", "", cx));
@@ -1113,7 +1206,7 @@ impl NetPrismApp {
             data_dir,
             singbox_path,
             compiled_json: String::new(),
-            status_banner: "就绪".into(),
+            status_banner: stale_proxy_notice.unwrap_or_else(|| "就绪".into()),
             show_config_preview: false,
             selected_capture_id: None,
             selected_app_rule_id,
@@ -1624,6 +1717,7 @@ impl NetPrismApp {
                             }
                             if app.system_proxy_applied {
                                 app.system_proxy_applied = false;
+                                sync_sys_proxy_lockfile(&app.data_dir, false, app.config.mixed_port);
                                 let port = app.config.mixed_port;
                                 let bypass = app.config.system_proxy_bypass.clone();
                                 app.tokio_rt.spawn_blocking(move || {
@@ -1664,6 +1758,7 @@ impl NetPrismApp {
                             app.down_speed_bps = 0;
                             if app.system_proxy_applied {
                                 app.system_proxy_applied = false;
+                                sync_sys_proxy_lockfile(&app.data_dir, false, app.config.mixed_port);
                                 let port = app.config.mixed_port;
                                 let bypass = app.config.system_proxy_bypass.clone();
                                 app.tokio_rt.spawn_blocking(move || {
@@ -2977,11 +3072,7 @@ impl NetPrismApp {
             return;
         }
         let proxy_addr = if self.fwd_via_proxy {
-            Some(
-                format!("127.0.0.1:{}", self.config.mixed_port)
-                    .parse()
-                    .unwrap(),
-            )
+            Some(SocketAddr::from(([127, 0, 0, 1], self.config.mixed_port)))
         } else {
             None
         };
@@ -3080,7 +3171,7 @@ impl NetPrismApp {
             } else {
                 self.config.mixed_port
             };
-            Some(format!("127.0.0.1:{}", p).parse().unwrap())
+            Some(SocketAddr::from(([127, 0, 0, 1], p)))
         } else {
             None
         };
@@ -3775,7 +3866,7 @@ impl NetPrismApp {
             self.recompile();
             return;
         }
-        let addr: SocketAddr = format!("0.0.0.0:{}", self.config.ponte_port).parse().unwrap();
+        let addr = SocketAddr::from(([0, 0, 0, 0], self.config.ponte_port));
         let token = self.config.ponte_token.clone();
         let log_hub = Some(Arc::clone(&self.log_hub));
         match self.tokio_rt.block_on(start_ponte_server(PonteConfig {
@@ -4023,6 +4114,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 && !self.system_proxy_applied
             {
                 self.system_proxy_applied = true;
+                sync_sys_proxy_lockfile(&self.data_dir, true, port);
                 let os_slot = Arc::clone(&self.os_action_result);
                 self.tokio_rt.spawn_blocking(move || {
                     if let Ok(ok) = apply_system_proxy_with_bypass("127.0.0.1", port, true, &bypass)
@@ -4034,6 +4126,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 });
             } else if !enable && self.system_proxy_applied {
                 self.system_proxy_applied = false;
+                sync_sys_proxy_lockfile(&self.data_dir, false, port);
                 let os_slot = Arc::clone(&self.os_action_result);
                 self.tokio_rt.spawn_blocking(move || {
                     if let Ok(ok) =
@@ -4115,6 +4208,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
     pub fn toggle_system_proxy_os(&mut self) {
         let next = !self.system_proxy_applied;
         self.system_proxy_applied = next;
+        sync_sys_proxy_lockfile(&self.data_dir, next, self.config.mixed_port);
         if next && self.config.inbound_mode == InboundMode::Tun {
             self.config.inbound_mode = InboundMode::Mixed;
             self.recompile();
@@ -4462,24 +4556,20 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         };
 
-        let bind_host = if self.config.allow_lan {
-            "0.0.0.0"
+        let bind_addr = if self.config.allow_lan {
+            SocketAddr::from(([0, 0, 0, 0], self.config.mitm.listen_port))
         } else {
-            "127.0.0.1"
+            SocketAddr::from(([127, 0, 0, 1], self.config.mitm.listen_port))
         };
-        let bind_addr = format!("{}:{}", bind_host, self.config.mitm.listen_port)
-            .parse()
-            .unwrap();
         let store = Arc::clone(&self.capture_store);
         let rules = Arc::clone(&self.rewrite_rules);
         let breakpoints = Arc::clone(&self.breakpoint_rules);
         let breakpoint_hub = Arc::clone(&self.breakpoint_hub);
 
-        let egress_socks_addr = self.singbox_path.as_ref().map(|_| {
-            format!("127.0.0.1:{}", self.config.mitm.egress_socks_port)
-                .parse()
-                .unwrap()
-        });
+        let egress_socks_addr = self
+            .singbox_path
+            .as_ref()
+            .map(|_| SocketAddr::from(([127, 0, 0, 1], self.config.mitm.egress_socks_port)));
 
         let res = self.tokio_rt.block_on(start_mitm_server(MitmServerConfig {
             bind_addr,
@@ -4501,17 +4591,18 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 let addr = handle.local_addr();
                 self.mitm_handle = Some(handle);
                 // Also launch the UDP DNS capture forwarder on `dns_capture_port`.
-                let dns_bind: SocketAddr =
-                    format!("{}:{}", bind_host, self.config.mitm.dns_capture_port)
-                        .parse()
-                        .unwrap();
+                let dns_bind = if self.config.allow_lan {
+                    SocketAddr::from(([0, 0, 0, 0], self.config.mitm.dns_capture_port))
+                } else {
+                    SocketAddr::from(([127, 0, 0, 1], self.config.mitm.dns_capture_port))
+                };
                 let up_dns: SocketAddr = self
                     .config
                     .dns
                     .local_dns
                     .parse::<std::net::IpAddr>()
                     .map(|ip| SocketAddr::new(ip, 53))
-                    .unwrap_or_else(|_| "223.5.5.5:53".parse().unwrap());
+                    .unwrap_or_else(|_| SocketAddr::from(([223, 5, 5, 5], 53)));
                 if let Ok(dh) = self.tokio_rt.block_on(start_dns_capture_server(
                     dns_bind,
                     up_dns,
@@ -4691,9 +4782,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 return;
             }
         }
-        let addr: SocketAddr = format!("127.0.0.1:{}", self.config.mitm.listen_port)
-            .parse()
-            .unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.config.mitm.listen_port));
         self.tokio_rt.spawn(async move {
             let _ = replay_exchange(addr, &ex).await;
         });
@@ -5356,7 +5445,36 @@ hostname = %APPEND% api.example.com, -*.apple.com
         payload: &str,
         source_meta: Option<(String, FetchedSubscription)>,
     ) -> bool {
-        match parse_subscription_bundle(payload) {
+        let mut parsed = parse_subscription_bundle(payload);
+        if let Ok(ref mut bundle) = parsed {
+            if let Some((_, ref meta)) = source_meta {
+                for p_payload in &meta.provider_payloads {
+                    if let Ok(pb) = parse_subscription_bundle(p_payload) {
+                        for node in pb.nodes {
+                            if !bundle
+                                .nodes
+                                .iter()
+                                .any(|n| n.tag == node.tag && n.server == node.server && n.port == node.port)
+                            {
+                                bundle.nodes.push(node);
+                            }
+                        }
+                    }
+                }
+                // Populate `use:` groups that had no explicit member list or include filter.
+                let all_node_tags: Vec<String> =
+                    bundle.nodes.iter().map(|n| n.tag.clone()).collect();
+                for grp in &mut bundle.groups {
+                    if grp.members.is_empty() && grp.include_filter.is_none() {
+                        grp.members = all_node_tags.clone();
+                        if let Some(first) = grp.members.first() {
+                            grp.selected = first.clone();
+                        }
+                    }
+                }
+            }
+        }
+        match parsed {
             Ok(mut bundle) if !bundle.nodes.is_empty() => {
                 let raw_count = bundle.nodes.len();
                 let inc_opt = (!self.sub_filter_include.trim().is_empty())
@@ -6694,6 +6812,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.config.system_proxy_bypass = bypass.clone();
 
         if self.system_proxy_applied {
+            sync_sys_proxy_lockfile(&self.data_dir, true, mixed);
             let slot = Arc::clone(&self.os_action_result);
             self.tokio_rt.spawn_blocking(move || {
                 if let Ok(ok) = apply_system_proxy_with_bypass("127.0.0.1", mixed, true, &bypass) {
@@ -7480,6 +7599,7 @@ impl Drop for NetPrismApp {
                 false,
                 &self.config.system_proxy_bypass,
             );
+            sync_sys_proxy_lockfile(&self.data_dir, false, self.config.mixed_port);
         }
     }
 }

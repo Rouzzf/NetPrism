@@ -686,11 +686,9 @@ impl ProfileStore {
     pub fn load_or_init(data_dir: &Path) -> Self {
         let _ = std::fs::create_dir_all(data_dir);
         let idx = Self::index_path(data_dir);
-        if let Ok(raw) = std::fs::read_to_string(&idx) {
-            if let Ok(store) = serde_json::from_str::<ProfileStore>(&raw) {
-                if !store.profiles.is_empty() {
-                    return store;
-                }
+        if let Some(store) = load_json_with_backup::<ProfileStore>(&idx) {
+            if !store.profiles.is_empty() {
+                return store;
             }
         }
         let default = Self {
@@ -706,10 +704,8 @@ impl ProfileStore {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(data_dir)?;
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(Self::index_path(data_dir), json)?;
-        Ok(())
+        write_file_atomic_with_backup(&Self::index_path(data_dir), &json)
     }
 
     pub fn load_profile(&self, data_dir: &Path, id: &str) -> AppConfig {
@@ -2051,8 +2047,24 @@ impl AppConfig {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let mut config: Self = serde_json::from_str(&content)?;
+        let mut config: Self = match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+        {
+            Some(c) => c,
+            None => {
+                let bak = backup_path_for(path);
+                let bak_content = std::fs::read_to_string(&bak)?;
+                let recovered: Self = serde_json::from_str(&bak_content)?;
+                eprintln!(
+                    "[netprism-core] recovered config from backup {} after primary {} failed to load",
+                    bak.display(),
+                    path.display()
+                );
+                let _ = write_file_atomic_with_backup(path, &bak_content);
+                recovered
+            }
+        };
         if config.is_unmodified_demo() {
             let clean = Self::clean_default();
             let _ = clean.save_to_file(path);
@@ -2130,13 +2142,82 @@ impl AppConfig {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        write_file_atomic_with_backup(path, &json)
     }
+}
+
+fn backup_path_for(path: &Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+fn temp_path_for(path: &Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Atomically persists a JSON file using write -> `sync_all` -> backup copy -> rename,
+/// preventing truncated/corrupted configs on sudden crash or power loss.
+pub fn write_file_atomic_with_backup(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_path_for(path);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+
+    if path.exists() {
+        // Only rotate the existing primary file into `.bak` if it is non-empty and valid UTF-8/JSON.
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if !existing.trim().is_empty()
+                && serde_json::from_str::<serde_json::Value>(&existing).is_ok()
+            {
+                let _ = std::fs::copy(path, backup_path_for(path));
+            }
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        // Windows cannot always atomically rename over an existing target depending on FS/flags.
+        if cfg!(windows) && path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)?;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+fn load_json_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(val) = serde_json::from_str::<T>(&raw) {
+            return Some(val);
+        }
+    }
+    let bak = backup_path_for(path);
+    let raw = std::fs::read_to_string(&bak).ok()?;
+    let val = serde_json::from_str::<T>(&raw).ok()?;
+    eprintln!(
+        "[netprism-core] recovered JSON state from backup {} after primary {} failed",
+        bak.display(),
+        path.display()
+    );
+    let _ = write_file_atomic_with_backup(path, &raw);
+    Some(val)
 }
 
 /// Evaluates which rule, outbound, and policy chain matches a domain, IPv4, or app query,
@@ -2450,4 +2531,51 @@ fn parse_ipv4_cidr(cidr: &str) -> Option<(std::net::Ipv4Addr, u32)> {
         (!0u32) << (32 - prefix)
     };
     Some((ip, mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_and_corrupted_primary_falls_back_to_bak() {
+        let dir = std::env::temp_dir().join(format!("netprism-atomic-test-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let mut cfg1 = AppConfig::clean_default();
+        cfg1.mixed_port = 7891;
+        cfg1.save_to_file(&cfg_path).unwrap();
+
+        // Second save should rotate cfg1 into config.json.bak.
+        let mut cfg2 = cfg1.clone();
+        cfg2.mixed_port = 7892;
+        cfg2.save_to_file(&cfg_path).unwrap();
+        assert!(backup_path_for(&cfg_path).exists());
+
+        // Corrupt primary config.json and ensure recovery falls back to .bak (port 7891)
+        // and restores primary file.
+        std::fs::write(&cfg_path, "{corrupted json").unwrap();
+        let recovered = AppConfig::load_from_file(&cfg_path).unwrap();
+        assert_eq!(recovered.mixed_port, 7891);
+        let reloaded = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(serde_json::from_str::<AppConfig>(&reloaded).is_ok());
+
+        // Verify ProfileStore atomic save & .bak recovery as well.
+        let mut store = ProfileStore::load_or_init(&dir);
+        store.profiles.push(ProfileEntry {
+            id: "work".into(),
+            name: "办公".into(),
+            file_name: "profile-work.json".into(),
+        });
+        store.save(&dir).unwrap();
+        store.active_id = "work".into();
+        store.save(&dir).unwrap();
+        std::fs::write(ProfileStore::index_path(&dir), "not-json").unwrap();
+        let store_rec = ProfileStore::load_or_init(&dir);
+        assert_eq!(store_rec.profiles.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

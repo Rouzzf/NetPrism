@@ -16,6 +16,7 @@ pub struct ParsedSubscription {
     pub nodes: Vec<ProxyNode>,
     pub groups: Vec<PolicyGroup>,
     pub rules: Vec<RouteRule>,
+    pub proxy_provider_urls: Vec<String>,
 }
 
 /// Cleans pasted subscription input: trims whitespace/quotes/backticks and unwraps
@@ -117,10 +118,13 @@ fn filter_and_sanitize_groups(bundle: &mut ParsedSubscription) {
                 members.push(norm);
             }
         }
-        if members.is_empty() {
+        if members.is_empty() && g.include_filter.is_none() && g.exclude_filter.is_none() {
             continue;
         }
-        g.selected = members[0].clone();
+        g.selected = members
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "DIRECT".into());
         g.members = members;
         kept.push(g);
     }
@@ -139,7 +143,12 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
         if !nodes.is_empty() {
             let groups = parse_surge_groups(trimmed);
             let rules = parse_surge_rules(trimmed);
-            return Ok(ParsedSubscription { nodes, groups, rules });
+            return Ok(ParsedSubscription {
+                nodes,
+                groups,
+                rules,
+                proxy_provider_urls: Vec::new(),
+            });
         }
     }
 
@@ -151,15 +160,16 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
                     nodes,
                     groups: Vec::new(),
                     rules: Vec::new(),
+                    proxy_provider_urls: Vec::new(),
                 });
             }
         }
     }
 
-    // 3. Clash / Mihomo YAML (forgiving Value parser + proxies slice fallback)
-    if trimmed.contains("proxies:") {
+    // 3. Clash / Mihomo YAML (forgiving Value parser + proxies/proxy-providers slice fallback)
+    if trimmed.contains("proxies:") || trimmed.contains("proxy-providers:") {
         let bundle = parse_clash_yaml_bundle(trimmed);
-        if !bundle.nodes.is_empty() {
+        if !bundle.nodes.is_empty() || !bundle.proxy_provider_urls.is_empty() {
             return Ok(bundle);
         }
     }
@@ -171,6 +181,7 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
             nodes: uri_nodes,
             groups: Vec::new(),
             rules: Vec::new(),
+            proxy_provider_urls: Vec::new(),
         });
     }
 
@@ -539,43 +550,82 @@ fn json_bool(v: Option<&JsonValue>) -> Option<bool> {
 // 3. Forgiving Clash / Mihomo YAML Parser (with `proxies:` slice fallback)
 // =========================================================================
 
+/// Extracts remote HTTP/HTTPS URLs from a Clash / Mihomo `proxy-providers:` YAML section.
+pub fn extract_clash_proxy_provider_urls(input: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let collect = |doc: &YamlValue, urls: &mut Vec<String>, seen: &mut HashSet<String>| {
+        let Some(map) = doc.get("proxy-providers").and_then(|v| v.as_mapping()) else {
+            return;
+        };
+        for (_, entry) in map {
+            let Some(em) = entry.as_mapping() else {
+                continue;
+            };
+            let typ = yaml_str(map_get(em, "type"))
+                .unwrap_or_else(|| "http".into())
+                .to_ascii_lowercase();
+            if typ != "http" && typ != "https" {
+                continue;
+            }
+            if let Some(u) = yaml_str(map_get(em, "url")) {
+                let ut = u.trim().to_string();
+                if (ut.starts_with("http://") || ut.starts_with("https://"))
+                    && seen.insert(ut.clone())
+                {
+                    urls.push(ut);
+                }
+            }
+        }
+    };
+    if let Ok(doc) = serde_yaml::from_str::<YamlValue>(input) {
+        collect(&doc, &mut urls, &mut seen);
+    }
+    if urls.is_empty() {
+        if let Some(slice) = extract_yaml_section_block(input, "proxy-providers:") {
+            if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&slice) {
+                collect(&doc, &mut urls, &mut seen);
+            }
+        }
+    }
+    urls
+}
+
 fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
+    let proxy_provider_urls = extract_clash_proxy_provider_urls(input);
     if let Ok(doc) = serde_yaml::from_str::<YamlValue>(input) {
         let nodes = extract_clash_nodes_from_yaml(&doc);
-        if !nodes.is_empty() {
+        if !nodes.is_empty() || !proxy_provider_urls.is_empty() {
             let groups = extract_clash_groups_from_yaml(&doc, &nodes);
             let rules = extract_clash_rules_from_yaml(&doc);
             return ParsedSubscription {
                 nodes,
                 groups,
                 rules,
+                proxy_provider_urls,
             };
         }
     }
     // Fallback: extract only the `proxies:` section (handles duplicate keys in `rules:` etc.).
-    if let Some(slice) = extract_yaml_section_block(input, "proxies:") {
-        if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&slice) {
-            let nodes = extract_clash_nodes_from_yaml(&doc);
-            let groups = if let Some(g_slice) = extract_yaml_section_block(input, "proxy-groups:") {
-                serde_yaml::from_str::<YamlValue>(&g_slice)
-                    .map(|gdoc| extract_clash_groups_from_yaml(&gdoc, &nodes))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let rules = if let Some(r_slice) = extract_yaml_section_block(input, "rules:") {
-                serde_yaml::from_str::<YamlValue>(&r_slice)
-                    .map(|rdoc| extract_clash_rules_from_yaml(&rdoc))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            return ParsedSubscription {
-                nodes,
-                groups,
-                rules,
-            };
-        }
+    let nodes = extract_yaml_section_block(input, "proxies:")
+        .and_then(|slice| serde_yaml::from_str::<YamlValue>(&slice).ok())
+        .map(|doc| extract_clash_nodes_from_yaml(&doc))
+        .unwrap_or_default();
+    if !nodes.is_empty() || !proxy_provider_urls.is_empty() {
+        let groups = extract_yaml_section_block(input, "proxy-groups:")
+            .and_then(|g_slice| serde_yaml::from_str::<YamlValue>(&g_slice).ok())
+            .map(|gdoc| extract_clash_groups_from_yaml(&gdoc, &nodes))
+            .unwrap_or_default();
+        let rules = extract_yaml_section_block(input, "rules:")
+            .and_then(|r_slice| serde_yaml::from_str::<YamlValue>(&r_slice).ok())
+            .map(|rdoc| extract_clash_rules_from_yaml(&rdoc))
+            .unwrap_or_default();
+        return ParsedSubscription {
+            nodes,
+            groups,
+            rules,
+            proxy_provider_urls,
+        };
     }
     ParsedSubscription::default()
 }
@@ -729,8 +779,13 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
             .map(|seq| seq.iter().filter_map(|x| yaml_str(Some(x))).collect())
             .unwrap_or_default();
 
+        let uses_provider = map_get(map, "use")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| !seq.is_empty())
+            .unwrap_or(false);
         let include_all = yaml_bool(map_get(map, "include-all")).unwrap_or(false)
-            || yaml_bool(map_get(map, "include-all-proxies")).unwrap_or(false);
+            || yaml_bool(map_get(map, "include-all-proxies")).unwrap_or(false)
+            || uses_provider;
         if include_all {
             let inc_re = include_filter.as_deref().and_then(|p| Regex::new(p).ok());
             let exc_re = exclude_filter.as_deref().and_then(|p| Regex::new(p).ok());
@@ -751,7 +806,7 @@ fn extract_clash_groups_from_yaml(doc: &YamlValue, nodes: &[ProxyNode]) -> Vec<P
             }
         }
 
-        if members.is_empty() && include_filter.is_none() {
+        if members.is_empty() && include_filter.is_none() && !uses_provider {
             continue;
         }
         let selected = members
@@ -2099,5 +2154,41 @@ rules:
         assert_eq!(cleaned.len(), 2);
         assert_eq!(cleaned[0].tag, "Edge-HK-01");
         assert_eq!(cleaned[1].tag, "Edge-JP-01");
+    }
+
+    #[test]
+    fn parses_clash_proxy_providers_and_use_groups() {
+        let yaml = r#"
+proxy-providers:
+  main_pool:
+    type: http
+    url: "https://provider.example.com/nodes.yaml"
+    interval: 3600
+  local_ignored:
+    type: file
+    path: ./local.yaml
+proxy-groups:
+  - name: "HK-Auto"
+    type: url-test
+    use:
+      - main_pool
+    filter: "HK"
+    exclude-filter: "过期"
+  - name: "Manual"
+    type: select
+    proxies:
+      - HK-Auto
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,example.com,HK-Auto
+"#;
+        let bundle = parse_subscription_bundle(yaml).unwrap();
+        assert_eq!(
+            bundle.proxy_provider_urls,
+            vec!["https://provider.example.com/nodes.yaml".to_string()]
+        );
+        assert!(bundle.groups.iter().any(|g| g.tag == "HK-Auto"));
+        assert!(bundle.groups.iter().any(|g| g.tag == "Manual"));
+        assert_eq!(bundle.rules.len(), 1);
     }
 }

@@ -104,6 +104,7 @@ pub struct FetchedSubscription {
     pub expire_unix: Option<u64>,
     pub update_interval_hours: Option<u64>,
     pub home_url: Option<String>,
+    pub provider_payloads: Vec<String>,
 }
 
 /// Repairs malformed provider URLs that append parameters with `&` instead of `?` (Clash Verge parity).
@@ -146,6 +147,32 @@ pub async fn fetch_subscription_full(
         bail!("不支持的协议: {}", initial.scheme());
     }
 
+    let mut fetched = fetch_subscription_full_single(&initial, proxy_candidates, proxy_only).await?;
+    let provider_urls = netprism_core::extract_clash_proxy_provider_urls(&fetched.body);
+    if !provider_urls.is_empty() {
+        for p_url in provider_urls.into_iter().take(4) {
+            if let Ok(parsed_p) = repair_subscription_url(&p_url) {
+                if matches!(parsed_p.scheme(), "http" | "https") {
+                    if let Ok(p_sub) =
+                        fetch_subscription_full_single(&parsed_p, proxy_candidates, proxy_only)
+                            .await
+                    {
+                        if !p_sub.body.trim().is_empty() {
+                            fetched.provider_payloads.push(p_sub.body);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(fetched)
+}
+
+async fn fetch_subscription_full_single(
+    initial: &Url,
+    proxy_candidates: &[String],
+    proxy_only: bool,
+) -> Result<FetchedSubscription> {
     let mut routes: Vec<Option<String>> = Vec::new();
     if !proxy_only || proxy_candidates.is_empty() {
         routes.push(None);
@@ -309,6 +336,7 @@ fn extract_subscription_metadata(
         expire_unix,
         update_interval_hours,
         home_url,
+        provider_payloads: Vec::new(),
     }
 }
 

@@ -9,11 +9,12 @@ pub use model::{
     ProfileStore, ProxyMode, ProxyNode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult,
     RuleKind, SidebarMenuItem, SubscriptionSource, SurgeModule, ThemePreset, UiConfig, UiFontStyle,
     default_sidebar_items, default_tray_tiles, evaluate_route, evaluate_route_with_process,
-    should_mitm_host,
+    should_mitm_host, write_file_atomic_with_backup,
 };
 pub use sgmodule::parse_sgmodule;
 pub use singbox::SingBoxCompiler;
 pub use subscription::{
-    ParsedSubscription, apply_subscription_pipeline, export_surge_conf, format_node_uri,
-    normalize_subscription_input, parse_subscription, parse_subscription_bundle,
+    ParsedSubscription, apply_subscription_pipeline, export_surge_conf,
+    extract_clash_proxy_provider_urls, format_node_uri, normalize_subscription_input,
+    parse_subscription, parse_subscription_bundle,
 };

@@ -2725,6 +2725,8 @@ fn main() {
         )
         .init();
 
+    state::install_production_panic_hook(netprism_platform::default_data_dir());
+
     let app = application().with_quit_mode(gpui::QuitMode::Default);
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
