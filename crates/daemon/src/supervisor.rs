@@ -53,8 +53,13 @@ impl SingBoxSupervisor {
             }
         }
         let pretty = serde_json::to_string_pretty(&effective)?;
-        std::fs::write(&self.config_path, pretty)
-            .with_context(|| format!("failed to write {}", self.config_path.display()))?;
+        let tmp_path = self.config_path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, pretty)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &self.config_path).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to replace {}", self.config_path.display())
+        })?;
         Ok(self.config_path.clone())
     }
 
@@ -74,6 +79,7 @@ impl SingBoxSupervisor {
             .arg(&cfg_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(mut child) => {
@@ -98,14 +104,15 @@ impl SingBoxSupervisor {
                     tokio::spawn(async move {
                         let mut lines = BufReader::new(stderr).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
+                            let clean = strip_ansi_simple(&line);
                             if let Ok(mut g) = err_buf.lock() {
                                 if g.len() >= 20 {
                                     g.remove(0);
                                 }
-                                g.push(line.clone());
+                                g.push(clean.clone());
                             }
                             if let Some(tx) = &tx_err {
-                                let _ = tx.send(("stderr".into(), line));
+                                let _ = tx.send(("stderr".into(), clean));
                             }
                         }
                     });
@@ -248,4 +255,25 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn strip_ansi_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(next) = chars.next() {
+                if next == '[' {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }

@@ -6,7 +6,7 @@ use crate::icons::{IconKind, icon};
 use crate::state::{ActiveModal, NetPrismApp, NodeSortMode};
 use crate::theme;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 use netprism_core::{
@@ -60,6 +60,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .filter(|n| {
             !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
                 && !is_info_dummy_node(&n.tag)
+                && app.config.is_node_source_enabled(n)
         })
         .cloned()
         .collect();
@@ -441,8 +442,14 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .items_center()
                                 .justify_center()
                                 .gap_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_sub_import_bar = !this.show_sub_import_bar;
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.config.subscriptions.is_empty() {
+                                        this.show_sub_import_bar = true;
+                                        let fh = this.sub_url_input.read(cx).focus_handle(cx);
+                                        window.focus(&fh, cx);
+                                    } else {
+                                        this.show_sub_import_bar = !this.show_sub_import_bar;
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -450,13 +457,13 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::text_primary())
-                                        .child("+ 导入订阅"),
+                                        .child(crate::i18n::t("+ 导入订阅")),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_tertiary())
-                                        .child("仅导入节点，不覆盖本地规则"),
+                                        .child(crate::i18n::t("仅导入节点，不覆盖本地规则")),
                                 ),
                         ),
                 )
@@ -507,6 +514,16 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .child(div().flex_1().child(app.sub_include_input.clone()))
                                 .child(div().flex_1().child(app.sub_exclude_input.clone())),
                         )
+                        .children(app.sub_last_feedback.as_ref().map(|(msg, is_err)| {
+                            div()
+                                .text_xs()
+                                .text_color(if *is_err {
+                                    theme::sys_red()
+                                } else {
+                                    theme::sys_green()
+                                })
+                                .child(msg.clone())
+                        }))
                 })),
         )
         // 2. Clean 2-Card Core Policy Bar (ONLY Proxy & Auto!)
@@ -644,6 +661,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         crate::i18n::t("一键测速")
                                     },
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.run_latency_test();
                                         cx.notify();
                                     }),
@@ -932,9 +950,18 @@ fn render_3col_node_grid(
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("nedit-{}", n.id)))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded_md()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
-                                            .hover(|s| s.text_color(theme::text_primary()))
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_primary())
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.open_modal(
@@ -949,9 +976,18 @@ fn render_3col_node_grid(
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("ndel-{}", n.id)))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded_md()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
-                                            .hover(|s| s.text_color(theme::sys_red()))
+                                            .hover(|s| {
+                                                s.bg(theme::tint_red())
+                                                    .text_color(theme::sys_red())
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.delete_node(&nid_del);

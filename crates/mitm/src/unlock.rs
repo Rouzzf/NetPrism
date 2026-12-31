@@ -2,7 +2,6 @@
 
 use chrono::Local;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -183,16 +182,8 @@ fn extract_quoted_region(text: &str, marker: &str) -> Option<String> {
     (val.len() == 2 && val.bytes().all(|b| b.is_ascii_alphabetic())).then_some(val)
 }
 
-fn build_tls_connector() -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
+fn build_tls_connector() -> Arc<TlsConnector> {
+    crate::ca::client_tls_connector()
 }
 
 async fn https_get_simple(
@@ -277,7 +268,7 @@ async fn send_get_and_read<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 pub async fn probe_service_unlocks(proxy_addr: Option<SocketAddr>) -> UnlockReport {
-    let connector = Arc::new(build_tls_connector());
+    let connector = build_tls_connector();
     let targets = [
         ("ChatGPT", "chatgpt.com", "/cdn-cgi/trace"),
         ("Claude", "claude.ai", "/cdn-cgi/trace"),

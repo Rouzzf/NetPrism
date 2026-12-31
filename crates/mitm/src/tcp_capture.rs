@@ -86,7 +86,18 @@ pub fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
 
 pub fn format_bytes_preview(bytes: &[u8], max_len: usize) -> String {
     let slice = &bytes[..bytes.len().min(max_len)];
-    if let Ok(text) = std::str::from_utf8(slice) {
+    let maybe_text = match std::str::from_utf8(slice) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            let valid = e.valid_up_to();
+            if valid > 0 && slice.len() - valid <= 3 {
+                std::str::from_utf8(&slice[..valid]).ok()
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(text) = maybe_text {
         if text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
             return text.to_string();
         }

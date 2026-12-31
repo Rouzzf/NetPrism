@@ -435,7 +435,7 @@ async fn handle_connect_tunnel(
 
     // Enforce route BLOCK immediately before touching upstream or terminating TLS.
     if matches!(
-        ctx.resolve_egress(&host, process_name.as_deref()),
+        ctx.resolve_egress(&format!("{}:{}", host, port), process_name.as_deref()),
         EgressDecision::Block
     ) {
         ctx.log(
@@ -1061,11 +1061,20 @@ async fn forward_and_capture(
                 if let Ok(mut st) = ctx.store.write() {
                     st.set_http_version(id, http_ver_str);
                 }
+                let mut builder = Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND));
+                if let Ok(hv) = http::HeaderValue::from_str(&location) {
+                    builder = builder.header("location", hv);
+                    return builder
+                        .body(Full::new(Bytes::new()))
+                        .unwrap_or_else(|_| {
+                            Response::new(Full::new(Bytes::from_static(b"redirect error")))
+                        });
+                }
                 return Response::builder()
-                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND))
-                    .header("location", location)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap();
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Full::new(Bytes::from_static(b"invalid redirect location header")))
+                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
             }
         }
     }
@@ -1412,7 +1421,9 @@ async fn forward_and_capture(
             .into_iter()
             .filter_map(|r| {
                 let sc = r.script.as_deref()?;
-                (is_js_script(sc) && (sc.contains("$response") || sc.contains("$done")))
+                (is_js_script(sc)
+                    && (sc.contains("$response")
+                        || (sc.contains("$done") && !sc.contains("$request"))))
                     .then(|| (r.name.clone(), sc.to_string()))
             })
             .collect();
@@ -1795,16 +1806,29 @@ async fn connect_via_socks5(
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect(socks_addr).await?;
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        TcpStream::connect(socks_addr),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("SOCKS5 connect timeout"))??;
     stream.write_all(&[0x05, 0x01, 0x02]).await?;
     let mut greet_resp = [0u8; 2];
-    stream.read_exact(&mut greet_resp).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut greet_resp),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("SOCKS5 greet timeout"))??;
     if greet_resp != [0x05, 0x02] {
         bail!("SOCKS5 server rejected user/pass auth: {:?}", greet_resp);
     }
 
     let u = username.as_bytes();
     let p = password.as_bytes();
+    if u.len() > 255 || p.len() > 255 {
+        bail!("SOCKS5 credentials exceed 255 bytes");
+    }
     let mut auth = Vec::with_capacity(3 + u.len() + p.len());
     auth.push(0x01);
     auth.push(u.len() as u8);
@@ -1814,12 +1838,20 @@ async fn connect_via_socks5(
     stream.write_all(&auth).await?;
 
     let mut auth_resp = [0u8; 2];
-    stream.read_exact(&mut auth_resp).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut auth_resp),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("SOCKS5 auth timeout"))??;
     if auth_resp[1] != 0x00 {
         bail!("SOCKS5 auth failed for user {}", username);
     }
 
     let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        bail!("SOCKS5 target hostname exceeds 255 bytes");
+    }
     let mut req = Vec::with_capacity(7 + host_bytes.len());
     req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
     req.extend_from_slice(host_bytes);
@@ -1827,7 +1859,12 @@ async fn connect_via_socks5(
     stream.write_all(&req).await?;
 
     let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        stream.read_exact(&mut head),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("SOCKS5 CONNECT timeout"))??;
     if head[1] != 0x00 {
         bail!("SOCKS5 CONNECT failed with code {}", head[1]);
     }

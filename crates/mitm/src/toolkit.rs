@@ -665,10 +665,10 @@ fn read_der_len(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn format_x509_time(s: &str) -> String {
-    if s.len() == 13 {
+    if s.is_ascii() && s.len() == 13 {
         // YYMMDDHHMMSSZ
         format!("20{}-{}-{} {}:{} UTC", &s[0..2], &s[2..4], &s[4..6], &s[6..8], &s[8..10])
-    } else if s.len() == 15 {
+    } else if s.is_ascii() && s.len() == 15 {
         // YYYYMMDDHHMMSSZ
         format!("{}-{}-{} {}:{} UTC", &s[0..4], &s[4..6], &s[6..8], &s[8..10], &s[10..12])
     } else {
@@ -942,10 +942,13 @@ impl PortForwardManager {
         remote_port: u16,
         proxy_socks_addr: Option<SocketAddr>,
     ) -> Result<String> {
+        let id = format!("fwd-{}", local_port);
+        // Stop any existing listener on the same local port before rebinding.
+        self.stop_forward(&id);
+        tokio::time::sleep(Duration::from_millis(60)).await;
         let listener = TcpListener::bind(("127.0.0.1", local_port))
             .await
             .with_context(|| format!("无法监听本地端口 127.0.0.1:{}", local_port))?;
-        let id = format!("fwd-{}", local_port);
         let stop = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let total_bytes = Arc::new(AtomicU64::new(0));
@@ -1048,20 +1051,29 @@ async fn connect_via_socks5_noauth(
     host: &str,
     port: u16,
 ) -> Result<TcpStream> {
-    let mut s = TcpStream::connect(proxy_addr).await?;
+    let mut s = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(proxy_addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 连接超时"))??;
     s.write_all(&[0x05, 0x01, 0x00]).await?;
     let mut greet = [0u8; 2];
-    s.read_exact(&mut greet).await?;
+    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut greet))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 握手超时"))??;
     if greet[0] != 0x05 || greet[1] != 0x00 {
         bail!("SOCKS5 握手失败");
     }
     let hb = host.as_bytes();
+    if hb.len() > 255 {
+        bail!("SOCKS5 目标域名过长 (>255 字节)");
+    }
     let mut req = vec![0x05, 0x01, 0x00, 0x03, hb.len() as u8];
     req.extend_from_slice(hb);
     req.extend_from_slice(&port.to_be_bytes());
     s.write_all(&req).await?;
     let mut hdr = [0u8; 4];
-    s.read_exact(&mut hdr).await?;
+    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut hdr))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 CONNECT 超时"))??;
     if hdr[1] != 0x00 {
         bail!("SOCKS5 CONNECT 拒绝 ({})", hdr[1]);
     }

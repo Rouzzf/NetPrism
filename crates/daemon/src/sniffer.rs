@@ -70,6 +70,7 @@ impl UtunSniffer {
         self.active.store(false, Ordering::Relaxed);
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 
@@ -80,7 +81,10 @@ impl UtunSniffer {
 
         self.stop().await;
 
-        let iface = detect_tun_interface(preferred_iface);
+        let pref = preferred_iface.to_string();
+        let iface = tokio::task::spawn_blocking(move || detect_tun_interface(&pref))
+            .await
+            .unwrap_or_default();
         if iface.is_empty() {
             anyhow::bail!("未检测到活跃的 NetPrism utun 网卡 (172.19.0.1)");
         }
@@ -88,20 +92,24 @@ impl UtunSniffer {
             .args(["-i", &iface, "-U", "-n", "-w", "-", "-s", "2048"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
 
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             anyhow::bail!("无法打开 tcpdump 输出管道");
         };
 
         if let Ok(mut g) = self.interface.write() {
             *g = iface.clone();
         }
-        self.active.store(true, Ordering::Relaxed);
+        // Per-session flag so a dying previous reader task can never clear a new session's flag.
+        let session_active = Arc::new(AtomicBool::new(true));
+        self.active = Arc::clone(&session_active);
         self.child = Some(child);
 
-        let active_flag = Arc::clone(&self.active);
+        let active_flag = session_active;
         let buffer = Arc::clone(&self.buffer);
         let next_id = Arc::clone(&self.next_id);
 

@@ -372,9 +372,12 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     .items_center()
                                     .gap_2()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .w(gpui::px(28.0))
+                                            .flex_shrink_0()
                                             .font_family(mono_font())
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
@@ -383,6 +386,8 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     .child(pill_badge(rr.kind.badge(), fg, bg))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(mono_font())
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
@@ -395,6 +400,8 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
                                             .child(rr.note),
@@ -413,6 +420,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
+                                    .flex_shrink_0()
                                     .child(outbound_selector_pill(
                                         SharedString::from(format!("rr-pick-{}", rr.id)),
                                         rr.target_outbound.clone(),

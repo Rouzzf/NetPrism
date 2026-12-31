@@ -130,31 +130,32 @@ pub async fn fetch_connections(controller_addr: &str) -> Result<ConnectionsSnaps
 }
 
 pub async fn close_connection(controller_addr: &str, id: Option<&str>) -> Result<()> {
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(800),
-        TcpStream::connect(controller_addr),
-    )
-    .await??;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let tcp = TcpStream::connect(controller_addr).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+        let uri = match id {
+            Some(conn_id) => format!("/connections/{}", conn_id),
+            None => "/connections".to_string(),
+        };
 
-    let uri = match id {
-        Some(conn_id) => format!("/connections/{}", conn_id),
-        None => "/connections".to_string(),
-    };
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(&uri)
+            .header("host", controller_addr)
+            .header("connection", "close")
+            .body(Empty::<hyper::body::Bytes>::new())?;
 
-    let req = Request::builder()
-        .method("DELETE")
-        .uri(&uri)
-        .header("host", controller_addr)
-        .header("connection", "close")
-        .body(Empty::<hyper::body::Bytes>::new())?;
-
-    let _ = sender.send_request(req).await?;
-    Ok(())
+        let resp = sender.send_request(req).await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Clash API DELETE {} returned HTTP {}", uri, resp.status());
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// Switches an active `sing-box` selector policy group in real time via Clash API (zero connection drop).
@@ -163,40 +164,32 @@ pub async fn select_proxy_group_member(
     group: &str,
     member: &str,
 ) -> Result<()> {
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(800),
-        TcpStream::connect(controller_addr),
-    )
-    .await??;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let tcp = TcpStream::connect(controller_addr).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+        let encoded_group = percent_encode_component(group);
+        let uri = format!("/proxies/{}", encoded_group);
+        let body = serde_json::json!({ "name": member }).to_string();
 
-    let encoded_group: String = group
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                (b as char).to_string()
-            } else {
-                format!("%{:02X}", b)
-            }
-        })
-        .collect();
-    let uri = format!("/proxies/{}", encoded_group);
-    let body = serde_json::json!({ "name": member }).to_string();
+        let req = Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header("host", controller_addr)
+            .header("content-type", "application/json")
+            .header("connection", "close")
+            .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))?;
 
-    let req = Request::builder()
-        .method("PUT")
-        .uri(&uri)
-        .header("host", controller_addr)
-        .header("content-type", "application/json")
-        .header("connection", "close")
-        .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))?;
-
-    let _ = sender.send_request(req).await?;
-    Ok(())
+        let resp = sender.send_request(req).await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Clash API PUT {} returned HTTP {}", uri, resp.status());
+        }
+        Ok(())
+    })
+    .await?
 }
 
 fn percent_encode_component(input: &str) -> String {

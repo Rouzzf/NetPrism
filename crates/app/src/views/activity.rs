@@ -96,8 +96,8 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                             }),
                         )),
                 )
-                .child(if sub_tab == ActivitySubTab::Analytics {
-                    button_subtle(
+                .child(match sub_tab {
+                    ActivitySubTab::Analytics => button_subtle(
                         "btn-act-reset-stats",
                         crate::i18n::t("重置统计"),
                         cx.listener(|this, _, _, cx| {
@@ -105,9 +105,17 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                             cx.notify();
                         }),
                     )
-                    .into_any_element()
-                } else {
-                    button_subtle(
+                    .into_any_element(),
+                    ActivitySubTab::History => button_subtle(
+                        "btn-act-clear-hist",
+                        crate::i18n::t("清空历史"),
+                        cx.listener(|this, _, _, cx| {
+                            this.closed_connections.clear();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    ActivitySubTab::Active => button_subtle(
                         "btn-act-kill-all",
                         crate::i18n::t("全部断开"),
                         cx.listener(|this, _, _, cx| {
@@ -115,7 +123,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                             cx.notify();
                         }),
                     )
-                    .into_any_element()
+                    .into_any_element(),
                 }),
         )
         .child(match sub_tab {
@@ -446,7 +454,7 @@ fn render_active_pane(
                                         )),
                                 )
                                 .child(div().w(px(48.0)).flex_shrink_0().child(button_danger_ghost(
-                                    SharedString::from(format!("kill-{}", c.id)),
+                                    SharedString::from(format!("kill-{}-{}", c.id, i)),
                                     crate::i18n::t("断开"),
                                     cx.listener(move |this, _, _, cx| {
                                         this.kill_connection(&kill_id);

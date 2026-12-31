@@ -254,17 +254,17 @@ fn parse_script_line(line: &str) -> Option<(Option<RewriteRule>, Option<CronScri
     let mut pattern = None;
     let mut script_content = None;
     let mut script_url = None;
-    for part in rest.split(',') {
+    for part in split_csv_quote_aware(rest) {
         let kv = part.trim();
         if let Some((k, v)) = kv.split_once('=') {
+            let val = v.trim().trim_matches('"');
             match k.trim().to_ascii_lowercase().as_str() {
-                "type" => script_type = v.trim().to_ascii_lowercase(),
-                "pattern" => pattern = Some(v.trim().to_string()),
-                "script-content" => script_content = Some(v.trim().to_string()),
+                "type" => script_type = val.to_ascii_lowercase(),
+                "pattern" => pattern = Some(val.to_string()),
+                "script-content" => script_content = Some(val.to_string()),
                 "script-path" => {
-                    let p = v.trim();
-                    if p.starts_with("http://") || p.starts_with("https://") {
-                        script_url = Some(p.to_string());
+                    if val.starts_with("http://") || val.starts_with("https://") {
+                        script_url = Some(val.to_string());
                     }
                 }
                 _ => {}
@@ -313,6 +313,46 @@ fn parse_script_line(line: &str) -> Option<(Option<RewriteRule>, Option<CronScri
         }),
         None,
     ))
+}
+
+fn split_csv_quote_aware(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut brace_depth: usize = 0;
+    let mut prev_escape = false;
+    for ch in input.chars() {
+        if prev_escape {
+            cur.push(ch);
+            prev_escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            prev_escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if !in_quotes {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if ch == ',' && brace_depth == 0 {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn truncate(s: &str, max: usize) -> String {

@@ -372,21 +372,62 @@ pub fn apply_system_proxy_with_bypass(
             }
             cmds.push(bypass_cmd);
         }
-        for args in cmds {
+        for (idx, args) in cmds.iter().enumerate() {
             let out = std::process::Command::new("networksetup")
-                .args(&args)
+                .args(args)
                 .output()
                 .map_err(|e| format!("执行 networksetup 失败: {}", e))?;
             if !out.status.success() {
+                // Roll back partially applied proxy flags on enable failure.
+                if enable && idx > 0 {
+                    for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+                        let _ = std::process::Command::new("networksetup")
+                            .args([flag, &service, "off"])
+                            .output();
+                    }
+                }
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
         }
-        // When disabling, also clear Wi-Fi if user switched from Wi-Fi <-> Ethernet while running.
-        if !enable && service != "Wi-Fi" {
-            for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
-                let _ = std::process::Command::new("networksetup")
-                    .args([flag, "Wi-Fi", "off"])
-                    .output();
+        // Track enabled macOS services and clear any service pointing at our local port on disable
+        // (fixes stuck Ethernet/USB proxy when TUN changes default route).
+        static LAST_MACOS_SERVICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        if enable {
+            if let Ok(mut g) = LAST_MACOS_SERVICES.lock() {
+                if !g.iter().any(|s| s == &service) {
+                    g.push(service.clone());
+                }
+            }
+        } else {
+            let mut extra: Vec<String> = LAST_MACOS_SERVICES
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !extra.iter().any(|s| s == "Wi-Fi") {
+                extra.push("Wi-Fi".to_string());
+            }
+            if let Ok(list_out) = std::process::Command::new("networksetup")
+                .arg("-listallnetworkservices")
+                .output()
+            {
+                let text = String::from_utf8_lossy(&list_out.stdout);
+                for line in text.lines().skip(1) {
+                    let svc = line.trim().trim_start_matches('*').trim();
+                    if !svc.is_empty() && svc != service && !extra.iter().any(|s| s == svc) {
+                        if is_macos_service_pointing_at_port(svc, port) {
+                            extra.push(svc.to_string());
+                        }
+                    }
+                }
+            }
+            for svc in extra {
+                if svc != service {
+                    for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+                        let _ = std::process::Command::new("networksetup")
+                            .args([flag, &svc, "off"])
+                            .output();
+                    }
+                }
             }
         }
         Ok(if enable {
@@ -397,6 +438,8 @@ pub fn apply_system_proxy_with_bypass(
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         if enable {
             let server = format!("{}:{}", host, port);
@@ -412,14 +455,25 @@ pub fn apply_system_proxy_with_bypass(
                 bypass_parts.push("<local>".into());
             }
             let bypass_str = bypass_parts.join(";");
-            let _ = std::process::Command::new("reg")
-                .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
-                .output();
-            let _ = std::process::Command::new("reg")
-                .args(["add", key, "/v", "ProxyOverride", "/d", &bypass_str, "/f"])
-                .output();
-            let out = std::process::Command::new("reg")
+            let o1 = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyServer", "/d", &server, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("执行 reg 失败: {}", e))?;
+            if !o1.status.success() {
+                return Err(String::from_utf8_lossy(&o1.stderr).trim().to_string());
+            }
+            let o2 = std::process::Command::new("reg")
+                .args(["add", key, "/v", "ProxyOverride", "/d", &bypass_str, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("执行 reg 失败: {}", e))?;
+            if !o2.status.success() {
+                return Err(String::from_utf8_lossy(&o2.stderr).trim().to_string());
+            }
+            let out = std::process::Command::new("reg")
+                .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| format!("执行 reg 失败: {}", e))?;
             if out.status.success() {
@@ -430,6 +484,7 @@ pub fn apply_system_proxy_with_bypass(
         } else {
             let out = std::process::Command::new("reg")
                 .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| format!("执行 reg 失败: {}", e))?;
             if out.status.success() {
@@ -1103,13 +1158,15 @@ pub fn run_network_diagnostics(raw_host: &str) -> String {
         .or_else(|| raw_host.trim().strip_prefix("http://"))
         .unwrap_or(raw_host.trim());
     let host_port = stripped.split('/').next().unwrap_or(stripped).trim();
-    let host = if let Some((h, _)) = host_port.rsplit_once(':') {
-        h.trim_matches(['[', ']'])
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(ip, _)| ip).unwrap_or(rest)
+    } else if host_port.matches(':').count() == 1 {
+        host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port)
     } else {
-        host_port.trim_matches(['[', ']'])
+        host_port
     };
 
-    if host.is_empty() {
+    if host.is_empty() || host.starts_with('-') {
         return "请输入有效的域名或 IP 地址".into();
     }
 
@@ -1888,8 +1945,11 @@ pub fn run_traceroute(host: &str) -> String {
     }
     #[cfg(target_os = "macos")]
     {
+        if target.trim().is_empty() || target.trim().starts_with('-') {
+            return "无效的目标主机名或 IP".into();
+        }
         match std::process::Command::new("/usr/sbin/traceroute")
-            .args(["-n", "-m", "15", "-w", "1", "-q", "1", target])
+            .args(["-n", "-m", "15", "-w", "1", "-q", "1", "--", target])
             .output()
         {
             Ok(out) => {
@@ -1905,6 +1965,9 @@ pub fn run_traceroute(host: &str) -> String {
     }
     #[cfg(target_os = "windows")]
     {
+        if target.trim().is_empty() || target.trim().starts_with('-') {
+            return "无效的目标主机名或 IP".into();
+        }
         match std::process::Command::new("tracert")
             .args(["-d", "-h", "15", "-w", "1000", target])
             .output()
@@ -1990,4 +2053,24 @@ mod tests {
         assert!(checks.len() >= 5);
         assert!(!get_routing_table_summary().is_empty());
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_service_pointing_at_port(service: &str, port: u16) -> bool {
+    let port_needle = format!("Port: {}", port);
+    for flag in ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"] {
+        if let Ok(out) = std::process::Command::new("networksetup")
+            .args([flag, service])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("Enabled: Yes")
+                && (text.contains("Server: 127.0.0.1") || text.contains("Server: localhost"))
+                && text.contains(&port_needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }

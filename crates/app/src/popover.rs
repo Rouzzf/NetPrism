@@ -9,7 +9,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::*, px, rgb, size,
+    prelude::*, px, size,
 };
 use netprism_core::{InboundMode, ProxyMode};
 use std::time::Instant;
@@ -169,10 +169,11 @@ fn render_custom_tray_tile(
             .into_any_element()
         }
         "tun" => {
-            let on = matches!(
-                app_ref.config.inbound_mode,
-                InboundMode::Tun | InboundMode::Mixed
-            );
+            let on = app_ref.config.proxy_enabled
+                && matches!(
+                    app_ref.config.inbound_mode,
+                    InboundMode::Tun | InboundMode::Mixed
+                );
             control_center_tile(
                 "pop-tile-tun",
                 IconKind::Zap,
@@ -210,7 +211,7 @@ fn render_custom_tray_tile(
             .into_any_element()
         }
         "rewrite" => {
-            let on = app_ref.config.rewrite_enabled;
+            let on = app_ref.mitm_handle.is_some() && app_ref.config.rewrite_enabled;
             control_center_tile(
                 "pop-tile-rw",
                 IconKind::Modules,
@@ -387,6 +388,10 @@ impl Render for TrayPopoverView {
                     .gap_2p5()
                     .child(
                         div()
+                            .id("popover-body-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap_2p5()
@@ -399,6 +404,8 @@ impl Render for TrayPopoverView {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -407,6 +414,7 @@ impl Render for TrayPopoverView {
                                                 div()
                                                     .w(px(36.0))
                                                     .h(px(36.0))
+                                                    .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(if proxy_on {
                                                         theme::sys_green()
@@ -416,31 +424,52 @@ impl Render for TrayPopoverView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .child(icon(IconKind::Shield, 19.0, rgb(0xffffff))),
+                                                    .child(icon(
+                                                        IconKind::Shield,
+                                                        19.0,
+                                                        theme::text_on_color(if proxy_on {
+                                                            theme::sys_green()
+                                                        } else {
+                                                            theme::sys_blue()
+                                                        }),
+                                                    )),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_0p5()
                                                     .child(
                                                         div()
+                                                            .min_w_0()
                                                             .flex()
                                                             .flex_row()
                                                             .items_center()
                                                             .gap_1p5()
                                                             .child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .text_sm()
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(theme::text_primary())
                                                                     .child("NetPrism"),
                                                             )
-                                                            .child(pill_badge(
-                                                                profile_name,
-                                                                theme::text_secondary(),
-                                                                theme::bg_pill(),
-                                                            )),
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .max_w(px(140.0))
+                                                                    .truncate()
+                                                                    .px_2()
+                                                                    .py(px(2.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::bg_pill())
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme::text_secondary())
+                                                                    .child(profile_name),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()

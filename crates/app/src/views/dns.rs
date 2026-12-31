@@ -615,14 +615,32 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                         .flex_row()
                         .justify_end()
                         .gap_2()
-                        .child(button_subtle(
-                            "btn-reset-clean",
-                            crate::i18n::t("重置纯净配置"),
-                            cx.listener(|this, _, _, cx| {
-                                this.reset_to_clean_config(cx);
-                                cx.notify();
-                            }),
-                        ))
+                        .child(if app.confirm_reset_clean {
+                            button_danger_ghost(
+                                "btn-reset-clean-confirm",
+                                crate::i18n::t("确认清空并重置"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_reset_clean = false;
+                                    this.reset_to_clean_config(cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            button_subtle(
+                                "btn-reset-clean",
+                                crate::i18n::t("重置纯净配置"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_reset_clean = true;
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Warn,
+                                        crate::i18n::t("再次点击「确认清空并重置」以恢复纯净默认配置"),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        })
                         .child(button_primary(
                             "btn-save-dns",
                             crate::i18n::t("保存并应用 DNS 配置"),

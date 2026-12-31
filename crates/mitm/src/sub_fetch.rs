@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,21 +74,14 @@ impl ServerCertVerifier for InsecureCertVerifier {
 }
 
 fn build_tls_connector(insecure: bool) -> Arc<TlsConnector> {
+    if !insecure {
+        return crate::ca::client_tls_connector();
+    }
     crate::ca::ensure_crypto_provider();
-    let mut cfg = if insecure {
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
-            .with_no_client_auth()
-    } else {
-        let mut roots = RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
+    let mut cfg = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+        .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(TlsConnector::from(Arc::new(cfg)))
 }
@@ -171,18 +164,7 @@ pub async fn fetch_subscription_full(
 /// Fetches raw binary bytes (used for GitHub `sing-box` `.srs` rule-sets) with proxy fallback.
 pub async fn fetch_binary_url(raw_url: &str, proxy_candidates: &[String]) -> Result<Vec<u8>> {
     let url = Url::parse(raw_url.trim()).context("无效的规则集 URL")?;
-    let host = url.host_str().context("URL 缺少主机名")?.to_string();
-    let default_port = if url.scheme() == "https" { 443 } else { 80 };
-    let port = url.port().unwrap_or(default_port);
-    let host_header = if port == default_port {
-        format_host_for_header(&host)
-    } else {
-        format!("{}:{}", format_host_for_header(&host), port)
-    };
-    let path_q = match url.query() {
-        Some(q) => format!("{}?{}", url.path(), q),
-        None => url.path().to_string(),
-    };
+    let _ = url.host_str().context("URL 缺少主机名")?;
 
     let mut routes: Vec<Option<String>> = vec![None];
     for p in proxy_candidates {
@@ -194,52 +176,85 @@ pub async fn fetch_binary_url(raw_url: &str, proxy_candidates: &[String]) -> Res
 
     let mut last_err = String::from("无可用路由");
     for proxy in routes {
-        let req_uri = if proxy
-            .as_deref()
-            .map(|p| p.starts_with("http://") || p.starts_with("https://"))
-            .unwrap_or(false)
-            && url.scheme() == "http"
-        {
-            url.as_str().to_string()
-        } else {
-            path_q.clone()
-        };
         let attempt = async {
-            let (status, _hdrs, raw) = if url.scheme() == "https" {
-                send_https_attempt(
-                    &host,
-                    port,
-                    proxy.as_deref(),
-                    &req_uri,
-                    &host_header,
-                    "NetPrism/2.0",
-                    false,
-                )
-                .await?
-            } else {
-                let tcp = match proxy.as_deref() {
-                    Some(p) if p.starts_with("http://") || p.starts_with("https://") => {
-                        let p_url = Url::parse(p)?;
-                        let ph = p_url.host_str().context("无效代理主机")?;
-                        connect_timeout(ph, p_url.port().unwrap_or(80)).await?
-                    }
-                    Some(p) => connect_via_socks5(p, &host, port).await?,
-                    None => connect_timeout(&host, port).await?,
+            let mut cur_url = url.clone();
+            let mut redirects = 0usize;
+            loop {
+                let c_host = cur_url
+                    .host_str()
+                    .context("无效 URL 主机")?
+                    .to_string();
+                let c_port = cur_url.port_or_known_default().unwrap_or(443);
+                if redirects > 0 && is_ssrf_blocked_host(&c_host) {
+                    bail!("拒绝重定向到内网/回环地址: {}", c_host);
+                }
+                let host_hdr = if (cur_url.scheme() == "https" && c_port == 443)
+                    || (cur_url.scheme() == "http" && c_port == 80)
+                {
+                    format_host_for_header(&c_host)
+                } else {
+                    format!("{}:{}", format_host_for_header(&c_host), c_port)
                 };
-                let req = build_get_request(&req_uri, &host_header, "NetPrism/2.0")?;
-                do_http1(tcp, req).await?
-            };
-            if !status.is_success() {
-                bail!("HTTP {}", status);
+                let pq = match cur_url.query() {
+                    Some(q) => format!("{}?{}", cur_url.path(), q),
+                    None => cur_url.path().to_string(),
+                };
+                let req_uri = if proxy
+                    .as_deref()
+                    .map(|p| p.starts_with("http://") || p.starts_with("https://"))
+                    .unwrap_or(false)
+                    && cur_url.scheme() == "http"
+                {
+                    cur_url.as_str().to_string()
+                } else {
+                    pq
+                };
+                let (status, hdrs, raw) = if cur_url.scheme() == "https" {
+                    send_https_attempt(
+                        &c_host,
+                        c_port,
+                        proxy.as_deref(),
+                        &req_uri,
+                        &host_hdr,
+                        "NetPrism/2.0",
+                        false,
+                    )
+                    .await?
+                } else {
+                    let tcp = match proxy.as_deref() {
+                        Some(p) if p.starts_with("http://") || p.starts_with("https://") => {
+                            let p_url = Url::parse(p)?;
+                            let ph = p_url.host_str().context("无效代理主机")?;
+                            connect_timeout(ph, p_url.port().unwrap_or(80)).await?
+                        }
+                        Some(p) => connect_via_socks5(p, &c_host, c_port).await?,
+                        None => connect_timeout(&c_host, c_port).await?,
+                    };
+                    let req = build_get_request(&req_uri, &host_hdr, "NetPrism/2.0")?;
+                    do_http1(tcp, req).await?
+                };
+                if status.is_redirection() && redirects < 5 {
+                    if let Some(loc) = hdrs.get(header::LOCATION).and_then(|v| v.to_str().ok()) {
+                        let next = cur_url.join(loc.trim()).context("无效重定向 URL")?;
+                        cur_url = next;
+                        redirects += 1;
+                        continue;
+                    }
+                }
+                if !status.is_success() {
+                    bail!("HTTP {}", status);
+                }
+                let encoding = hdrs
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let decoded = decompress_body(&raw, &encoding);
+                if decoded.len() < 4 || &decoded[..3] != b"SRS" || !(1..=3).contains(&decoded[3]) {
+                    bail!("规则集文件魔数校验失败（非有效 .srs 二进制）");
+                }
+                return Ok::<Vec<u8>, anyhow::Error>(decoded);
             }
-            if raw.len() < 16 {
-                bail!("规则集内容过短");
-            }
-            let head = String::from_utf8_lossy(&raw[..raw.len().min(32)]).to_ascii_lowercase();
-            if head.contains("<!doctype") || head.contains("<html") {
-                bail!("返回了 HTML 页面");
-            }
-            Ok::<Vec<u8>, anyhow::Error>(raw.to_vec())
         };
         match tokio::time::timeout(Duration::from_secs(18), attempt).await {
             Ok(Ok(bytes)) => return Ok(bytes),
@@ -248,6 +263,23 @@ pub async fn fetch_binary_url(raw_url: &str, proxy_candidates: &[String]) -> Res
         }
     }
     bail!("下载失败: {}", last_err)
+}
+
+fn is_ssrf_blocked_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                let s0 = v6.segments()[0];
+                v6.is_loopback() || v6.is_unspecified() || (s0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
 }
 
 /// Syncs official SagerNet `sing-box` binary `.srs` rule-sets from GitHub (with jsDelivr mirror fallback)
@@ -291,12 +323,12 @@ pub async fn sync_github_rulesets(
         if let Some(bytes) = downloaded {
             let final_path = dest_dir.join(format!("{}.srs", tag));
             let tmp_path = dest_dir.join(format!("{}.srs.tmp", tag));
-            if std::fs::write(&tmp_path, &bytes).is_ok()
-                && std::fs::rename(&tmp_path, &final_path).is_ok()
+            if tokio::fs::write(&tmp_path, &bytes).await.is_ok()
+                && tokio::fs::rename(&tmp_path, &final_path).await.is_ok()
             {
                 ok += 1;
             } else {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
                 failed.push(tag);
             }
         } else {
@@ -342,7 +374,9 @@ async fn fetch_subscription_full_single(
                         || looks_html)
                         && ua_idx + 1 < USER_AGENTS.len()
                     {
-                        last_ua_sub = Some(sub);
+                        if status.is_success() && !looks_html {
+                            last_ua_sub = Some(sub);
+                        }
                         continue;
                     }
                     if !status.is_success() {

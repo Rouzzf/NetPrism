@@ -850,7 +850,7 @@ pub fn render_lan_wol_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                             }),
                         )),
                 )
-                .children(hosts.into_iter().map(|h| {
+                .children(hosts.into_iter().enumerate().map(|(idx, h)| {
                     let mac_fill = h.mac.clone();
                     let ports_s = if h.open_ports.is_empty() {
                         "-".to_string()
@@ -885,7 +885,7 @@ pub fn render_lan_wol_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                                 .child(div().text_color(theme::text_tertiary()).child(crate::i18n::t1("开放端口: {0}", &(ports_s)))),
                         )
                         .child(button_subtle(
-                            SharedString::from(format!("wol-fill-{}", mac_fill)),
+                            SharedString::from(format!("wol-fill-{}-{}", idx, mac_fill)),
                             crate::i18n::t("填入唤醒 MAC"),
                             cx.listener(move |this, _, _, cx| {
                                 this.wol_mac_input

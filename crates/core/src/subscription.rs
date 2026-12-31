@@ -251,7 +251,7 @@ pub fn apply_subscription_pipeline(
         .and_then(|p| Regex::new(p).ok());
     let rep = rename_to.unwrap_or("");
 
-    let mut seen_exact: HashSet<(String, String, u16)> = HashSet::new();
+    let mut seen_exact = HashSet::new();
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         if let Some(ref re) = inc {
@@ -275,6 +275,12 @@ pub fn apply_subscription_pipeline(
                 node.protocol.short_label().to_string(),
                 node.server.to_ascii_lowercase(),
                 node.port,
+                node.password_or_uuid.clone(),
+                node.method_or_flow.clone(),
+                node.sni.clone().unwrap_or_default(),
+                node.ws_path.clone().unwrap_or_default(),
+                node.ws_host.clone().unwrap_or_default(),
+                node.grpc_service_name.clone().unwrap_or_default(),
             );
             if !seen_exact.insert(key) {
                 continue;
@@ -596,7 +602,8 @@ pub fn extract_clash_proxy_provider_urls(input: &str) -> Vec<String> {
 
 fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
     let proxy_provider_urls = extract_clash_proxy_provider_urls(input);
-    if let Ok(doc) = serde_yaml::from_str::<YamlValue>(input) {
+    if let Ok(mut doc) = serde_yaml::from_str::<YamlValue>(input) {
+        let _ = doc.apply_merge();
         let nodes = extract_clash_nodes_from_yaml(&doc);
         if !nodes.is_empty() || !proxy_provider_urls.is_empty() {
             let groups = extract_clash_groups_from_yaml(&doc, &nodes);
@@ -719,9 +726,12 @@ fn extract_yaml_section_block(input: &str, section_key: &str) -> Option<String> 
     for raw in input.lines() {
         let trimmed = raw.trim();
         if !inside {
-            if raw.starts_with(section_key) || trimmed == section_key {
+            if !raw.starts_with(' ') && !raw.starts_with('\t') && raw.trim_end() == section_key {
                 inside = true;
                 lines.push(section_key.to_string());
+            } else if raw.starts_with(section_key) {
+                inside = true;
+                lines.push(raw.to_string());
             }
             continue;
         }
@@ -937,11 +947,11 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
     };
 
     let server = yaml_str(map_get(map, "server"))?;
-    let port = yaml_u16(map_get(map, "port")).or_else(|| {
+    let port = yaml_u16(map_get(map, "port")).filter(|&p| p > 0).or_else(|| {
         // Handle hysteria2 port-hopping `ports: "20000-40000"` by taking first valid port.
         let ports_s = yaml_str(map_get(map, "ports"))?;
         let first = ports_s.split([',', '-', '/']).next()?.trim();
-        first.parse::<u16>().ok()
+        first.parse::<u16>().ok().filter(|&p| p > 0)
     })?;
 
     let tag = yaml_str(map_get(map, "name"))
@@ -1159,7 +1169,14 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
         .unwrap_or_else(|| format!("{}-{}", protocol.short_label(), server));
 
     let mut node = empty_node(tag, protocol, server, port);
-    node.password_or_uuid = percent_decode_lossy(url.username());
+    node.password_or_uuid = if matches!(protocol, ProxyProtocol::Hysteria2 | ProxyProtocol::Trojan) {
+        match url.password() {
+            Some(pw) if !pw.is_empty() => format!("{}:{}", percent_decode_lossy(url.username()), percent_decode_lossy(pw)),
+            _ => percent_decode_lossy(url.username()),
+        }
+    } else {
+        percent_decode_lossy(url.username())
+    };
     if protocol == ProxyProtocol::Tuic {
         if let Some(pw) = url.password() {
             node.method_or_flow = percent_decode_lossy(pw);
@@ -1231,7 +1248,10 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
             "insecure" | "allowinsecure" | "allow_insecure" => {
                 node.skip_cert_verify = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             }
-            "obfs" => node.obfs = (!v.is_empty() && v != "none").then(|| v.to_string()),
+            "obfs" => {
+                let ov = v.trim();
+                node.obfs = (!ov.is_empty() && !ov.eq_ignore_ascii_case("none")).then(|| ov.to_string());
+            }
             "obfs-password" => node.obfs_password = (!v.is_empty()).then(|| v.to_string()),
             _ => {}
         }
@@ -1279,6 +1299,10 @@ fn parse_vmess_uri(raw: &str) -> Option<ProxyNode> {
         } else if nl == "grpc" {
             node.network = Some("grpc".into());
             node.grpc_service_name = json_str(val.get("path"));
+        } else if matches!(nl.as_str(), "h2" | "http" | "httpupgrade") {
+            node.network = Some(nl);
+            node.ws_path = json_str(val.get("path"));
+            node.ws_host = json_str(val.get("host"));
         }
     }
     Some(node)
@@ -1353,11 +1377,33 @@ fn decode_base64_flexible(input: &str) -> Option<String> {
     None
 }
 
+/// Strict RFC 3986 `%XX` percent-decoder (preserves literal `+` and `&` in passwords,
+/// WireGuard base64 keys, and node tags).
 fn percent_decode_lossy(input: &str) -> String {
-    url::form_urlencoded::parse(format!("v={}", input).as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| input.to_string())
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_encode_uri(input: &str) -> String {
@@ -2144,7 +2190,8 @@ rules:
         ad.password_or_uuid = "pw".into();
         let mut hk1 = empty_node("[Old] HK-01".into(), ProxyProtocol::Trojan, "hk.test".into(), 443);
         hk1.password_or_uuid = "pw".into();
-        let hk_dup = empty_node("[Old] HK-01 dup".into(), ProxyProtocol::Trojan, "hk.test".into(), 443);
+        let mut hk_dup = empty_node("[Old] HK-01 dup".into(), ProxyProtocol::Trojan, "hk.test".into(), 443);
+        hk_dup.password_or_uuid = "pw".into();
         let jp = empty_node("[Old] JP-01".into(), ProxyProtocol::Trojan, "jp.test".into(), 443);
 
         let cleaned = apply_subscription_pipeline(
@@ -2193,5 +2240,36 @@ rules:
         assert!(bundle.groups.iter().any(|g| g.tag == "HK-Auto"));
         assert!(bundle.groups.iter().any(|g| g.tag == "Manual"));
         assert_eq!(bundle.rules.len(), 1);
+    }
+
+    #[test]
+    fn audit_percent_decode_yaml_anchors_and_transit_dedup() {
+        // Strict RFC 3986 percent decoding preserves '+' and '&'.
+        assert_eq!(percent_decode_lossy("abc+def&ghi%20jkl"), "abc+def&ghi jkl");
+        assert_eq!(percent_decode_lossy("HK+01&VIP%231"), "HK+01&VIP#1");
+
+        // YAML anchor merge keys (`<<: *base`) expand cleanly.
+        let yaml = r#"
+x-base: &base
+  type: trojan
+  server: edge.example.com
+  port: 443
+  tls: true
+proxies:
+  - name: "Node-A"
+    <<: *base
+    password: "pw-a"
+  - name: "Node-B"
+    <<: *base
+    password: "pw-b"
+"#;
+        let bundle = parse_subscription_bundle(yaml).unwrap();
+        assert_eq!(bundle.nodes.len(), 2);
+        assert_eq!(bundle.nodes[0].server, "edge.example.com");
+        assert_eq!(bundle.nodes[1].password_or_uuid, "pw-b");
+
+        // Transit/CDN nodes sharing server:port with distinct credentials are preserved!
+        let piped = apply_subscription_pipeline(bundle.nodes, None, None, None, None);
+        assert_eq!(piped.len(), 2);
     }
 }

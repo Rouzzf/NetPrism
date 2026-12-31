@@ -231,7 +231,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                                 .child(crate::i18n::theme_preset_label(preset)),
                                         )
                                         .children(active.then(|| {
-                                            pill_badge(crate::i18n::t("当前"), rgb(0xffffff), theme::sys_blue())
+                                            pill_badge(crate::i18n::t("当前"), theme::text_on_accent(), theme::sys_blue())
                                         })),
                                 )
                                 .child(
@@ -641,14 +641,24 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                         }
                                     }),
                                 ))
-                                .child(toggle_switch(
-                                    SharedString::from(format!("vis-{}", item.key)),
-                                    item.visible || locked,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_sidebar_item(&key_t);
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(if locked {
+                                    pill_badge(
+                                        crate::i18n::t("锁定"),
+                                        theme::text_tertiary(),
+                                        theme::bg_pill(),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    toggle_switch(
+                                        SharedString::from(format!("vis-{}", item.key)),
+                                        item.visible,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_sidebar_item(&key_t);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                }),
                         )
                 })),
         ))

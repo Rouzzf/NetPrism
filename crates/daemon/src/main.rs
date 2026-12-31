@@ -37,13 +37,44 @@ async fn main() -> Result<()> {
         }
         info!("Listening on Unix socket {}", endpoint);
 
+        let mut sigterm_fut = std::pin::pin!(async {
+            #[cfg(unix)]
+            {
+                if let Ok(mut sig) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    sig.recv().await;
+                    return;
+                }
+            }
+            let _ = tokio::signal::ctrl_c().await;
+        });
+
         loop {
-            let (stream, _) = listener.accept().await?;
-            let sup = Arc::clone(&supervisor);
-            let snf = Arc::clone(&sniffer);
-            tokio::spawn(async move {
-                serve_ipc_stream(stream, sup, snf).await;
-            });
+            tokio::select! {
+                _ = &mut sigterm_fut => {
+                    info!("Shutdown signal received; stopping sing-box & sniffer");
+                    sniffer.lock().await.stop().await;
+                    supervisor.lock().await.stop().await;
+                    let _ = std::fs::remove_file(&endpoint);
+                    return Ok(());
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let sup = Arc::clone(&supervisor);
+                            let snf = Arc::clone(&sniffer);
+                            tokio::spawn(async move {
+                                serve_ipc_stream(stream, sup, snf).await;
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("accept() error (continuing): {}", err);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
         }
     }
 

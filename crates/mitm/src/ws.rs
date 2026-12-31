@@ -149,7 +149,15 @@ fn format_ws_preview(opcode: u8, payload: &[u8]) -> String {
     match opcode {
         0x1 | 0x0 | 0x9 | 0xA => match std::str::from_utf8(slice) {
             Ok(s) => s.to_string(),
-            Err(_) => format!("<binary {} bytes>", payload.len()),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 && slice.len() - valid <= 3 {
+                    if let Ok(prefix) = std::str::from_utf8(&slice[..valid]) {
+                        return prefix.to_string();
+                    }
+                }
+                format!("<binary {} bytes>", payload.len())
+            }
         },
         0x8 if payload.len() >= 2 => {
             let code = u16::from_be_bytes([payload[0], payload[1]]);

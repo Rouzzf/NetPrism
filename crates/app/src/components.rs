@@ -4,9 +4,21 @@ use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Pixels, Point, Render, Rgba, SharedString, StatefulInteractiveElement, Styled,
-    UTF16Selection, Window, canvas, div, px, rgb,
+    UTF16Selection, Window, actions, canvas, div, px, rgb,
 };
 use std::ops::Range;
+
+actions!(
+    netprism_edit,
+    [
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
+    ]
+);
 
 pub fn mono_font() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -18,13 +30,15 @@ pub fn mono_font() -> &'static str {
 
 type SubmitHandler = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 
-/// UTF-8 / UTF-16 safe editable text buffer with full selection & undo semantics.
+/// UTF-8 / UTF-16 safe editable text buffer with full selection, undo & redo semantics.
 #[derive(Debug, Clone)]
 pub(crate) struct TextBuffer {
     pub value: String,
     pub cursor_byte: usize,
     pub selection_anchor: Option<usize>,
     undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+    multiline_paste: bool,
 }
 
 const MAX_UNDO_STEPS: usize = 32;
@@ -37,7 +51,13 @@ impl TextBuffer {
             cursor_byte: len,
             selection_anchor: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            multiline_paste: false,
         }
+    }
+
+    pub fn set_multiline_paste(&mut self, allow: bool) {
+        self.multiline_paste = allow;
     }
 
     fn push_undo(&mut self) {
@@ -47,6 +67,7 @@ impl TextBuffer {
             }
         }
         self.undo_stack.push((self.value.clone(), self.cursor_byte));
+        self.redo_stack.clear();
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
@@ -54,8 +75,22 @@ impl TextBuffer {
 
     pub fn undo(&mut self) -> bool {
         if let Some((prev_val, prev_cursor)) = self.undo_stack.pop() {
+            self.redo_stack.push((self.value.clone(), self.cursor_byte));
             self.value = prev_val;
             self.cursor_byte = prev_cursor;
+            self.selection_anchor = None;
+            self.clamp_cursor();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some((next_val, next_cursor)) = self.redo_stack.pop() {
+            self.undo_stack.push((self.value.clone(), self.cursor_byte));
+            self.value = next_val;
+            self.cursor_byte = next_cursor;
             self.selection_anchor = None;
             self.clamp_cursor();
             true
@@ -142,7 +177,11 @@ impl TextBuffer {
             self.selection_anchor = None;
         }
         self.clamp_cursor();
-        let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let clean: String = if self.multiline_paste {
+            text.chars().filter(|c| *c != '\r').collect()
+        } else {
+            text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+        };
         self.value.insert_str(self.cursor_byte, &clean);
         self.cursor_byte += clean.len();
         self.selection_anchor = None;
@@ -331,6 +370,11 @@ impl TextField {
         }
     }
 
+    pub fn multiline_paste(mut self, allow: bool) -> Self {
+        self.buf.set_multiline_paste(allow);
+        self
+    }
+
     #[allow(dead_code)]
     pub fn with_submit(
         mut self,
@@ -404,7 +448,12 @@ impl TextField {
                     return;
                 }
                 "z" => {
-                    if self.buf.undo() {
+                    let ok = if mods.shift {
+                        self.buf.redo()
+                    } else {
+                        self.buf.undo()
+                    };
+                    if ok {
                         self.marked_range = None;
                         cx.notify();
                     }
@@ -509,9 +558,13 @@ impl TextField {
                 }
             }
             "escape" => {
-                self.marked_range = None;
+                let had_marked = self.marked_range.take().is_some();
                 self.buf.clear_selection();
-                window.blur(cx);
+                if had_marked {
+                    cx.stop_propagation();
+                } else {
+                    window.blur(cx);
+                }
                 cx.notify();
             }
             "space" => {
@@ -619,7 +672,12 @@ impl EntityInputHandler for TextField {
             self.buf.cursor_byte..self.buf.cursor_byte
         };
 
-        let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let clean: String = if self.buf.multiline_paste {
+            text.chars().filter(|c| *c != '\r').collect()
+        } else {
+            text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+        };
+        self.buf.push_undo();
         self.buf.value.replace_range(replace_range.clone(), &clean);
         self.buf.cursor_byte = replace_range.start + clean.len();
         self.buf.selection_anchor = None;
@@ -789,6 +847,9 @@ impl Render for TextField {
 
         let content = if self.buf.value.is_empty() {
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -799,11 +860,14 @@ impl Render for TextField {
                             .w(px(1.5))
                             .h(px(14.0))
                             .mr(px(1.0))
+                            .flex_shrink_0()
                             .bg(theme::sys_blue()),
                     )
                 })
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(theme::text_tertiary())
                         .child(crate::i18n::tr(&self.placeholder)),
@@ -915,6 +979,41 @@ impl Render for TextField {
                 } else {
                     this.buf.clear_selection();
                 }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EditUndo, _, cx| {
+                if this.buf.undo() {
+                    this.marked_range = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditRedo, _, cx| {
+                if this.buf.redo() {
+                    this.marked_range = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditCut, _, cx| {
+                let cut = this.buf.cut_selected_or_all();
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                this.marked_range = None;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EditCopy, _, cx| {
+                let copied = this.buf.selected_or_all_text();
+                cx.write_to_clipboard(ClipboardItem::new_string(copied));
+            }))
+            .on_action(cx.listener(|this, _: &EditPaste, _, cx| {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        this.buf.insert_text(&text);
+                        this.marked_range = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditSelectAll, _, cx| {
+                this.buf.select_all();
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -1051,7 +1150,7 @@ pub fn control_center_tile(
                             ico,
                             17.0,
                             if active {
-                                rgb(0xffffff)
+                                theme::text_on_color(accent)
                             } else {
                                 theme::text_secondary()
                             },
@@ -1133,13 +1232,20 @@ pub fn outbound_selector_pill(
         .flex_row()
         .items_center()
         .gap_1p5()
+        .max_w(px(260.0))
+        .min_w_0()
+        .flex_shrink_0()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(accent)
         .cursor_pointer()
         .on_click(on_click)
-        .child(label.into())
-        .child(icon(IconKind::ChevronDown, 12.0, theme::text_tertiary()))
+        .child(div().min_w_0().truncate().child(label.into()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(icon(IconKind::ChevronDown, 12.0, theme::text_tertiary())),
+        )
 }
 
 /// Surge / macOS Settings inset grouped card container.
@@ -1223,6 +1329,7 @@ pub fn setting_row(
                 .flex_col()
                 .gap_0p5()
                 .flex_1()
+                .min_w_0()
                 .child(
                     div()
                         .text_sm()
@@ -1239,7 +1346,7 @@ pub fn setting_row(
                     )
                 }),
         )
-        .child(trailing)
+        .child(div().flex_shrink_0().child(trailing))
 }
 
 pub fn pill_badge(label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> impl IntoElement {
@@ -1247,6 +1354,8 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> impl In
         .px_2()
         .py(px(2.0))
         .rounded_full()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .bg(bg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -1398,5 +1507,19 @@ mod tests {
         assert_eq!(buf.value, "https://sub.example.com/api/");
         assert!(buf.undo());
         assert_eq!(buf.value, "https://sub.example.com/api/v1");
+        assert!(buf.redo());
+        assert_eq!(buf.value, "https://sub.example.com/api/");
+    }
+
+    #[test]
+    fn multiline_paste_preserves_newlines_only_when_enabled() {
+        let mut single = TextBuffer::new(String::new());
+        single.insert_text("a\nb\r\nc");
+        assert_eq!(single.value, "abc");
+
+        let mut multi = TextBuffer::new(String::new());
+        multi.set_multiline_paste(true);
+        multi.insert_text("a\nb\r\nc");
+        assert_eq!(multi.value, "a\nb\nc");
     }
 }

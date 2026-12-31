@@ -6,7 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
+use uuid::Uuid;
 
 pub struct SingBoxCompiler;
 
@@ -47,8 +49,10 @@ impl SingBoxCompiler {
 
         let dns = build_dns(config, &final_outbound);
         let inbounds = build_inbounds(config, &valid_outbounds);
-        let endpoints = build_endpoints(config, &valid_outbounds);
-        let outbounds = build_outbounds(config, &valid_outbounds);
+        let mut emitted_tags: HashSet<String> = HashSet::new();
+        emitted_tags.insert("mitm-in".to_string());
+        let endpoints = build_endpoints(config, &valid_outbounds, &mut emitted_tags);
+        let outbounds = build_outbounds(config, &valid_outbounds, &mut emitted_tags);
         let (rules, rule_sets) =
             build_route_rules(config, &valid_outbounds, &final_outbound, ruleset_dir);
 
@@ -122,6 +126,97 @@ fn normalize_curve25519_key(raw: &str, url_safe: bool) -> Option<String> {
     })
 }
 
+/// Sanitizes a Reality `short_id` so it is valid even-length hex <= 16 chars.
+/// Prevents Go runtime panic in `reality_client.go` (>16 hex chars) and hex decode FATAL.
+fn sanitize_reality_short_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if s.len() % 2 == 1 {
+        Some(format!("0{}", s.to_ascii_lowercase()))
+    } else {
+        Some(s.to_ascii_lowercase())
+    }
+}
+
+fn is_supported_ss_cipher(cipher: &str) -> bool {
+    matches!(
+        cipher.to_ascii_lowercase().as_str(),
+        "aes-128-gcm"
+            | "aes-256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+            | "aes-128-ctr"
+            | "aes-192-ctr"
+            | "aes-256-ctr"
+            | "aes-128-cfb"
+            | "aes-192-cfb"
+            | "aes-256-cfb"
+            | "rc4-md5"
+            | "chacha20-ietf"
+            | "xchacha20"
+            | "none"
+    )
+}
+
+fn is_valid_ss2022_password(cipher: &str, password: &str) -> bool {
+    let expected_len = match cipher.to_ascii_lowercase().as_str() {
+        "2022-blake3-aes-128-gcm" => 16,
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => 32,
+        _ => return true,
+    };
+    let parts: Vec<&str> = password.split(':').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
+        return false;
+    }
+    parts.iter().all(|part| {
+        STANDARD
+            .decode(part.trim())
+            .or_else(|_| STANDARD_NO_PAD.decode(part.trim()))
+            .map(|b| b.len() == expected_len)
+            .unwrap_or(false)
+    })
+}
+
+fn normalize_vmess_security(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => "auto",
+        "none" => "none",
+        "zero" => "zero",
+        "aes-128-gcm" => "aes-128-gcm",
+        "chacha20-poly1305" | "chacha20-ietf-poly1305" => "chacha20-poly1305",
+        "aes-128-cfb" => "aes-128-cfb",
+        "legacy" => "legacy",
+        _ => "auto",
+    }
+}
+
+fn is_valid_local_srs(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    f.read_exact(&mut header).is_ok() && &header[..3] == b"SRS" && (1..=3).contains(&header[3])
+}
+
+fn is_valid_dns_domain(raw: &str) -> bool {
+    let d = raw.trim().trim_end_matches('.');
+    if d.is_empty() || d.len() > 253 || d.contains(' ') || d.contains('*') || d.contains("://") {
+        return false;
+    }
+    d.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
 /// Validates whether a single `ProxyNode` can be compiled cleanly into `sing-box`.
 pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
     if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
@@ -149,8 +244,18 @@ pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
             normalize_curve25519_key(&node.password_or_uuid, false).is_some()
                 && normalize_curve25519_key(pk, false).is_some()
         }
+        ProxyProtocol::Shadowsocks => {
+            let cipher = if node.method_or_flow.trim().is_empty() {
+                "aes-256-gcm"
+            } else {
+                node.method_or_flow.trim()
+            };
+            !node.password_or_uuid.is_empty()
+                && is_supported_ss_cipher(cipher)
+                && is_valid_ss2022_password(cipher, &node.password_or_uuid)
+        }
         ProxyProtocol::Vless | ProxyProtocol::Vmess | ProxyProtocol::Tuic => {
-            !node.password_or_uuid.trim().is_empty()
+            Uuid::parse_str(node.password_or_uuid.trim()).is_ok()
         }
         _ => true,
     }
@@ -189,10 +294,10 @@ fn valid_outbound_tags(config: &AppConfig) -> Vec<String> {
 }
 
 fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
-    let has_real_proxy_node = config
-        .nodes
-        .iter()
-        .any(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block));
+    let has_real_proxy_node = config.nodes.iter().any(|n| {
+        !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+            && is_node_compilable(config, n)
+    });
     let use_remote_final =
         config.mode != ProxyMode::Direct && final_outbound != "DIRECT" && has_real_proxy_node;
     let local_detour = "DIRECT";
@@ -202,19 +307,23 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         None
     };
 
-    let local_needs_bootstrap = is_doh_or_dot_hostname(&config.dns.local_dns);
+    let local_needs_bootstrap = is_dns_hostname(&config.dns.local_dns);
+    let remote_needs_bootstrap = is_dns_hostname(&config.dns.remote_dns)
+        || is_dns_hostname(&config.dns.fallback_dns);
     let mut servers = Vec::new();
-    if local_needs_bootstrap {
+    if local_needs_bootstrap || remote_needs_bootstrap {
         servers.push(json!({
             "tag": "dns-bootstrap",
             "type": "local"
         }));
     }
-    let local_resolver = if local_needs_bootstrap {
+    let local_resolver = if local_needs_bootstrap || remote_needs_bootstrap {
         "dns-bootstrap"
     } else {
         "dns-local"
     };
+    let use_fakeip = config.dns.fake_ip_enabled
+        && matches!(config.inbound_mode, InboundMode::Tun | InboundMode::Mixed);
     servers.push(parse_dns_server(
         "dns-local",
         &config.dns.local_dns,
@@ -238,8 +347,8 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         ));
     }
 
-    if config.dns.fake_ip_enabled {
-        let range = if is_valid_ipv4_cidr(&config.dns.fake_ip_inet4_range) {
+    if use_fakeip {
+        let range = if is_valid_fakeip_ipv4_cidr(&config.dns.fake_ip_inet4_range) {
             config.dns.fake_ip_inet4_range.trim()
         } else {
             "198.18.0.0/15"
@@ -257,7 +366,7 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
     // Emit one rule per Host entry so each domain only receives its own A/AAAA record.
     for h in config.dns.hosts.iter().filter(|h| h.enabled) {
         let d = h.domain.trim();
-        if d.is_empty() {
+        if !is_valid_dns_domain(d) {
             continue;
         }
         let Ok(ip) = h.ip.trim().parse::<std::net::IpAddr>() else {
@@ -266,7 +375,7 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         let fqdn = d.trim_end_matches('.');
         let rr_type = if ip.is_ipv4() { "A" } else { "AAAA" };
         dns_rules.push(json!({
-            "domain": [d],
+            "domain": [fqdn],
             "action": "predefined",
             "answer": [format!("{}. 300 IN {} {}", fqdn, rr_type, ip)]
         }));
@@ -284,7 +393,7 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         }));
     }
 
-    if config.dns.fake_ip_enabled {
+    if use_fakeip {
         let excludes: Vec<&str> = config
             .dns
             .fake_ip_exclude
@@ -294,11 +403,13 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
             .collect();
         if !excludes.is_empty() {
             dns_rules.push(json!({
+                "inbound": ["tun-in"],
                 "domain_suffix": excludes,
                 "server": "dns-local"
             }));
         }
         dns_rules.push(json!({
+            "inbound": ["tun-in"],
             "query_type": ["A", "AAAA"],
             "server": "dns-fakeip"
         }));
@@ -312,12 +423,12 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
     })
 }
 
-fn is_valid_ipv4_cidr(raw: &str) -> bool {
+fn is_valid_fakeip_ipv4_cidr(raw: &str) -> bool {
     let Some((ip_s, pfx_s)) = raw.trim().split_once('/') else {
         return false;
     };
     ip_s.trim().parse::<std::net::Ipv4Addr>().is_ok()
-        && pfx_s.trim().parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+        && pfx_s.trim().parse::<u8>().map(|p| p <= 30).unwrap_or(false)
 }
 
 fn normalize_cidr(raw: &str) -> Option<String> {
@@ -337,18 +448,19 @@ fn normalize_cidr(raw: &str) -> Option<String> {
     }
 }
 
-fn is_doh_or_dot_hostname(raw: &str) -> bool {
+fn is_dns_hostname(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("tls://") {
-        r
-    } else {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         return false;
-    };
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("tls://"))
+        .or_else(|| trimmed.strip_prefix("udp://"))
+        .unwrap_or(trimmed);
     let hostport = rest.split('/').next().unwrap_or(rest);
-    let (server, _) = split_host_port(hostport, 443);
-    server.parse::<std::net::IpAddr>().is_err()
+    let (server, _) = split_host_port(hostport, 53);
+    !server.is_empty() && server.parse::<std::net::IpAddr>().is_err()
 }
 
 fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>, bootstrap_resolver: &str) -> Value {
@@ -366,6 +478,15 @@ fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>, bootstrap_resolv
             None => (rest, "/dns-query".to_string()),
         };
         let (server, port) = split_host_port(hostport, 443);
+        let server = if server.trim().is_empty() {
+            if tag == "dns-local" {
+                "223.5.5.5".to_string()
+            } else {
+                "1.1.1.1".to_string()
+            }
+        } else {
+            server
+        };
         let mut obj = Map::new();
         obj.insert("tag".into(), json!(tag));
         obj.insert("type".into(), json!("https"));
@@ -390,6 +511,15 @@ fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>, bootstrap_resolv
 
     if let Some(rest) = trimmed.strip_prefix("tls://") {
         let (server, port) = split_host_port(rest, 853);
+        let server = if server.trim().is_empty() {
+            if tag == "dns-local" {
+                "223.5.5.5".to_string()
+            } else {
+                "1.1.1.1".to_string()
+            }
+        } else {
+            server
+        };
         let mut obj = Map::new();
         obj.insert("tag".into(), json!(tag));
         obj.insert("type".into(), json!("tls"));
@@ -413,12 +543,29 @@ fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>, bootstrap_resolv
 
     let bare = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
     let (server, port) = split_host_port(bare, 53);
-    json!({
-        "tag": tag,
-        "type": "udp",
-        "server": server,
-        "server_port": port
-    })
+    let server = if server.trim().is_empty() {
+        if tag == "dns-local" {
+            "223.5.5.5".to_string()
+        } else {
+            "1.1.1.1".to_string()
+        }
+    } else {
+        server
+    };
+    let mut obj = Map::new();
+    obj.insert("tag".into(), json!(tag));
+    obj.insert("type".into(), json!("udp"));
+    obj.insert("server".into(), json!(server));
+    obj.insert("server_port".into(), json!(port));
+    if server.parse::<std::net::IpAddr>().is_err() {
+        let resolver = if tag == "dns-local" && bootstrap_resolver == "dns-local" {
+            "dns-bootstrap"
+        } else {
+            bootstrap_resolver
+        };
+        obj.insert("domain_resolver".into(), json!(resolver));
+    }
+    Value::Object(obj)
 }
 
 fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
@@ -499,21 +646,35 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
     inbounds
 }
 
-fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
+fn build_endpoints(
+    config: &AppConfig,
+    valid_outbounds: &[String],
+    emitted_tags: &mut HashSet<String>,
+) -> Vec<Value> {
     let mut endpoints = Vec::new();
     for node in &config.nodes {
         if node.protocol != ProxyProtocol::WireGuard || !is_node_compilable(config, node) {
             continue;
         }
-        let local_addrs: Vec<String> = node
+        if !emitted_tags.insert(node.tag.clone()) {
+            continue;
+        }
+        let mut local_addrs: Vec<String> = Vec::new();
+        for raw in node
             .wg_local_address
             .as_deref()
             .unwrap_or("172.16.0.2/32")
             .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| normalize_cidr(s).unwrap_or_else(|| "172.16.0.2/32".into()))
-            .collect();
+        {
+            if let Some(cidr) = normalize_cidr(raw) {
+                if !local_addrs.contains(&cidr) {
+                    local_addrs.push(cidr);
+                }
+            }
+        }
+        if local_addrs.is_empty() {
+            local_addrs.push("172.16.0.2/32".to_string());
+        }
         let peer_pk_raw = node
             .wg_peer_public_key
             .as_deref()
@@ -529,7 +690,7 @@ fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         let mut ep = Map::new();
         ep.insert("type".into(), json!("wireguard"));
         ep.insert("tag".into(), json!(node.tag));
-        ep.insert("address".into(), json!(if local_addrs.is_empty() { vec!["172.16.0.2/32".to_string()] } else { local_addrs }));
+        ep.insert("address".into(), json!(local_addrs));
         ep.insert("private_key".into(), json!(priv_key));
         ep.insert(
             "peers".into(),
@@ -541,7 +702,7 @@ fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
             }]),
         );
         ep.insert("mtu".into(), json!(node.wg_mtu.unwrap_or(1280).clamp(1280, 1500)));
-        if let Some(dt) = valid_detour_for_node(node, &config.nodes, valid_outbounds) {
+        if let Some(dt) = valid_detour_for_node(node, config, valid_outbounds) {
             ep.insert("detour".into(), json!(dt));
         }
         endpoints.push(Value::Object(ep));
@@ -549,7 +710,11 @@ fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
     endpoints
 }
 
-fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
+fn build_outbounds(
+    config: &AppConfig,
+    valid_outbounds: &[String],
+    emitted_tags: &mut HashSet<String>,
+) -> Vec<Value> {
     let mut outbounds = vec![json!({
         "type": "http",
         "tag": "mitm-in",
@@ -557,7 +722,6 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         "server_port": config.mitm.listen_port
     })];
 
-    let mut emitted_tags: HashSet<String> = HashSet::new();
     let safe_members = break_policy_group_cycles(&config.policy_groups, &config.nodes, valid_outbounds);
     for group in &config.policy_groups {
         if !emitted_tags.insert(group.tag.clone()) {
@@ -605,7 +769,7 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         {
             continue;
         }
-        let detour_tag = valid_detour_for_node(node, &config.nodes, valid_outbounds);
+        let detour_tag = valid_detour_for_node(node, config, valid_outbounds);
         outbounds.push(compile_node(node, detour_tag));
     }
 
@@ -617,10 +781,11 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
 }
 
 /// Validates a node's `detour` (proxy chain / `dialer-proxy`) so it references
-/// a real outbound and never creates a self-loop or multi-node cycle.
+/// a real outbound and never creates a self-loop, multi-node cycle, or cycle
+/// through a policy group / dynamic region group.
 fn valid_detour_for_node<'a>(
     node: &'a ProxyNode,
-    all_nodes: &[ProxyNode],
+    config: &AppConfig,
     valid_outbounds: &[String],
 ) -> Option<&'a str> {
     if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
@@ -633,25 +798,38 @@ fn valid_detour_for_node<'a>(
     if !valid_outbounds.iter().any(|t| t == target) {
         return None;
     }
-    // Walk node-to-node detour chain to prevent cycles.
-    let mut visited = HashSet::new();
-    visited.insert(node.tag.as_str());
-    let mut cur = target;
-    while !visited.contains(cur) {
-        visited.insert(cur);
-        if let Some(next_node) = all_nodes.iter().find(|n| n.tag == cur) {
-            if let Some(next_d) = next_node.detour.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if next_d == node.tag {
-                    return None;
-                }
-                cur = next_d;
-                continue;
+    // BFS over combined graph (node.detour + policy_groups + dynamic_region_groups)
+    // to check if `target` can transitively reach `node.tag`.
+    let region_groups = config.dynamic_region_groups();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = vec![target.to_string()];
+    while let Some(cur) = stack.pop() {
+        if cur == node.tag {
+            return None;
+        }
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(next_node) = config.nodes.iter().find(|n| n.tag == cur) {
+            if let Some(next_d) = next_node
+                .detour
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                stack.push(next_d.to_string());
             }
         }
-        break;
-    }
-    if cur == node.tag {
-        return None;
+        if let Some(grp) = config.policy_groups.iter().find(|g| g.tag == cur) {
+            for m in grp.resolve_members(&config.nodes) {
+                stack.push(m);
+            }
+        }
+        if let Some((_, members)) = region_groups.iter().find(|(r, _)| r.auto_tag == cur) {
+            for m in members {
+                stack.push(m.clone());
+            }
+        }
     }
     Some(target)
 }
@@ -794,9 +972,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("tag".into(), json!(node.tag));
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
-            obj.insert("uuid".into(), json!(node.password_or_uuid));
-            if !node.method_or_flow.is_empty() {
-                obj.insert("flow".into(), json!(node.method_or_flow));
+            obj.insert("uuid".into(), json!(node.password_or_uuid.trim()));
+            if node.method_or_flow.trim() == "xtls-rprx-vision" {
+                obj.insert("flow".into(), json!("xtls-rprx-vision"));
             }
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node));
@@ -813,11 +991,7 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("uuid".into(), json!(node.password_or_uuid));
-            let security = if node.method_or_flow.trim().is_empty() {
-                "auto"
-            } else {
-                node.method_or_flow.trim()
-            };
+            let security = normalize_vmess_security(&node.method_or_flow);
             obj.insert("security".into(), json!(security));
             obj.insert("alter_id".into(), json!(node.alter_id));
             if node.tls {
@@ -835,13 +1009,15 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.password_or_uuid));
-            if let Some(obfs_type) = node.obfs.as_deref().filter(|s| !s.trim().is_empty()) {
-                let mut obfs = Map::new();
-                obfs.insert("type".into(), json!(obfs_type));
-                if let Some(pw) = node.obfs_password.as_deref().filter(|s| !s.is_empty()) {
-                    obfs.insert("password".into(), json!(pw));
+            if let Some(obfs_type) = node.obfs.as_deref().map(str::trim) {
+                if obfs_type.eq_ignore_ascii_case("salamander") {
+                    if let Some(pw) = node.obfs_password.as_deref().filter(|s| !s.is_empty()) {
+                        let mut obfs = Map::new();
+                        obfs.insert("type".into(), json!("salamander"));
+                        obfs.insert("password".into(), json!(pw));
+                        obj.insert("obfs".into(), Value::Object(obfs));
+                    }
                 }
-                obj.insert("obfs".into(), Value::Object(obfs));
             }
             obj.insert("tls".into(), build_tls_object(node));
             Value::Object(obj)
@@ -903,8 +1079,12 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             if !node.password_or_uuid.is_empty() {
                 obj.insert("password".into(), json!(node.password_or_uuid));
             }
-            if let Some(pk) = node.ssh_private_key.as_deref().filter(|s| !s.trim().is_empty()) {
-                obj.insert("private_key".into(), json!(pk));
+            if let Some(pk) = node.ssh_private_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if pk.contains("BEGIN ") {
+                    obj.insert("private_key".into(), json!(pk));
+                } else if Path::new(pk).is_file() {
+                    obj.insert("private_key_path".into(), json!(pk));
+                }
             }
             Value::Object(obj)
         }
@@ -980,7 +1160,7 @@ fn build_tls_object(node: &ProxyNode) -> Value {
             let mut reality = Map::new();
             reality.insert("enabled".into(), json!(true));
             reality.insert("public_key".into(), json!(pbk));
-            if let Some(sid) = &node.reality_short_id {
+            if let Some(sid) = node.reality_short_id.as_deref().and_then(sanitize_reality_short_id) {
                 reality.insert("short_id".into(), json!(sid));
             }
             tls.insert("reality".into(), Value::Object(reality));
@@ -1306,7 +1486,10 @@ fn compile_route_rule(
             obj.insert("domain_keyword".into(), json!(items));
         }
         RuleKind::IpCidr => {
-            let items = split_list(pattern);
+            let items: Vec<String> = pattern
+                .split(',')
+                .filter_map(normalize_cidr)
+                .collect();
             if items.is_empty() {
                 return None;
             }
@@ -1357,15 +1540,18 @@ fn compile_route_rule(
                     rule_sets.push(Value::Object(rs));
                 }
                 obj.insert("rule_set".into(), json!([tag]));
-            } else {
+            } else if seen_rule_sets.iter().any(|s| s == pattern) {
                 obj.insert("rule_set".into(), json!([pattern]));
+            } else {
+                // Unknown bare rule-set tag without a defined remote/local entry would crash sing-box.
+                return None;
             }
         }
         RuleKind::GeoSite => {
             let norm = pattern.to_ascii_lowercase();
             let tag = format!("geosite-{}", norm);
             let local_file = ruleset_dir.map(|d| d.join(format!("{}.srs", tag)));
-            if let Some(p) = local_file.as_ref().filter(|p| p.exists()) {
+            if let Some(p) = local_file.as_ref().filter(|p| is_valid_local_srs(p)) {
                 push_local_rule_set(&tag, p, rule_sets, seen_rule_sets);
                 obj.insert("rule_set".into(), json!([tag]));
             } else if let Some(domains) = builtin_geosite_fallback_domains(&norm) {
@@ -1384,7 +1570,7 @@ fn compile_route_rule(
                 _ => {
                     let tag = format!("geoip-{}", norm);
                     let local_file = ruleset_dir.map(|d| d.join(format!("{}.srs", tag)));
-                    if let Some(p) = local_file.as_ref().filter(|p| p.exists()) {
+                    if let Some(p) = local_file.as_ref().filter(|p| is_valid_local_srs(p)) {
                         push_local_rule_set(&tag, p, rule_sets, seen_rule_sets);
                         obj.insert("rule_set".into(), json!([tag]));
                     } else {
@@ -1602,7 +1788,7 @@ mod tests {
         let rs_dir = std::env::temp_dir().join(format!("netprism-rs-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&rs_dir);
         for name in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
-            std::fs::write(rs_dir.join(name), b"SRS").unwrap();
+            std::fs::write(rs_dir.join(name), b"SRS\x01\x00\x00\x00\x00").unwrap();
         }
         let compiled_local = SingBoxCompiler::compile_with_ruleset_dir(&config, None, Some(&rs_dir));
         let rule_sets = compiled_local["route"]["rule_set"].as_array().unwrap();
@@ -1635,7 +1821,7 @@ mod tests {
         );
 
         let res_ip = crate::evaluate_route(&config, "192.168.1.42");
-        assert_eq!(res_ip.matched_kind, "IP-CIDR");
+        assert_eq!(res_ip.matched_kind, "GEOIP");
         assert_eq!(res_ip.outbound, "DIRECT");
 
         let res_game = crate::evaluate_route(&config, "GameALauncher");
@@ -2683,5 +2869,83 @@ mod tests {
             r["outbound"] == "🇸🇬 新加坡 · 自动最快"
                 && r["domain_suffix"].as_array().map(|a| a.iter().any(|v| v == "tiktok.com")).unwrap_or(false)
         }));
+    }
+
+    #[test]
+    fn audit_protocol_hardening_short_id_srs_dedup_cycle_and_dns() {
+        // 1. Reality short_id sanitizer prevents Go panic (>16 hex) & odd-length FATAL.
+        assert_eq!(sanitize_reality_short_id("123"), Some("0123".into()));
+        assert_eq!(sanitize_reality_short_id("ABCD"), Some("abcd".into()));
+        assert_eq!(sanitize_reality_short_id("010203040506070809"), None);
+        assert_eq!(sanitize_reality_short_id("zzzz"), None);
+
+        // 2. Corrupt/non-SRS file must fail magic header check.
+        let tmp = std::env::temp_dir().join(format!("netprism-bad-srs-{}", std::process::id()));
+        std::fs::write(&tmp, b"<html>404 not found</html>").unwrap();
+        assert!(!is_valid_local_srs(&tmp));
+        std::fs::write(&tmp, b"SRS\x02\x00\x00").unwrap();
+        assert!(is_valid_local_srs(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+
+        // 3. SS empty password, invalid cipher, bad SS-2022 key len rejected; valid ones kept.
+        let mut cfg = AppConfig::clean_default();
+        let mut ss_empty = ProxyNode::direct();
+        ss_empty.id = "ss-empty".into();
+        ss_empty.tag = "SS-Empty".into();
+        ss_empty.protocol = ProxyProtocol::Shadowsocks;
+        ss_empty.server = "ss.example.com".into();
+        ss_empty.port = 8388;
+        ss_empty.method_or_flow = "aes-256-gcm".into();
+        assert!(!is_node_compilable(&cfg, &ss_empty));
+
+        let mut ss_bad_cipher = ss_empty.clone();
+        ss_bad_cipher.password_or_uuid = "pw".into();
+        ss_bad_cipher.method_or_flow = "bf-cfb".into();
+        assert!(!is_node_compilable(&cfg, &ss_bad_cipher));
+
+        let mut ss2022_bad = ss_empty.clone();
+        ss2022_bad.method_or_flow = "2022-blake3-aes-128-gcm".into();
+        ss2022_bad.password_or_uuid = "short".into();
+        assert!(!is_node_compilable(&cfg, &ss2022_bad));
+
+        // 4. VMess chacha20-ietf-poly1305 -> chacha20-poly1305; VLESS legacy flow stripped; HY2 invalid obfs omitted.
+        assert_eq!(normalize_vmess_security("chacha20-ietf-poly1305"), "chacha20-poly1305");
+        let mut vless = ProxyNode::direct();
+        vless.tag = "VLESS-Legacy".into();
+        vless.protocol = ProxyProtocol::Vless;
+        vless.server = "v.example.com".into();
+        vless.port = 443;
+        vless.password_or_uuid = "11111111-2222-3333-4444-555555555555".into();
+        vless.method_or_flow = "xtls-rprx-direct".into();
+        let compiled_vless = compile_node(&vless, None);
+        assert!(compiled_vless.get("flow").is_none());
+
+        let mut hy2 = ProxyNode::direct();
+        hy2.tag = "HY2-Obfs".into();
+        hy2.protocol = ProxyProtocol::Hysteria2;
+        hy2.server = "h.example.com".into();
+        hy2.port = 443;
+        hy2.password_or_uuid = "pw".into();
+        hy2.obfs = Some("plain".into());
+        assert!(compile_node(&hy2, None).get("obfs").is_none());
+
+        // 5. Circular detour through PolicyGroup rejected.
+        vless.detour = Some("Proxy".into());
+        cfg.nodes.push(vless.clone());
+        if let Some(p) = cfg.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
+            p.members.push("VLESS-Legacy".into());
+        }
+        let valid = valid_outbound_tags(&cfg);
+        assert!(valid_detour_for_node(&vless, &cfg, &valid).is_none());
+
+        // 6. Fake-IP gated off in SystemProxy mode; /31 rejected by validator.
+        assert!(!is_valid_fakeip_ipv4_cidr("198.18.0.0/31"));
+        assert!(is_valid_fakeip_ipv4_cidr("198.18.0.0/15"));
+        cfg.inbound_mode = InboundMode::SystemProxy;
+        cfg.dns.fake_ip_enabled = true;
+        let compiled_sys = SingBoxCompiler::compile(&cfg);
+        let servers = compiled_sys["dns"]["servers"].as_array().unwrap();
+        assert!(!servers.iter().any(|s| s["tag"] == "dns-fakeip"));
+        assert_eq!(compiled_sys["log"]["level"], "info");
     }
 }

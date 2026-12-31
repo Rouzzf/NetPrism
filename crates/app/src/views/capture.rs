@@ -1306,7 +1306,7 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 )
                                 .child(sort_hdr(crate::i18n::t("进程"), px(68.0), CaptureSortColumn::Process, sort_col, sort_asc, cx))
                                 .child(sort_hdr(crate::i18n::t("体积"), px(52.0), CaptureSortColumn::Size, sort_col, sort_asc, cx))
-                                .child(sort_hdr(crate::i18n::t("耗时"), px(46.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
+                                .child(sort_hdr(crate::i18n::t("耗时"), px(50.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
                         )
                         // Virtualized scrollable rows (all retained entries)
                         .child(if entries_arc.is_empty() {
@@ -1831,11 +1831,11 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                     .into_any_element()
                                             }
                                             CaptureInspectorTab::ReqHeaders => {
-                                                render_headers_list(&item.req_headers, cx)
+                                                render_headers_list("req", &item.req_headers, cx)
                                                     .into_any_element()
                                             }
                                             CaptureInspectorTab::RespHeaders => {
-                                                render_headers_list(&item.resp_headers, cx)
+                                                render_headers_list("resp", &item.resp_headers, cx)
                                                     .into_any_element()
                                             }
                                             CaptureInspectorTab::Body => {
@@ -2358,25 +2358,29 @@ fn render_breakpoints_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                                             .child(p.body_preview.clone())
                                     })),
                             )
-                            .child(if is_req_phase {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_2()
-                                            .child(div().flex_1().child(app.bp_req_path_input.clone()))
-                                            .child(div().flex_1().child(app.bp_req_header_input.clone())),
-                                    )
-                                    .child(app.bp_req_body_input.clone())
-                                    .child(app.bp_override_body_input.clone())
-                                    .into_any_element()
-                            } else {
-                                app.bp_override_body_input.clone().into_any_element()
-                            })
+                            // Only mount shared TextField entities inside the first pending breakpoint
+                            // to prevent duplicate GPUI element IDs when multiple breakpoints pause together.
+                            .children((i == 0).then(|| {
+                                if is_req_phase {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_2()
+                                                .child(div().flex_1().min_w_0().child(app.bp_req_path_input.clone()))
+                                                .child(div().flex_1().min_w_0().child(app.bp_req_header_input.clone())),
+                                        )
+                                        .child(app.bp_req_body_input.clone())
+                                        .child(app.bp_override_body_input.clone())
+                                        .into_any_element()
+                                } else {
+                                    app.bp_override_body_input.clone().into_any_element()
+                                }
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -2899,14 +2903,51 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                         .text_color(theme::text_tertiary())
                         .child(crate::i18n::t("支持 Header 改写、Map Local、Map Remote、Body 替换与 Surge 风格改写脚本")),
                 )
-                .child(button_primary(
-                    "btn-open-add-rw-modal",
-                    crate::i18n::t("+ 新增改包规则"),
-                    cx.listener(|this, _, window, cx| {
-                        this.open_modal(ActiveModal::EditRewriteRule(None), window, cx);
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if app.config.rewrite_enabled {
+                                            theme::sys_green()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(if app.config.rewrite_enabled {
+                                            crate::i18n::t("全局改包: ON")
+                                        } else {
+                                            crate::i18n::t("全局改包: OFF")
+                                        }),
+                                )
+                                .child(toggle_switch(
+                                    "rw-global-switch",
+                                    app.config.rewrite_enabled,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_rewrite_global();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(button_primary(
+                            "btn-open-add-rw-modal",
+                            crate::i18n::t("+ 新增改包规则"),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::EditRewriteRule(None), window, cx);
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
         .child(inset_group(
             crate::i18n::t1("改包规则列表 ({0})", &(rules.len())),
@@ -3237,7 +3278,7 @@ fn render_params_cookies_pane(
                     .child(crate::i18n::t("无 URL 查询参数"))
                     .into_any_element()
             } else {
-                render_headers_list(&query_pairs, cx).into_any_element()
+                render_headers_list("qry", &query_pairs, cx).into_any_element()
             },
         ))
         .child(inset_group(
@@ -3251,7 +3292,7 @@ fn render_params_cookies_pane(
                     .child(crate::i18n::t("无请求 Cookie"))
                     .into_any_element()
             } else {
-                render_headers_list(&req_cookies, cx).into_any_element()
+                render_headers_list("rck", &req_cookies, cx).into_any_element()
             },
         ))
         .child(inset_group(
@@ -3265,12 +3306,13 @@ fn render_params_cookies_pane(
                     .child(crate::i18n::t("无 Set-Cookie 响应头"))
                     .into_any_element()
             } else {
-                render_headers_list(&set_cookies, cx).into_any_element()
+                render_headers_list("sck", &set_cookies, cx).into_any_element()
             },
         ))
 }
 
 fn render_headers_list(
+    prefix: &'static str,
     headers: &[(String, String)],
     cx: &mut Context<NetPrismApp>,
 ) -> impl IntoElement {
@@ -3290,7 +3332,7 @@ fn render_headers_list(
         .children(headers.iter().enumerate().map(|(i, (k, v))| {
             let line = format!("{}: {}", k, v);
             div()
-                .id(SharedString::from(format!("hdr-row-{}", i)))
+                .id(SharedString::from(format!("hdr-{}-{}", prefix, i)))
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()

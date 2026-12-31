@@ -915,7 +915,7 @@ impl ProfileStore {
 
     pub fn create_profile(&mut self, data_dir: &Path, name: &str, seed: &AppConfig) -> Result<ProfileEntry> {
         let id = uuid::Uuid::new_v4().to_string();
-        let short = &id[..8];
+        let short: String = id.chars().take(8).collect();
         let entry = ProfileEntry {
             id: id.clone(),
             name: name.trim().to_string(),
@@ -2297,6 +2297,114 @@ impl AppConfig {
         }
     }
 
+    /// Renames (optionally) and repairs every dangling outbound tag across
+    /// `default_outbound`, `policy_groups`, `app_rules`, `route_rules`, `modules`, and `nodes[*].detour`.
+    pub fn sanitize_references(&mut self, rename: Option<(&str, &str)>) {
+        if let Some((old, new)) = rename {
+            if !old.is_empty() && !new.is_empty() && old != new {
+                if self.default_outbound == old {
+                    self.default_outbound = new.to_string();
+                }
+                for g in &mut self.policy_groups {
+                    for m in &mut g.members {
+                        if m == old {
+                            *m = new.to_string();
+                        }
+                    }
+                    if g.selected == old {
+                        g.selected = new.to_string();
+                    }
+                }
+                for ar in &mut self.app_rules {
+                    if ar.target_outbound == old {
+                        ar.target_outbound = new.to_string();
+                    }
+                }
+                for rr in &mut self.route_rules {
+                    if rr.target_outbound == old {
+                        rr.target_outbound = new.to_string();
+                    }
+                }
+                for mod_item in &mut self.modules {
+                    for rr in &mut mod_item.rules {
+                        if rr.target_outbound == old {
+                            rr.target_outbound = new.to_string();
+                        }
+                    }
+                }
+                for n in &mut self.nodes {
+                    if n.detour.as_deref() == Some(old) {
+                        n.detour = Some(new.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut valid_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+        valid_targets.insert("DIRECT".to_string());
+        valid_targets.insert("BLOCK".to_string());
+        for g in &self.policy_groups {
+            valid_targets.insert(g.tag.clone());
+        }
+        for (region, _) in self.dynamic_region_groups() {
+            valid_targets.insert(region.auto_tag.to_string());
+        }
+        for n in &self.nodes {
+            if self.is_node_source_enabled(n) && !is_info_dummy_node(&n.tag) {
+                valid_targets.insert(n.tag.clone());
+            }
+        }
+        let fallback_target = if valid_targets.contains("Proxy") {
+            "Proxy".to_string()
+        } else {
+            "DIRECT".to_string()
+        };
+
+        if !valid_targets.contains(&self.default_outbound) || self.default_outbound == "BLOCK" {
+            self.default_outbound = fallback_target.clone();
+        }
+        for g in &mut self.policy_groups {
+            let mut seen = std::collections::HashSet::new();
+            g.members.retain(|m| {
+                m != "BLOCK" && m != &g.tag && valid_targets.contains(m) && seen.insert(m.clone())
+            });
+            if g.members.is_empty() {
+                g.members.push("DIRECT".to_string());
+            }
+            if !g.members.contains(&g.selected) {
+                g.selected = g.members[0].clone();
+            }
+        }
+        for ar in &mut self.app_rules {
+            if !valid_targets.contains(&ar.target_outbound) {
+                ar.target_outbound = fallback_target.clone();
+            }
+        }
+        for rr in &mut self.route_rules {
+            if !valid_targets.contains(&rr.target_outbound) {
+                rr.target_outbound = fallback_target.clone();
+            }
+        }
+        for mod_item in &mut self.modules {
+            for rr in &mut mod_item.rules {
+                if !valid_targets.contains(&rr.target_outbound) {
+                    rr.target_outbound = fallback_target.clone();
+                }
+            }
+        }
+        for n in &mut self.nodes {
+            if let Some(dt) = n.detour.as_deref() {
+                if dt.trim().is_empty()
+                    || dt == n.tag
+                    || dt == "BLOCK"
+                    || !valid_targets.contains(dt)
+                {
+                    n.detour = None;
+                }
+            }
+        }
+    }
+
     /// Computes dynamic per-region fastest `url-test` groups from all enabled user nodes.
     pub fn dynamic_region_groups(&self) -> Vec<(RegionInfo, Vec<String>)> {
         let order = ["HK", "TW", "SG", "JP", "US", "GB", "KR", "DE", "OTHER"];
@@ -2715,14 +2823,84 @@ fn load_json_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<
     Some(val)
 }
 
-/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4, or app query,
+fn collect_eval_valid_targets(config: &AppConfig) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    set.insert("DIRECT".to_string());
+    set.insert("BLOCK".to_string());
+    for g in &config.policy_groups {
+        set.insert(g.tag.clone());
+    }
+    for (r, _) in config.dynamic_region_groups() {
+        set.insert(r.auto_tag.to_string());
+    }
+    for n in &config.nodes {
+        if config.is_node_source_enabled(n) && !is_info_dummy_node(&n.tag) {
+            set.insert(n.tag.clone());
+        }
+    }
+    set
+}
+
+fn validate_eval_outbound(
+    target: &str,
+    valid: &std::collections::HashSet<String>,
+    fallback: &str,
+) -> String {
+    if valid.contains(target) {
+        target.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix || host.ends_with(&format!(".{}", suffix))
+}
+
+fn host_matches_any_suffix(host: &str, list: &[&str]) -> bool {
+    list.iter().any(|s| host_matches_suffix(host, s))
+}
+
+/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4/IPv6, or app query,
 /// optionally attributing the request to an owning OS process name first.
 pub fn evaluate_route_with_process(
     config: &AppConfig,
     host: &str,
     process: Option<&str>,
 ) -> RuleEvalResult {
+    let valid_targets = collect_eval_valid_targets(config);
+    let final_out = validate_eval_outbound(&config.default_outbound, &valid_targets, "DIRECT");
     if config.mode == ProxyMode::Rule {
+        let host_only = strip_query_port(host);
+        if config.tun.direct_private_ip {
+            if let Ok(ip) = host_only.parse::<std::net::IpAddr>() {
+                if is_private_ip(ip) {
+                    return RuleEvalResult {
+                        query: host.to_string(),
+                        matched_kind: "GEOIP".into(),
+                        matched_pattern: "private".into(),
+                        rule_index: None,
+                        resolved_chain: vec!["DIRECT".into()],
+                        outbound: "DIRECT".into(),
+                        mitm_intercepted: false,
+                    };
+                }
+            }
+        }
         if let Some(proc_name) = process.map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let p_lower = proc_name.to_ascii_lowercase();
             let resolve_chain = |start: &str| -> Vec<String> {
@@ -2743,11 +2921,11 @@ pub fn evaluate_route_with_process(
                 chain
             };
             for (idx, ar) in config.app_rules.iter().enumerate().filter(|(_, r)| r.enabled) {
-                let matched = ar.display_name.to_ascii_lowercase().contains(&p_lower)
+                let matched = ar.display_name.to_ascii_lowercase() == p_lower
                     || matcher_hits(&ar.matcher, &p_lower)
                     || ar.extra_matchers.iter().any(|m| matcher_hits(m, &p_lower));
                 if matched {
-                    let out = ar.target_outbound.clone();
+                    let out = validate_eval_outbound(&ar.target_outbound, &valid_targets, &final_out);
                     return RuleEvalResult {
                         query: format!("{} ({})", host, proc_name),
                         matched_kind: "APP".into(),
@@ -2764,10 +2942,30 @@ pub fn evaluate_route_with_process(
     evaluate_route(config, host)
 }
 
-/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4, or app query.
+fn strip_query_port(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip;
+        }
+    }
+    if s.matches(':').count() == 1 {
+        if let Some((h, p)) = s.rsplit_once(':') {
+            if p.parse::<u16>().is_ok() {
+                return h;
+            }
+        }
+    }
+    s
+}
+
+/// Evaluates which rule, outbound, and policy chain matches a domain, IPv4/IPv6, or app query.
 pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
     let query = raw_query.trim().to_string();
     let q_lower = query.to_ascii_lowercase();
+    let host_lower = strip_query_port(&q_lower);
+    let valid_targets = collect_eval_valid_targets(config);
+    let final_out = validate_eval_outbound(&config.default_outbound, &valid_targets, "DIRECT");
 
     let resolve_chain = |start: &str| -> Vec<String> {
         let mut chain = vec![start.to_string()];
@@ -2800,25 +2998,41 @@ pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
     }
 
     if config.mode == ProxyMode::Global {
-        let out = config.default_outbound.clone();
         return RuleEvalResult {
             query,
             matched_kind: "MODE".into(),
             matched_pattern: "全局代理模式".into(),
             rule_index: None,
-            resolved_chain: resolve_chain(&out),
-            outbound: out,
+            resolved_chain: resolve_chain(&final_out),
+            outbound: final_out,
             mitm_intercepted: false,
         };
     }
 
+    let parsed_ip = host_lower.parse::<std::net::IpAddr>().ok();
+    if config.tun.direct_private_ip {
+        if let Some(ip) = parsed_ip {
+            if is_private_ip(ip) {
+                return RuleEvalResult {
+                    query,
+                    matched_kind: "GEOIP".into(),
+                    matched_pattern: "private".into(),
+                    rule_index: None,
+                    resolved_chain: vec!["DIRECT".into()],
+                    outbound: "DIRECT".into(),
+                    mitm_intercepted: false,
+                };
+            }
+        }
+    }
+
     // 1. Check enabled App/Game rules (display name, primary matcher, extra matchers).
     for (idx, ar) in config.app_rules.iter().enumerate().filter(|(_, r)| r.enabled) {
-        let matched = ar.display_name.to_ascii_lowercase().contains(&q_lower)
+        let matched = ar.display_name.to_ascii_lowercase() == q_lower
             || matcher_hits(&ar.matcher, &q_lower)
             || ar.extra_matchers.iter().any(|m| matcher_hits(m, &q_lower));
         if matched && !q_lower.is_empty() {
-            let out = ar.target_outbound.clone();
+            let out = validate_eval_outbound(&ar.target_outbound, &valid_targets, &final_out);
             return RuleEvalResult {
                 query,
                 matched_kind: "APP".into(),
@@ -2832,15 +3046,14 @@ pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
     }
 
     // 2. Check rules contributed by enabled Surge Modules.
-    let parsed_ipv4 = query.parse::<std::net::Ipv4Addr>().ok();
     for module in config.modules.iter().filter(|m| m.enabled) {
         for (idx, rr) in module.rules.iter().enumerate().filter(|(_, r)| r.enabled) {
             let p = rr.pattern.trim().to_ascii_lowercase();
             if p.is_empty() {
                 continue;
             }
-            if route_rule_hits(rr.kind, &p, &q_lower, parsed_ipv4) {
-                let out = rr.target_outbound.clone();
+            if route_rule_hits(rr.kind, &p, &q_lower, host_lower, parsed_ip) {
+                let out = validate_eval_outbound(&rr.target_outbound, &valid_targets, &final_out);
                 return RuleEvalResult {
                     query,
                     matched_kind: "MODULE".into(),
@@ -2860,8 +3073,8 @@ pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
         if p.is_empty() {
             continue;
         }
-        if route_rule_hits(rr.kind, &p, &q_lower, parsed_ipv4) {
-            let out = rr.target_outbound.clone();
+        if route_rule_hits(rr.kind, &p, &q_lower, host_lower, parsed_ip) {
+            let out = validate_eval_outbound(&rr.target_outbound, &valid_targets, &final_out);
             return RuleEvalResult {
                 query,
                 matched_kind: rr.kind.badge().into(),
@@ -2874,14 +3087,13 @@ pub fn evaluate_route(config: &AppConfig, raw_query: &str) -> RuleEvalResult {
         }
     }
 
-    let out = config.default_outbound.clone();
     RuleEvalResult {
         query,
         matched_kind: "FINAL".into(),
         matched_pattern: "兜底默认出站".into(),
         rule_index: None,
-        resolved_chain: resolve_chain(&out),
-        outbound: out,
+        resolved_chain: resolve_chain(&final_out),
+        outbound: final_out,
         mitm_intercepted: false,
     }
 }
@@ -2890,37 +3102,41 @@ fn route_rule_hits(
     kind: RuleKind,
     p: &str,
     q_lower: &str,
-    parsed_ipv4: Option<std::net::Ipv4Addr>,
+    host_lower: &str,
+    parsed_ip: Option<std::net::IpAddr>,
 ) -> bool {
     match kind {
         RuleKind::Domain => p
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .any(|item| q_lower == item),
+            .any(|item| host_lower == item),
         RuleKind::DomainSuffix => p
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .any(|item| q_lower == item || q_lower.ends_with(&format!(".{}", item))),
+            .any(|item| host_matches_suffix(host_lower, item)),
         RuleKind::DomainKeyword => p
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .any(|item| q_lower.contains(item)),
-        RuleKind::IpCidr => match parsed_ipv4 {
+            .any(|item| host_lower.contains(item)),
+        RuleKind::IpCidr => match parsed_ip {
             Some(ip) => p
                 .split(',')
                 .map(str::trim)
-                .filter_map(parse_ipv4_cidr)
-                .any(|(net, mask)| (u32::from(ip) & mask) == (u32::from(net) & mask)),
+                .any(|cidr| ip_in_cidr(ip, cidr)),
             None => false,
         },
         RuleKind::Port => {
-            let query_port = q_lower
-                .rsplit_once(':')
-                .and_then(|(_, prt)| prt.trim().parse::<u16>().ok())
-                .or_else(|| q_lower.trim().parse::<u16>().ok());
+            let query_port = if let Some(rest) = q_lower.strip_prefix('[') {
+                rest.split_once("]:").and_then(|(_, prt)| prt.trim().parse::<u16>().ok())
+            } else {
+                q_lower
+                    .rsplit_once(':')
+                    .and_then(|(_, prt)| prt.trim().parse::<u16>().ok())
+                    .or_else(|| q_lower.trim().parse::<u16>().ok())
+            };
             match query_port {
                 Some(qp) => p
                     .split(',')
@@ -2930,132 +3146,127 @@ fn route_rule_hits(
             }
         }
         RuleKind::GeoSite => {
-            q_lower == p
+            host_lower == p
                 || match p {
-                    "google" => {
-                        q_lower.contains("google.")
-                            || q_lower.ends_with(".gstatic.com")
-                            || q_lower.ends_with(".googleapis.com")
-                            || q_lower.ends_with("gmail.com")
-                            || q_lower.ends_with("g.co")
-                    }
-                    "youtube" => {
-                        q_lower.contains("youtube.")
-                            || q_lower.ends_with("youtu.be")
-                            || q_lower.ends_with("ytimg.com")
-                            || q_lower.ends_with("googlevideo.com")
-                    }
-                    "tiktok" => {
-                        q_lower.contains("tiktok.com")
-                            || q_lower.contains("tiktokv.com")
-                            || q_lower.contains("tiktokcdn.com")
-                            || q_lower.contains("byteoversea.com")
-                            || q_lower.contains("ibytedtos.com")
-                            || q_lower.contains("musical.ly")
-                    }
-                    "google-gemini" => {
-                        q_lower.contains("gemini.google.com")
-                            || q_lower.contains("bard.google.com")
-                            || q_lower.contains("generativelanguage.googleapis.com")
-                            || q_lower.contains("aistudio.google.com")
-                    }
-                    "disney" => {
-                        q_lower.contains("disneyplus.com")
-                            || q_lower.contains("disney-plus.net")
-                            || q_lower.contains("bamgrid.com")
-                            || q_lower.contains("dssott.com")
-                    }
-                    "spotify" => {
-                        q_lower.contains("spotify.com")
-                            || q_lower.contains("scdn.co")
-                            || q_lower.contains("spoti.fi")
-                    }
-                    "steam" => {
-                        q_lower.contains("steampowered.com")
-                            || q_lower.contains("steamcommunity.com")
-                            || q_lower.contains("steamstatic.com")
-                    }
-                    "openai" => {
-                        q_lower.contains("openai.com")
-                            || q_lower.contains("chatgpt.com")
-                            || q_lower.contains("oaistatic.com")
-                    }
-                    "anthropic" => {
-                        q_lower.contains("anthropic.com") || q_lower.contains("claude.ai")
-                    }
-                    "github" => {
-                        q_lower.contains("github.com")
-                            || q_lower.contains("githubusercontent.com")
-                            || q_lower.contains("github.io")
-                    }
-                    "telegram" => {
-                        q_lower.contains("telegram.org") || q_lower.ends_with("t.me")
-                    }
-                    "netflix" => {
-                        q_lower.contains("netflix.com") || q_lower.contains("nflxvideo.net")
-                    }
-                    "twitter" => {
-                        q_lower.contains("twitter.com")
-                            || q_lower == "x.com"
-                            || q_lower.ends_with(".x.com")
-                            || q_lower.contains("twimg.com")
-                    }
-                    "apple" => {
-                        q_lower.ends_with("apple.com")
-                            || q_lower.ends_with("icloud.com")
-                            || q_lower.ends_with("mzstatic.com")
-                    }
-                    "microsoft" => {
-                        q_lower.ends_with("microsoft.com")
-                            || q_lower.ends_with("windows.com")
-                            || q_lower.ends_with("office.com")
-                    }
-                    "category-ads-all" => {
-                        q_lower.contains("doubleclick")
-                            || q_lower.contains("googlesyndication")
-                            || q_lower.contains("googleadservices")
-                    }
-                    "cn" => {
-                        q_lower.ends_with(".cn")
-                            || q_lower.contains("baidu")
-                            || q_lower.contains("qq.com")
-                            || q_lower.contains("taobao")
-                            || q_lower.contains("bilibili.com")
-                            || q_lower.contains("zhihu.com")
-                    }
+                    "google" => host_matches_any_suffix(
+                        host_lower,
+                        &["google.com", "googleapis.com", "gstatic.com", "gmail.com", "googleusercontent.com", "g.co"],
+                    ),
+                    "youtube" => host_matches_any_suffix(
+                        host_lower,
+                        &["youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "ggpht.com"],
+                    ),
+                    "tiktok" => host_matches_any_suffix(
+                        host_lower,
+                        &["tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "ibytedtos.com", "musical.ly"],
+                    ),
+                    "google-gemini" => host_matches_any_suffix(
+                        host_lower,
+                        &["gemini.google.com", "bard.google.com", "generativelanguage.googleapis.com", "aistudio.google.com"],
+                    ),
+                    "disney" => host_matches_any_suffix(
+                        host_lower,
+                        &["disneyplus.com", "disney-plus.net", "bamgrid.com", "dssott.com"],
+                    ),
+                    "spotify" => host_matches_any_suffix(
+                        host_lower,
+                        &["spotify.com", "scdn.co", "spoti.fi"],
+                    ),
+                    "steam" => host_matches_any_suffix(
+                        host_lower,
+                        &["steampowered.com", "steamcommunity.com", "steamstatic.com", "steamgames.com"],
+                    ),
+                    "openai" => host_matches_any_suffix(
+                        host_lower,
+                        &["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"],
+                    ),
+                    "anthropic" => host_matches_any_suffix(
+                        host_lower,
+                        &["anthropic.com", "claude.ai", "claude.com"],
+                    ),
+                    "github" => host_matches_any_suffix(
+                        host_lower,
+                        &["github.com", "githubusercontent.com", "githubassets.com", "ghcr.io", "github.io"],
+                    ),
+                    "telegram" => host_matches_any_suffix(
+                        host_lower,
+                        &["telegram.org", "t.me", "telegra.ph", "tdesktop.com"],
+                    ),
+                    "netflix" => host_matches_any_suffix(
+                        host_lower,
+                        &["netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com", "nflxso.net"],
+                    ),
+                    "twitter" => host_matches_any_suffix(
+                        host_lower,
+                        &["x.com", "twitter.com", "twimg.com", "t.co"],
+                    ),
+                    "apple" => host_matches_any_suffix(
+                        host_lower,
+                        &["apple.com", "icloud.com", "mzstatic.com", "aaplimg.com"],
+                    ),
+                    "microsoft" => host_matches_any_suffix(
+                        host_lower,
+                        &["microsoft.com", "windows.com", "office.com", "live.com", "outlook.com", "microsoftonline.com"],
+                    ),
+                    "category-ads-all" => host_matches_any_suffix(
+                        host_lower,
+                        &["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adsrvr.org", "adservice.google.com"],
+                    ),
+                    "cn" => host_matches_any_suffix(
+                        host_lower,
+                        &["cn", "baidu.com", "qq.com", "weixin.qq.com", "taobao.com", "tmall.com", "jd.com", "alipay.com", "bilibili.com", "zhihu.com", "163.com", "douyin.com", "bytedance.com", "xiaohongshu.com", "mi.com", "aliyun.com", "weibo.com"],
+                    ),
                     _ => false,
                 }
         }
-        RuleKind::ProcessName => q_lower == p || q_lower.contains(p),
-        RuleKind::RuleSet => q_lower.contains(p),
+        RuleKind::ProcessName => p
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|item| q_lower == item),
+        RuleKind::RuleSet => false,
         RuleKind::GeoIp => {
             q_lower == p
                 || (matches!(p, "private" | "lan")
-                    && parsed_ipv4
-                        .map(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local())
-                        .unwrap_or(false))
+                    && parsed_ip.map(is_private_ip).unwrap_or(false))
         }
     }
 }
 
 fn matcher_hits(matcher: &AppMatcher, q_lower: &str) -> bool {
-    let val = matcher.value().to_ascii_lowercase();
-    !val.is_empty() && (val == q_lower || val.contains(q_lower))
+    if q_lower.is_empty() {
+        return false;
+    }
+    let val = matcher.value().trim().to_ascii_lowercase();
+    if val.is_empty() {
+        return false;
+    }
+    match matcher {
+        AppMatcher::ProcessName(_) | AppMatcher::ProcessPath(_) => val == q_lower,
+        AppMatcher::DirectoryPrefix(_) => {
+            let trimmed = val.trim_end_matches(['/', '\\']);
+            q_lower == trimmed
+                || q_lower.starts_with(&format!("{}/", trimmed))
+                || q_lower.starts_with(&format!("{}\\", trimmed))
+        }
+    }
 }
 
-fn parse_ipv4_cidr(cidr: &str) -> Option<(std::net::Ipv4Addr, u32)> {
-    let (ip_str, prefix_str) = cidr.split_once('/')?;
-    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
-    let prefix: u32 = prefix_str.parse().ok()?;
-    if prefix > 32 {
-        return None;
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        (!0u32) << (32 - prefix)
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
     };
-    Some((ip, mask))
+    match (ip, ip_str.trim().parse::<std::net::IpAddr>(), prefix_str.trim().parse::<u32>()) {
+        (std::net::IpAddr::V4(target), Ok(std::net::IpAddr::V4(net)), Ok(prefix)) if prefix <= 32 => {
+            let mask = if prefix == 0 { 0 } else { (!0u32) << (32 - prefix) };
+            (u32::from(target) & mask) == (u32::from(net) & mask)
+        }
+        (std::net::IpAddr::V6(target), Ok(std::net::IpAddr::V6(net)), Ok(prefix)) if prefix <= 128 => {
+            let mask = if prefix == 0 { 0 } else { (!0u128) << (128 - prefix) };
+            (u128::from(target) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

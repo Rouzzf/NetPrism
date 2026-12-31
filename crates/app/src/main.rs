@@ -40,14 +40,9 @@ actions!(
         ToggleProxyAction,
         TestLatencyAction,
         ToggleMitmAction,
-        EditUndo,
-        EditRedo,
-        EditCut,
-        EditCopy,
-        EditPaste,
-        EditSelectAll,
     ]
 );
+use components::{EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo};
 
 pub fn build_app_menus() -> Vec<Menu> {
     vec![
@@ -135,7 +130,7 @@ pub fn open_main_window(cx: &mut App, entity: Entity<NetPrismApp>) {
 }
 
 impl Render for NetPrismApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_tab;
         let proxy_on = self.config.proxy_enabled;
         let mode = self.config.mode;
@@ -271,7 +266,8 @@ impl Render for NetPrismApp {
                 let key = ev.keystroke.key.as_str();
                 let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
                 if key == "escape" {
-                    this.close_overlays();
+                    this.close_topmost_overlay();
+                    cx.stop_propagation();
                     cx.notify();
                 } else if key == "down" && this.show_command_palette {
                     let q = this
@@ -313,18 +309,11 @@ impl Render for NetPrismApp {
                     cx.notify();
                 } else if cmd && key == "k" {
                     this.toggle_command_palette(window, cx);
-                    cx.notify();
-                } else if cmd && key == "p" {
-                    this.toggle_proxy();
-                    cx.notify();
-                } else if cmd && key == "m" {
-                    this.toggle_mitm();
-                    cx.notify();
-                } else if cmd && key == "t" {
-                    this.run_latency_test();
+                    cx.stop_propagation();
                     cx.notify();
                 } else if cmd && key == "\\" {
                     this.toggle_sidebar_collapsed();
+                    cx.stop_propagation();
                     cx.notify();
                 } else if !cmd
                     && !this.show_command_palette
@@ -367,32 +356,26 @@ impl Render for NetPrismApp {
                         this.refresh_network_radar();
                     }
                     cx.notify();
-                } else if !cmd
-                    && !this.show_command_palette
-                    && this.active_modal.is_none()
-                    && this.active_picker.is_none()
-                    && this.active_tab == ActiveTab::Capture
-                    && (key == "down" || key == "up")
-                {
-                    this.step_capture_selection(if key == "down" { 1 } else { -1 });
-                    cx.notify();
                 } else if cmd && key == "f" {
-                    let fh = match this.active_tab {
-                        ActiveTab::Nodes => this.node_search_input.read(cx).focus_handle(cx),
-                        ActiveTab::Logs => this.log_search_input.read(cx).focus_handle(cx),
-                        ActiveTab::Apps => this.app_search_input.read(cx).focus_handle(cx),
-                        ActiveTab::Rules => this.rule_search_input.read(cx).focus_handle(cx),
-                        ActiveTab::Activity => this.activity_filter_input.read(cx).focus_handle(cx),
-                        ActiveTab::Capture => {
-                            if this.capture_sub_tab == state::CaptureSubTab::Packets {
-                                this.wireshark_filter_input.read(cx).focus_handle(cx)
-                            } else {
-                                this.capture_filter_input.read(cx).focus_handle(cx)
-                            }
-                        }
-                        _ => this.picker_search_input.read(cx).focus_handle(cx),
+                    let fh_opt = match this.active_tab {
+                        ActiveTab::Nodes => Some(this.node_search_input.read(cx).focus_handle(cx)),
+                        ActiveTab::Logs => Some(this.log_search_input.read(cx).focus_handle(cx)),
+                        ActiveTab::Apps => Some(this.app_search_input.read(cx).focus_handle(cx)),
+                        ActiveTab::Rules => Some(this.rule_search_input.read(cx).focus_handle(cx)),
+                        ActiveTab::Activity => Some(this.activity_filter_input.read(cx).focus_handle(cx)),
+                        ActiveTab::Capture => Some(if this.capture_sub_tab == state::CaptureSubTab::Packets {
+                            this.wireshark_filter_input.read(cx).focus_handle(cx)
+                        } else {
+                            this.capture_filter_input.read(cx).focus_handle(cx)
+                        }),
+                        _ => None,
                     };
-                    window.focus(&fh, cx);
+                    if let Some(fh) = fh_opt {
+                        window.focus(&fh, cx);
+                    } else {
+                        this.toggle_command_palette(window, cx);
+                    }
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }))
@@ -521,6 +504,9 @@ impl Render for NetPrismApp {
                             .child(
                                 div()
                                     .id("sidebar-nav-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -530,7 +516,8 @@ impl Render for NetPrismApp {
                     // Surge 5 Bottom Live Speed & Master Power Dock
                     .child(if collapsed {
                         div()
-                            .p_2()
+                            .py_2()
+                            .px_1()
                             .rounded_xl()
                             .bg(theme::bg_group())
                             .border_1()
@@ -933,39 +920,44 @@ impl Render for NetPrismApp {
             .child(render_toast_stack(self, cx))
             // Floating overlay backdrop + modals/menus
             .child(if root_has_overlay {
-                render_overlays(self, cx).into_any_element()
+                render_overlays(self, window, cx).into_any_element()
             } else {
                 div().into_any_element()
             })
     }
 }
 
-fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+fn render_overlays(
+    app: &NetPrismApp,
+    window: &Window,
+    cx: &mut Context<NetPrismApp>,
+) -> impl IntoElement {
     let dim = app.active_picker.is_some()
         || app.active_modal.is_some()
         || app.show_command_palette;
 
     // Dedicated full-screen backdrop layer BEHIND every modal/dropdown/menu so clicks
-    // inside cards NEVER accidentally bubble to close the modal!
+    // inside cards NEVER accidentally bubble to close the modal or hit background rows!
     let mut root = div()
         .id("overlay-root")
         .absolute()
         .inset_0()
+        .occlude()
         .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id("overlay-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(hsla(0.0, 0.0, 0.0, if dim { 0.45 } else { 0.02 }))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    // If a sub-picker is open above a modal, ONLY close the sub-picker!
-                    if this.active_picker.is_some() && this.active_modal.is_some() {
-                        this.active_picker = None;
-                    } else {
-                        this.close_overlays();
-                    }
+                    this.close_topmost_overlay();
                     cx.notify();
                 })),
         );
@@ -983,7 +975,12 @@ fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         root = root.child(render_command_palette_modal(app, cx));
     }
     if let Some(menu) = &app.context_menu {
-        root = root.child(render_context_menu(menu, app.diff_base_capture.is_some(), cx));
+        root = root.child(render_context_menu(
+            menu,
+            app.diff_base_capture.is_some(),
+            window,
+            cx,
+        ));
     }
     root
 }
@@ -1314,40 +1311,50 @@ fn render_toast_stack(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                 .w(px(360.0))
                 .max_w(px(360.0))
                 .overflow_hidden()
-                .px_3()
-                .py_2()
                 .rounded_xl()
                 .bg(theme::bg_group())
                 .border_1()
                 .border_color(theme::border_hairline())
-                .border_l_4()
-                .border_color(accent)
                 .shadow_lg()
                 .cursor_pointer()
                 .flex()
                 .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .items_stretch()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.dismiss_toast(tid);
                     cx.notify();
                 }))
+                .child(div().w(px(4.0)).flex_shrink_0().bg(accent))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(t.text),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_tertiary())
-                        .child("×"),
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(t.text),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child("×"),
+                        ),
                 )
         }))
         .into_any_element()
@@ -2515,10 +2522,15 @@ fn render_policy_picker_modal(
 fn render_context_menu(
     menu: &ContextMenuState,
     has_diff_base: bool,
+    window: &Window,
     cx: &mut Context<NetPrismApp>,
 ) -> impl IntoElement {
-    let left = px(f32::from(menu.position.x).clamp(12.0, 1020.0));
-    let top = px(f32::from(menu.position.y).clamp(12.0, 580.0));
+    let win_size = window.bounds().size;
+    let win_w = f32::from(win_size.width).max(400.0);
+    let win_h = f32::from(win_size.height).max(300.0);
+    let menu_w = 232.0;
+    let left_raw = f32::from(menu.position.x);
+    let top_raw = f32::from(menu.position.y);
 
     let items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> =
         match &menu.target {
@@ -2784,21 +2796,28 @@ fn render_context_menu(
             }
         };
 
+    let est_h = (items.len() as f32 * 28.0) + 16.0;
+    let left = px(left_raw.clamp(12.0, (win_w - menu_w - 12.0).max(12.0)));
+    let top = px(top_raw.clamp(12.0, (win_h - est_h - 12.0).max(12.0)));
+
     div()
         .id("context-menu-panel")
         .absolute()
         .left(left)
         .top(top)
-        .w(px(230.0))
+        .w(px(menu_w))
         .p_1p5()
         .rounded_xl()
         .bg(theme::bg_group())
         .border_1()
         .border_color(theme::border_hairline())
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_0p5()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .children(items.into_iter().map(|(id, label, action)| {
             div()
@@ -2806,7 +2825,8 @@ fn render_context_menu(
                 .px_2p5()
                 .py_1p5()
                 .rounded_md()
-                .hover(|s| s.bg(theme::sys_blue()).text_color(rgb(0xffffff)))
+                .truncate()
+                .hover(|s| s.bg(theme::sys_blue()).text_color(theme::text_on_accent()))
                 .text_xs()
                 .text_color(theme::text_primary())
                 .cursor_pointer()
@@ -3030,6 +3050,14 @@ fn main() {
         let app_entity = cx.new(|cx| NetPrismApp::new(cx));
         cx.set_global(SharedAppState(app_entity.clone()));
         cx.set_menus(build_app_menus());
+        cx.on_app_quit(|cx: &mut App| {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                entity.update(cx, |a, _| a.shutdown_cleanly());
+            }
+            async {}
+        })
+        .detach();
 
         open_main_window(cx, app_entity);
     });

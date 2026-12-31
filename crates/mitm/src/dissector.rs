@@ -805,7 +805,7 @@ fn eval_single_clause(pkt: &PacketRecord, clause: &str) -> bool {
             c = rest.trim();
             continue;
         }
-        if c.len() > 4 && c[..4].eq_ignore_ascii_case("not ") {
+        if c.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("not ")) {
             negated = !negated;
             c = c[4..].trim();
             continue;
@@ -1341,5 +1341,30 @@ mod tests {
         assert_eq!(u16::from_le_bytes(pcap[6..8].try_into().unwrap()), 4);
         assert_eq!(u32::from_le_bytes(pcap[20..24].try_into().unwrap()), LINKTYPE_RAW);
         assert_eq!(u32::from_le_bytes(pcap[32..36].try_into().unwrap()), p1_len as u32);
+    }
+
+    #[test]
+    fn cjk_and_emoji_display_filter_never_panics() {
+        let pkt = build_synthetic_packet(
+            "TUN",
+            "微信",
+            "",
+            "172.19.0.1",
+            51234,
+            "119.147.20.1",
+            443,
+            "weixin.qq.com",
+            "TCP",
+            "TLS",
+            "DIRECT",
+            "微信测试消息",
+            b"hello",
+            32,
+        );
+        // Previously panicked at byte slice c[..4] on multi-byte UTF-8 input > 4 bytes.
+        assert!(matches_display_filter(&pkt, "微信"));
+        assert!(!matches_display_filter(&pkt, "香港过滤"));
+        assert!(!matches_display_filter(&pkt, "not 微信"));
+        assert!(matches_display_filter(&pkt, "🚀🔥").eq(&false));
     }
 }

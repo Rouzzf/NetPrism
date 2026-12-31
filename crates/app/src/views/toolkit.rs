@@ -257,7 +257,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .children(ports.into_iter().take(80).map(|lp| {
+                    .children(ports.into_iter().take(80).enumerate().map(|(idx, lp)| {
                         let pid = lp.pid;
                         div()
                             .px_3p5()
@@ -307,7 +307,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                     ),
                             )
                             .child(button_danger_ghost(
-                                SharedString::from(format!("kill-pid-{}-{}", lp.pid, lp.port)),
+                                SharedString::from(format!("kill-pid-{}-{}-{}", lp.pid, lp.port, idx)),
                                 crate::i18n::t("结束进程"),
                                 cx.listener(move |this, _, _, cx| {
                                     this.kill_listening_pid(pid);

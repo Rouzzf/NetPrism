@@ -7,15 +7,37 @@ use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Once, OnceLock, RwLock};
+use tokio_rustls::TlsConnector;
 
 static CRYPTO_INIT: Once = Once::new();
+static CLIENT_TLS_CONNECTOR: OnceLock<Arc<TlsConnector>> = OnceLock::new();
 
 #[allow(deprecated)]
 pub fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Returns a process-wide cached `TlsConnector` loaded with OS native root certs once,
+/// preventing rustls 0.23 CryptoProvider panics and avoiding blocking keychain loads per request.
+#[allow(deprecated)]
+pub fn client_tls_connector() -> Arc<TlsConnector> {
+    CLIENT_TLS_CONNECTOR
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let mut root_store = rustls::RootCertStore::empty();
+            let loaded = rustls_native_certs::load_native_certs();
+            for cert in loaded.certs {
+                let _ = root_store.add(cert);
+            }
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Arc::new(TlsConnector::from(Arc::new(cfg)))
+        })
+        .clone()
 }
 
 /// Manages the local Root CA and dynamically issues cached per-host TLS `ServerConfig`s.
@@ -47,6 +69,11 @@ impl CaAuthority {
             let (cert, key) = generate_root_ca()?;
             std::fs::write(&cert_path, &cert)?;
             std::fs::write(&key_path, &key)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
             (cert, key)
         };
 
@@ -85,6 +112,12 @@ impl CaAuthority {
 
         let cfg = self.issue_server_config(&normalized)?;
         if let Ok(mut cache) = self.cache.write() {
+            if cache.len() >= 512 {
+                let keys_to_drop: Vec<String> = cache.keys().take(256).cloned().collect();
+                for k in keys_to_drop {
+                    cache.remove(&k);
+                }
+            }
             cache.insert(normalized, Arc::clone(&cfg));
         }
         Ok(cfg)
@@ -148,13 +181,24 @@ fn generate_root_ca() -> Result<(String, String)> {
 }
 
 fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split(':')
-        .next()
-        .unwrap_or("localhost")
-        .to_ascii_lowercase()
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip.to_ascii_lowercase();
+        }
+    }
+    if trimmed.matches(':').count() == 1 {
+        if let Some((h, p)) = trimmed.rsplit_once(':') {
+            if p.parse::<u16>().is_ok() {
+                return h.to_ascii_lowercase();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        "localhost".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 #[cfg(test)]

@@ -425,6 +425,16 @@ pub fn protocol_badge_colors(proto: ProxyProtocol) -> (Rgba, Rgba) {
     }
 }
 
+/// Returns high-contrast ink (dark or white) for text/icons placed on a solid colored fill.
+pub fn text_on_color(bg: Rgba) -> Rgba {
+    let luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    if luma > 0.62 {
+        rgb(0x0b1020)
+    } else {
+        rgb(0xffffff)
+    }
+}
+
 pub fn sys_green() -> Rgba {
     match active_preset() {
         ThemePreset::SurgeCarbon => rgb(0x30d158),

@@ -1335,5 +1335,14 @@
   "（已同步替换 {0} 个旧节点）": " (replaced {0} stale)",
   "（已自动启用全局 HTTP/S 解密）": " (auto-enabled global HTTP/S decrypt)",
   "，{0} 个策略组": ", {0} groups",
-  "，{0} 条规则": ", {0} rules"
+  "，{0} 条规则": ", {0} rules",
+  "+ 导入订阅": "+ Import Sub",
+  "仅导入节点，不覆盖本地规则": "Nodes only; keeps local rules",
+  "全局改包: OFF": "Global Rewrite: OFF",
+  "全局改包: ON": "Global Rewrite: ON",
+  "再次点击「确认清空并重置」以恢复纯净默认配置": "Click 'Confirm Reset' again to restore clean defaults",
+  "没有可测速的节点": "No nodes available to test",
+  "清空历史": "Clear History",
+  "确认清空并重置": "Confirm Reset",
+  "锁定": "Locked"
 }

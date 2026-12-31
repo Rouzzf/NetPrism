@@ -78,6 +78,9 @@ pub struct CaptureStore {
 
 impl CaptureStore {
     pub fn new(max_entries: usize, body_spill_bytes: usize, spill_dir: PathBuf) -> Self {
+        if spill_dir.exists() {
+            let _ = std::fs::remove_dir_all(&spill_dir);
+        }
         let _ = std::fs::create_dir_all(&spill_dir);
         Self {
             max_entries: max_entries.max(16),
@@ -368,7 +371,22 @@ fn infer_protocol(scheme: &str) -> CaptureProtocol {
 fn format_preview(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
-        Err(_) => format!("<binary {} bytes>", bytes.len()),
+        Err(e) => {
+            // Avoid turning valid UTF-8 CJK/Unicode text truncated mid-character into `<binary>`.
+            let valid_up_to = e.valid_up_to();
+            if valid_up_to > 0 && bytes.len() - valid_up_to <= 3 {
+                if let Ok(prefix) = std::str::from_utf8(&bytes[..valid_up_to]) {
+                    return prefix.to_string();
+                }
+            }
+            format!("<binary {} bytes>", bytes.len())
+        }
+    }
+}
+
+impl Drop for CaptureStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.spill_dir);
     }
 }
 
@@ -425,5 +443,14 @@ mod tests {
         assert!(!first.spilled_req_path.unwrap().exists());
 
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn utf8_preview_does_not_degrade_cjk_truncated_mid_char() {
+        // 3-byte UTF-8 char '你' cut after 2 bytes
+        let bytes = "你好".as_bytes();
+        let truncated = &bytes[..5];
+        assert_eq!(format_preview(truncated), "你");
+        assert!(!format_preview(truncated).contains("<binary"));
     }
 }

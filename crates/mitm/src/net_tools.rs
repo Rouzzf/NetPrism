@@ -13,7 +13,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -27,16 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-fn build_tls_connector() -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
+fn build_tls_connector() -> Arc<TlsConnector> {
+    crate::ca::client_tls_connector()
 }
 
 async fn connect_tcp_maybe_proxy(
@@ -52,12 +43,14 @@ async fn connect_tcp_maybe_proxy(
                 "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
                 host, port, host, port
             );
-            s.write_all(req.as_bytes()).await?;
+            tokio::time::timeout(Duration::from_secs(6), s.write_all(req.as_bytes())).await??;
             let mut buf = [0u8; 512];
             let n = tokio::time::timeout(Duration::from_secs(6), s.read(&mut buf)).await??;
             let head = String::from_utf8_lossy(&buf[..n]);
-            if !head.contains(" 200") {
-                bail!("proxy CONNECT failed: {}", head.lines().next().unwrap_or(""));
+            let status_line = head.lines().next().unwrap_or("");
+            let code = status_line.split_whitespace().nth(1).unwrap_or("");
+            if code != "200" {
+                bail!("proxy CONNECT failed: {}", status_line);
             }
             Ok(s)
         }
@@ -559,7 +552,7 @@ pub async fn run_http_benchmark(
     };
     let conc = concurrency.clamp(1, 64);
     let total = total_requests.clamp(1, 500);
-    let tls_conn = Arc::new(build_tls_connector());
+    let tls_conn = build_tls_connector();
     let sem = Arc::new(tokio::sync::Semaphore::new(conc));
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(total);
@@ -1674,17 +1667,60 @@ pub async fn probe_exit_ip_intel(proxy_addr: Option<SocketAddr>) -> Result<NodeI
         "GET {} HTTP/1.1\r\nHost: ip-api.com\r\nUser-Agent: NetPrism/2.0\r\nConnection: close\r\n\r\n",
         uri
     );
-    stream.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut buf)).await;
+    tokio::time::timeout(Duration::from_secs(6), stream.write_all(req.as_bytes()))
+        .await
+        .context("写入 IP 情报请求超时")??;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(deadline - now, stream.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 || buf.len() > 64 * 1024 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+            let body_bytes = &buf[pos + 4..];
+            if let Some(cl) = hdr_str.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+            }) {
+                if body_bytes.len() >= cl {
+                    break;
+                }
+            } else if body_bytes.windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+        }
+    }
     let raw = String::from_utf8_lossy(&buf);
     let Some((hdr, body_raw)) = raw.split_once("\r\n\r\n") else {
         bail!("IP 情报接口返回格式无效");
     };
+    let status_code = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code == 429 {
+        bail!("IP 情报接口触发限流 (HTTP 429)，请稍后再试");
+    }
+    if !(200..300).contains(&status_code) {
+        bail!("IP 情报接口返回 HTTP {}", status_code);
+    }
     let body = decode_chunked_body_if_needed(hdr, body_raw);
     let v: serde_json::Value = serde_json::from_str(&body).context("解析 IP 情报 JSON 失败")?;
     if v.get("status").and_then(|x| x.as_str()) != Some("success") {
-        bail!("IP 情报查询未成功");
+        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("未知错误");
+        bail!("IP 情报查询未成功: {}", msg);
     }
     let hosting = v.get("hosting").and_then(|x| x.as_bool()).unwrap_or(false);
     let mobile = v.get("mobile").and_then(|x| x.as_bool()).unwrap_or(false);
