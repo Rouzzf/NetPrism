@@ -170,18 +170,61 @@ impl RewriteEngine {
     }
 
     pub fn map_local(rules: &[RewriteRule], host: &str, path: &str) -> Option<MapLocalResponse> {
-        let rule = Self::matching_rules(rules, host, path)
-            .into_iter()
-            .find(|r| r.map_local_status.is_some())?;
-        let status = rule.map_local_status?;
-        let body = rule
-            .map_local_body
-            .clone()
-            .unwrap_or_default()
-            .into_bytes();
+        let rule = Self::matching_rules(rules, host, path).into_iter().find(|r| {
+            r.map_local_status.is_some()
+                || r.map_local_file
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+        })?;
+        let status = rule.map_local_status.unwrap_or(200);
+        let file_path_opt = rule
+            .map_local_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (body, inferred_ct) = if let Some(fp) = file_path_opt {
+            match std::fs::read(fp) {
+                Ok(bytes) => {
+                    let ext = std::path::Path::new(fp)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let ct = match ext.as_str() {
+                        "json" => "application/json",
+                        "html" | "htm" => "text/html; charset=utf-8",
+                        "js" | "mjs" => "application/javascript",
+                        "css" => "text/css",
+                        "xml" => "application/xml",
+                        "png" => "image/png",
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "svg" => "image/svg+xml",
+                        _ => "text/plain; charset=utf-8",
+                    };
+                    (bytes, Some(ct.to_string()))
+                }
+                Err(e) => (
+                    format!("NetPrism Map-Local file error ({}): {}", fp, e).into_bytes(),
+                    Some("text/plain; charset=utf-8".to_string()),
+                ),
+            }
+        } else {
+            (
+                rule.map_local_body
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bytes(),
+                None,
+            )
+        };
+
         let content_type = rule
             .map_local_content_type
             .clone()
+            .filter(|s| !s.trim().is_empty() && file_path_opt.is_none())
+            .or(inferred_ct)
             .unwrap_or_else(|| "application/json".into());
 
         Some(MapLocalResponse {
@@ -577,6 +620,7 @@ mod tests {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -600,6 +644,7 @@ mod tests {
                 map_local_status: Some(200),
                 map_local_body: Some("{\"mock\":true}".into()),
                 map_local_content_type: Some("application/json".into()),
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -639,6 +684,7 @@ mod tests {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: Some("http://127.0.0.1:8080/v2/staging".into()),
                 body_replace_from: None,
                 body_replace_to: None,
@@ -662,6 +708,7 @@ mod tests {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: Some("\"vip\":false".into()),
                 body_replace_to: Some("\"vip\":true".into()),
@@ -709,6 +756,7 @@ mod tests {
             map_local_status: None,
             map_local_body: None,
             map_local_content_type: None,
+            map_local_file: None,
             map_remote_url: None,
             body_replace_from: None,
             body_replace_to: None,
@@ -782,6 +830,7 @@ mod tests {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -805,6 +854,7 @@ mod tests {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: Some("false".into()),
                 body_replace_to: Some("true".into()),
@@ -828,6 +878,7 @@ mod tests {
                 map_local_status: Some(200),
                 map_local_body: Some(r#"{"ok":true}"#.into()),
                 map_local_content_type: Some("application/json".into()),
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -857,5 +908,43 @@ mod tests {
         let ml = RewriteEngine::map_local(&rules, "api.chain.test", "/v1/mock").unwrap();
         assert_eq!(ml.rule_name, "Mock");
         assert_eq!(ml.status, 200);
+    }
+
+    #[test]
+    fn map_local_reads_live_disk_file_and_infers_content_type() {
+        let path = std::env::temp_dir().join(format!("np-maplocal-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"v":1}"#).unwrap();
+        let rules = vec![RewriteRule {
+            id: "mlf-1".into(),
+            name: "Disk Map Local".into(),
+            enabled: true,
+            host_contains: "api.local".into(),
+            path_contains: "/cfg".into(),
+            add_request_headers: vec![],
+            del_request_headers: vec![],
+            add_response_headers: vec![],
+            del_response_headers: vec![],
+            map_local_status: Some(200),
+            map_local_body: None,
+            map_local_content_type: None,
+            map_local_file: Some(path.display().to_string()),
+            map_remote_url: None,
+            body_replace_from: None,
+            body_replace_to: None,
+            script: None,
+            script_url: None,
+            url_regex: None,
+            url_redirect: None,
+            url_redirect_status: None,
+            reject: false,
+        }];
+        let r1 = RewriteEngine::map_local(&rules, "api.local", "/cfg").unwrap();
+        assert_eq!(r1.content_type, "application/json");
+        assert_eq!(r1.body, br#"{"v":1}"#);
+
+        std::fs::write(&path, r#"{"v":2}"#).unwrap();
+        let r2 = RewriteEngine::map_local(&rules, "api.local", "/cfg").unwrap();
+        assert_eq!(r2.body, br#"{"v":2}"#);
+        let _ = std::fs::remove_file(&path);
     }
 }

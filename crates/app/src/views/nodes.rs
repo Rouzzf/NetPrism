@@ -117,8 +117,78 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 this.run_latency_test();
                                 cx.notify();
                             }),
+                        ))
+                        .child(button_subtle(
+                            "btn-unlock-probe",
+                            if app.unlock_running { "检测中..." } else { "AI / 流媒体解锁" },
+                            cx.listener(|this, _, _, cx| {
+                                this.run_unlock_probe();
+                                cx.notify();
+                            }),
                         )),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w(px(180.0)).child(app.sub_include_input.clone()))
+                        .child(div().flex_1().min_w(px(200.0)).child(app.sub_exclude_input.clone()))
+                        .child(button_subtle(
+                            "btn-sub-preset-exc",
+                            "预设过滤广告/到期",
+                            cx.listener(|this, _, _, cx| {
+                                let pat = "剩余|流量|过期|到期|官网|套餐|Traffic|Expire";
+                                this.sub_exclude_input
+                                    .update(cx, |tf, cx| tf.set_value(pat, cx));
+                                this.sub_filter_exclude = pat.to_string();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(app.unlock_report.clone().map(|rep| {
+                    div()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child(format!(
+                                    "解锁检测 ({} · {}):",
+                                    if rep.via_proxy { "代理" } else { "直连" },
+                                    rep.checked_at
+                                )),
+                        )
+                        .children(rep.results.into_iter().map(|r| {
+                            let (fg, bg) = match r.status {
+                                netprism_mitm::UnlockStatus::Unlocked => (theme::sys_green(), theme::tint_green()),
+                                netprism_mitm::UnlockStatus::RegionLimited => (theme::sys_amber(), theme::tint_amber()),
+                                netprism_mitm::UnlockStatus::Blocked => (theme::sys_red(), theme::tint_red()),
+                                netprism_mitm::UnlockStatus::Error => (theme::text_tertiary(), theme::bg_pill()),
+                            };
+                            let loc_s = if r.region.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", r.region)
+                            };
+                            pill_badge(
+                                format!("{} {}{} ({}ms)", r.service, r.status.label(), loc_s, r.latency_ms),
+                                fg,
+                                bg,
+                            )
+                        }))
+                }))
                 .child(
                     div()
                         .flex()

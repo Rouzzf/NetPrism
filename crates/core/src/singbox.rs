@@ -36,6 +36,7 @@ impl SingBoxCompiler {
 
         let dns = build_dns(config, &final_outbound);
         let inbounds = build_inbounds(config, &valid_outbounds);
+        let endpoints = build_endpoints(config, &valid_outbounds);
         let outbounds = build_outbounds(config, &valid_outbounds);
         let (rules, rule_sets) = build_route_rules(config, &valid_outbounds, &final_outbound);
 
@@ -66,17 +67,23 @@ impl SingBoxCompiler {
             );
         }
 
-        json!({
-            "log": {
+        let mut root = Map::new();
+        root.insert(
+            "log".into(),
+            json!({
                 "level": "info",
                 "timestamp": true
-            },
-            "dns": dns,
-            "inbounds": inbounds,
-            "outbounds": outbounds,
-            "route": Value::Object(route),
-            "experimental": Value::Object(experimental)
-        })
+            }),
+        );
+        root.insert("dns".into(), dns);
+        root.insert("inbounds".into(), json!(inbounds));
+        if !endpoints.is_empty() {
+            root.insert("endpoints".into(), json!(endpoints));
+        }
+        root.insert("outbounds".into(), json!(outbounds));
+        root.insert("route".into(), Value::Object(route));
+        root.insert("experimental".into(), Value::Object(experimental));
+        Value::Object(root)
     }
 }
 
@@ -404,6 +411,50 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
     inbounds
 }
 
+fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
+    let mut endpoints = Vec::new();
+    for node in &config.nodes {
+        if node.protocol != ProxyProtocol::WireGuard {
+            continue;
+        }
+        let local_addrs: Vec<String> = node
+            .wg_local_address
+            .as_deref()
+            .unwrap_or("172.16.0.2/32")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_cidr(s).unwrap_or_else(|| "172.16.0.2/32".into()))
+            .collect();
+        let peer_pk = node
+            .wg_peer_public_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
+            .unwrap_or("");
+        let mut ep = Map::new();
+        ep.insert("type".into(), json!("wireguard"));
+        ep.insert("tag".into(), json!(node.tag));
+        ep.insert("address".into(), json!(if local_addrs.is_empty() { vec!["172.16.0.2/32".to_string()] } else { local_addrs }));
+        ep.insert("private_key".into(), json!(node.password_or_uuid));
+        ep.insert(
+            "peers".into(),
+            json!([{
+                "address": node.server,
+                "port": node.port,
+                "public_key": peer_pk,
+                "allowed_ips": ["0.0.0.0/0", "::/0"]
+            }]),
+        );
+        ep.insert("mtu".into(), json!(node.wg_mtu.unwrap_or(1280).clamp(1280, 1500)));
+        if let Some(dt) = valid_detour_for_node(node, &config.nodes, valid_outbounds) {
+            ep.insert("detour".into(), json!(dt));
+        }
+        endpoints.push(Value::Object(ep));
+    }
+    endpoints
+}
+
 fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
     let mut outbounds = vec![json!({
         "type": "http",
@@ -422,7 +473,7 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
     }
 
     for node in &config.nodes {
-        if node.protocol == ProxyProtocol::Block {
+        if matches!(node.protocol, ProxyProtocol::Block | ProxyProtocol::WireGuard) {
             continue;
         }
         let detour_tag = valid_detour_for_node(node, &config.nodes, valid_outbounds);
@@ -704,6 +755,27 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             }
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node));
+            }
+            Value::Object(obj)
+        }
+        ProxyProtocol::WireGuard => json!({ "type": "direct", "tag": node.tag }),
+        ProxyProtocol::Ssh => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("ssh"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            let user = if node.method_or_flow.trim().is_empty() {
+                "root"
+            } else {
+                node.method_or_flow.trim()
+            };
+            obj.insert("user".into(), json!(user));
+            if !node.password_or_uuid.is_empty() {
+                obj.insert("password".into(), json!(node.password_or_uuid));
+            }
+            if let Some(pk) = node.ssh_private_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                obj.insert("private_key".into(), json!(pk));
             }
             Value::Object(obj)
         }
@@ -1675,6 +1747,10 @@ mod tests {
             alter_id: 0,
             source_id: None,
             detour: None,
+            wg_peer_public_key: None,
+            wg_local_address: None,
+            wg_mtu: None,
+            ssh_private_key: None,
         });
         cfg.nodes.push(ProxyNode {
             id: "hu-vless".into(),
@@ -1701,6 +1777,10 @@ mod tests {
             alter_id: 0,
             source_id: None,
             detour: Some("Auth-SOCKS5".into()),
+            wg_peer_public_key: None,
+            wg_local_address: None,
+            wg_mtu: None,
+            ssh_private_key: None,
         });
         cfg.mitm.enabled = true;
         cfg.mitm.capture_all_http = true;
@@ -2008,6 +2088,10 @@ mod tests {
                 alter_id: 0,
                 source_id: None,
                 detour: None,
+                wg_peer_public_key: None,
+                wg_local_address: None,
+                wg_mtu: None,
+                ssh_private_key: None,
             });
         }
         cfg.policy_groups = vec![PolicyGroup {
@@ -2273,6 +2357,10 @@ mod tests {
                 alter_id: 0,
                 source_id: None,
                 detour: None,
+                wg_peer_public_key: None,
+                wg_local_address: None,
+                wg_mtu: None,
+                ssh_private_key: None,
             }
         };
         let mut vless = mk("n3", "n-vless", ProxyProtocol::Vless, "11111111-1111-1111-1111-111111111111", "xtls-rprx-vision", true);
@@ -2289,6 +2377,14 @@ mod tests {
         tr.ws_path = Some("/ws".into());
         tr.ws_host = Some("example.com".into());
 
+        let mut wg = mk("n9", "n-wg", ProxyProtocol::WireGuard, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "", false);
+        wg.port = 2408;
+        wg.wg_peer_public_key = Some("bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".into());
+        wg.wg_local_address = Some("172.16.0.2/32".into());
+        wg.wg_mtu = Some(1280);
+        let mut ssh = mk("n10", "n-ssh", ProxyProtocol::Ssh, "secret", "root", false);
+        ssh.port = 22;
+
         cfg.nodes = vec![
             mk("n1", "n-ss", ProxyProtocol::Shadowsocks, "pw", "aes-256-gcm", false),
             tr,
@@ -2298,6 +2394,8 @@ mod tests {
             mk("n6", "n-tuic", ProxyProtocol::Tuic, "11111111-1111-1111-1111-111111111111", "pw", true),
             mk("n7", "n-socks", ProxyProtocol::Socks5, "p", "u", false),
             mk("n8", "n-http", ProxyProtocol::Http, "p", "u", true),
+            wg,
+            ssh,
         ];
         if let Some(g) = cfg.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
             g.members = cfg.nodes.iter().map(|n| n.tag.clone()).collect();

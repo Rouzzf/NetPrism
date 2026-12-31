@@ -214,6 +214,67 @@ fn deduplicate_tags(nodes: &mut [ProxyNode]) {
     }
 }
 
+/// Sub-Store-style subscription cleanup pipeline:
+/// 1. Optional `include_re` (keep matching node tags)
+/// 2. Optional `exclude_re` (drop matching node tags)
+/// 3. Optional regex/literal rename (`rename_from` -> `rename_to`)
+/// 4. Deduplicate exact `(protocol, server, port, tag)` collisions cleanly.
+pub fn apply_subscription_pipeline(
+    nodes: Vec<ProxyNode>,
+    include_re: Option<&str>,
+    exclude_re: Option<&str>,
+    rename_from: Option<&str>,
+    rename_to: Option<&str>,
+) -> Vec<ProxyNode> {
+    let inc = include_re
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Regex::new(&format!("(?i){}", p)).ok().or_else(|| Regex::new(p).ok()));
+    let exc = exclude_re
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Regex::new(&format!("(?i){}", p)).ok().or_else(|| Regex::new(p).ok()));
+    let ren = rename_from
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Regex::new(p).ok());
+    let rep = rename_to.unwrap_or("");
+
+    let mut seen_exact: HashSet<(String, String, u16)> = HashSet::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        if let Some(ref re) = inc {
+            if !re.is_match(&node.tag) {
+                continue;
+            }
+        }
+        if let Some(ref re) = exc {
+            if re.is_match(&node.tag) {
+                continue;
+            }
+        }
+        if let Some(ref re) = ren {
+            let next = re.replace_all(&node.tag, rep).trim().to_string();
+            if !next.is_empty() {
+                node.tag = next;
+            }
+        }
+        if !matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+            let key = (
+                node.protocol.short_label().to_string(),
+                node.server.to_ascii_lowercase(),
+                node.port,
+            );
+            if !seen_exact.insert(key) {
+                continue;
+            }
+        }
+        out.push(node);
+    }
+    deduplicate_tags(&mut out);
+    out
+}
+
 fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -> ProxyNode {
     ProxyNode {
         id: Uuid::new_v4().to_string(),
@@ -240,6 +301,10 @@ fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -
         alter_id: 0,
         source_id: None,
         detour: None,
+        wg_peer_public_key: None,
+        wg_local_address: None,
+        wg_mtu: None,
+        ssh_private_key: None,
     }
 }
 
@@ -808,6 +873,8 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
         "tuic" => ProxyProtocol::Tuic,
         "socks5" | "socks" => ProxyProtocol::Socks5,
         "http" => ProxyProtocol::Http,
+        "wireguard" | "wg" => ProxyProtocol::WireGuard,
+        "ssh" => ProxyProtocol::Ssh,
         _ => return None,
     };
 
@@ -843,6 +910,25 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
         if let Some(p) = yaml_str(map_get(map, "password")) {
             node.password_or_uuid = p;
         }
+    } else if protocol == ProxyProtocol::WireGuard {
+        node.password_or_uuid = yaml_str(map_get(map, "private-key"))
+            .or_else(|| yaml_str(map_get(map, "private_key")))
+            .unwrap_or_default();
+        node.wg_peer_public_key = yaml_str(map_get(map, "public-key"))
+            .or_else(|| yaml_str(map_get(map, "public_key")));
+        node.wg_local_address = yaml_str(map_get(map, "ip"))
+            .or_else(|| yaml_str(map_get(map, "address")));
+        node.wg_mtu = yaml_u16(map_get(map, "mtu"));
+        if let Some(pk) = node.wg_peer_public_key.clone() {
+            node.method_or_flow = pk;
+        }
+    } else if protocol == ProxyProtocol::Ssh {
+        node.method_or_flow = yaml_str(map_get(map, "username"))
+            .or_else(|| yaml_str(map_get(map, "user")))
+            .unwrap_or_else(|| "root".into());
+        node.password_or_uuid = yaml_str(map_get(map, "password")).unwrap_or_default();
+        node.ssh_private_key = yaml_str(map_get(map, "private-key"))
+            .or_else(|| yaml_str(map_get(map, "private_key")));
     }
     node.alter_id = yaml_u16(map_get(map, "alterId")).unwrap_or(0);
     node.tls = yaml_bool(map_get(map, "tls")).unwrap_or(matches!(
@@ -989,12 +1075,16 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
         "tuic" => ProxyProtocol::Tuic,
         "socks5" | "socks" => ProxyProtocol::Socks5,
         "http" | "https" => ProxyProtocol::Http,
+        "wireguard" | "wg" => ProxyProtocol::WireGuard,
+        "ssh" => ProxyProtocol::Ssh,
         _ => return None,
     };
 
     let server = url.host_str()?.trim_matches(['[', ']']).to_string();
     let port = url.port().unwrap_or(match protocol {
         ProxyProtocol::Socks5 => 1080,
+        ProxyProtocol::WireGuard => 2408,
+        ProxyProtocol::Ssh => 22,
         ProxyProtocol::Http => {
             if scheme == "https" {
                 443
@@ -1023,6 +1113,13 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
         } else {
             node.password_or_uuid.clear();
         }
+    } else if protocol == ProxyProtocol::Ssh {
+        node.method_or_flow = if url.username().is_empty() {
+            "root".into()
+        } else {
+            percent_decode_lossy(url.username())
+        };
+        node.password_or_uuid = url.password().map(percent_decode_lossy).unwrap_or_default();
     }
 
     let mut security = String::new();
@@ -1054,6 +1151,24 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect();
+            }
+            "publickey" | "public_key" | "peer_pk" => {
+                if !v.trim().is_empty() {
+                    node.wg_peer_public_key = Some(v.trim().to_string());
+                    if protocol == ProxyProtocol::WireGuard {
+                        node.method_or_flow = v.trim().to_string();
+                    }
+                }
+            }
+            "address" | "ip" => {
+                if protocol == ProxyProtocol::WireGuard && !v.trim().is_empty() {
+                    node.wg_local_address = Some(v.trim().to_string());
+                }
+            }
+            "mtu" => {
+                if protocol == ProxyProtocol::WireGuard {
+                    node.wg_mtu = v.trim().parse::<u16>().ok();
+                }
             }
             "insecure" | "allowinsecure" | "allow_insecure" => {
                 node.skip_cert_verify = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
@@ -1389,6 +1504,48 @@ pub fn format_node_uri(node: &ProxyNode) -> String {
             };
             format!("{}://{}{}:{}#{}", scheme, auth, host, node.port, tag_enc)
         }
+        ProxyProtocol::WireGuard => {
+            let mut params = Vec::new();
+            if let Some(ref pk) = node.wg_peer_public_key {
+                params.push(format!("publickey={}", percent_encode_uri(pk)));
+            }
+            if let Some(ref addr) = node.wg_local_address {
+                params.push(format!("address={}", percent_encode_uri(addr)));
+            }
+            if let Some(mtu) = node.wg_mtu {
+                params.push(format!("mtu={}", mtu));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!(
+                "wireguard://{}@{}:{}{}#{}",
+                percent_encode_uri(&node.password_or_uuid),
+                host,
+                node.port,
+                qs,
+                tag_enc
+            )
+        }
+        ProxyProtocol::Ssh => {
+            let user = if node.method_or_flow.is_empty() {
+                "root"
+            } else {
+                node.method_or_flow.as_str()
+            };
+            let auth = if !node.password_or_uuid.is_empty() {
+                format!(
+                    "{}:{}",
+                    percent_encode_uri(user),
+                    percent_encode_uri(&node.password_or_uuid)
+                )
+            } else {
+                percent_encode_uri(user)
+            };
+            format!("ssh://{}@{}:{}#{}", auth, host, node.port, tag_enc)
+        }
     }
 }
 
@@ -1521,6 +1678,25 @@ pub fn export_surge_conf(config: &AppConfig) -> String {
                     n.tag, kind, n.server, n.port, auth, up_tail
                 ));
             }
+            ProxyProtocol::WireGuard => {
+                let pk = n.wg_peer_public_key.as_deref().unwrap_or("");
+                let addr = n.wg_local_address.as_deref().unwrap_or("172.16.0.2/32");
+                out.push_str(&format!(
+                    "{} = wireguard, {}, {}, private-key={}, public-key={}, self-ip={}\n",
+                    n.tag, n.server, n.port, n.password_or_uuid, pk, addr
+                ));
+            }
+            ProxyProtocol::Ssh => {
+                let user = if n.method_or_flow.is_empty() {
+                    "root"
+                } else {
+                    n.method_or_flow.as_str()
+                };
+                out.push_str(&format!(
+                    "{} = ssh, {}, {}, username={}, password={}\n",
+                    n.tag, n.server, n.port, user, n.password_or_uuid
+                ));
+            }
         }
     }
 
@@ -1650,8 +1826,8 @@ mod tests {
       headers:
         Host: cdn.example.com
   - name: "Unsupported-Type"
-    type: wireguard
-    server: wg.example.com
+    type: unknown-proto
+    server: unk.example.com
     port: 51820
 "#
         );
@@ -1883,5 +2059,45 @@ rules:
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn parses_wireguard_ssh_and_runs_subscription_pipeline() {
+        let uris = [
+            "wireguard://PRIVKEY123@162.159.192.1:2408?publickey=PUBKEY456&address=172.16.0.2/32&mtu=1280#CF-WARP",
+            "ssh://alice:s3cr3t@jump.example.net:2222#Jump-SSH",
+        ]
+        .join("\n");
+        let parsed = parse_subscription(&uris).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].protocol, ProxyProtocol::WireGuard);
+        assert_eq!(parsed[0].wg_peer_public_key.as_deref(), Some("PUBKEY456"));
+        assert_eq!(parsed[0].wg_local_address.as_deref(), Some("172.16.0.2/32"));
+        assert_eq!(parsed[0].wg_mtu, Some(1280));
+        assert!(format_node_uri(&parsed[0]).starts_with("wireguard://"));
+
+        assert_eq!(parsed[1].protocol, ProxyProtocol::Ssh);
+        assert_eq!(parsed[1].method_or_flow, "alice");
+        assert_eq!(parsed[1].password_or_uuid, "s3cr3t");
+        assert_eq!(parsed[1].port, 2222);
+        assert!(format_node_uri(&parsed[1]).starts_with("ssh://alice:s3cr3t@"));
+
+        let mut ad = empty_node("剩余流量: 99GB".into(), ProxyProtocol::Shadowsocks, "1.1.1.1".into(), 443);
+        ad.password_or_uuid = "pw".into();
+        let mut hk1 = empty_node("[Old] HK-01".into(), ProxyProtocol::Trojan, "hk.test".into(), 443);
+        hk1.password_or_uuid = "pw".into();
+        let hk_dup = empty_node("[Old] HK-01 dup".into(), ProxyProtocol::Trojan, "hk.test".into(), 443);
+        let jp = empty_node("[Old] JP-01".into(), ProxyProtocol::Trojan, "jp.test".into(), 443);
+
+        let cleaned = apply_subscription_pipeline(
+            vec![ad, hk1, hk_dup, jp],
+            Some("HK|JP"),
+            Some("剩余|流量|过期|官网"),
+            Some(r"^\[Old\]\s*"),
+            Some("Edge-"),
+        );
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0].tag, "Edge-HK-01");
+        assert_eq!(cleaned[1].tag, "Edge-JP-01");
     }
 }

@@ -59,6 +59,8 @@ pub enum ProxyProtocol {
     Tuic,
     Socks5,
     Http,
+    WireGuard,
+    Ssh,
 }
 
 impl ProxyProtocol {
@@ -73,6 +75,7 @@ impl ProxyProtocol {
                 | ProxyProtocol::Hysteria2
                 | ProxyProtocol::Tuic
                 | ProxyProtocol::Socks5
+                | ProxyProtocol::WireGuard
         )
     }
 
@@ -88,6 +91,8 @@ impl ProxyProtocol {
             ProxyProtocol::Tuic => "TUIC",
             ProxyProtocol::Socks5 => "SOCKS5",
             ProxyProtocol::Http => "HTTP",
+            ProxyProtocol::WireGuard => "WG",
+            ProxyProtocol::Ssh => "SSH",
         }
     }
 }
@@ -137,6 +142,14 @@ pub struct ProxyNode {
     pub source_id: Option<String>,
     #[serde(default)]
     pub detour: Option<String>,
+    #[serde(default)]
+    pub wg_peer_public_key: Option<String>,
+    #[serde(default)]
+    pub wg_local_address: Option<String>,
+    #[serde(default)]
+    pub wg_mtu: Option<u16>,
+    #[serde(default)]
+    pub ssh_private_key: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -170,6 +183,10 @@ impl ProxyNode {
             alter_id: 0,
             source_id: None,
             detour: None,
+            wg_peer_public_key: None,
+            wg_local_address: None,
+            wg_mtu: None,
+            ssh_private_key: None,
         }
     }
 
@@ -199,6 +216,10 @@ impl ProxyNode {
             alter_id: 0,
             source_id: None,
             detour: None,
+            wg_peer_public_key: None,
+            wg_local_address: None,
+            wg_mtu: None,
+            ssh_private_key: None,
         }
     }
 }
@@ -537,6 +558,14 @@ pub struct SubscriptionSource {
     pub update_interval_hours: u64,
     #[serde(default)]
     pub home_url: Option<String>,
+    #[serde(default)]
+    pub include_regex: Option<String>,
+    #[serde(default)]
+    pub exclude_regex: Option<String>,
+    #[serde(default)]
+    pub rename_from: Option<String>,
+    #[serde(default)]
+    pub rename_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -777,6 +806,8 @@ pub struct RewriteRule {
     #[serde(default)]
     pub map_local_content_type: Option<String>,
     #[serde(default)]
+    pub map_local_file: Option<String>,
+    #[serde(default)]
     pub map_remote_url: Option<String>,
     #[serde(default)]
     pub body_replace_from: Option<String>,
@@ -809,6 +840,12 @@ pub struct MitmConfig {
     pub body_spill_bytes: usize,
     #[serde(default = "default_mitm_hostnames")]
     pub hostnames: Vec<String>,
+    #[serde(default = "default_slow_threshold_ms")]
+    pub slow_threshold_ms: u64,
+}
+
+fn default_slow_threshold_ms() -> u64 {
+    1000
 }
 
 fn default_dns_capture_port() -> u16 {
@@ -835,6 +872,7 @@ impl Default for MitmConfig {
             capture_all_http: false,
             body_spill_bytes: 65_536,
             hostnames: default_mitm_hostnames(),
+            slow_threshold_ms: default_slow_threshold_ms(),
         }
     }
 }
@@ -1458,6 +1496,10 @@ impl AppConfig {
                 alter_id: 0,
                 source_id: None,
                 detour: None,
+                wg_peer_public_key: None,
+                wg_local_address: None,
+                wg_mtu: None,
+                ssh_private_key: None,
             },
             ProxyNode {
                 id: "node-sg-vless".into(),
@@ -1484,6 +1526,10 @@ impl AppConfig {
                 alter_id: 0,
                 source_id: None,
                 detour: None,
+                wg_peer_public_key: None,
+                wg_local_address: None,
+                wg_mtu: None,
+                ssh_private_key: None,
             },
             ProxyNode {
                 id: "node-us-trojan".into(),
@@ -1510,6 +1556,10 @@ impl AppConfig {
                 alter_id: 0,
                 source_id: None,
                 detour: None,
+                wg_peer_public_key: None,
+                wg_local_address: None,
+                wg_mtu: None,
+                ssh_private_key: None,
             },
             ProxyNode::direct(),
             ProxyNode::block(),
@@ -1571,6 +1621,7 @@ impl AppConfig {
                 map_local_status: None,
                 map_local_body: None,
                 map_local_content_type: None,
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -1594,6 +1645,7 @@ impl AppConfig {
                 map_local_status: Some(200),
                 map_local_body: Some(r#"{"feature_flag":true,"env":"netprism-local"}"#.into()),
                 map_local_content_type: Some("application/json".into()),
+                map_local_file: None,
                 map_remote_url: None,
                 body_replace_from: None,
                 body_replace_to: None,
@@ -1775,6 +1827,7 @@ impl AppConfig {
                     map_local_status: None,
                     map_local_body: None,
                     map_local_content_type: None,
+                    map_local_file: None,
                     map_remote_url: None,
                     body_replace_from: None,
                     body_replace_to: None,

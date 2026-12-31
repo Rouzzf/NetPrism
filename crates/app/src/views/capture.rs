@@ -183,6 +183,14 @@ pub fn render_capture(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                             }),
                         ))
                         .child(button_subtle(
+                            "btn-cap-har-import",
+                            "导入 HAR",
+                            cx.listener(|this, _, _, cx| {
+                                this.import_captures_har();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
                             "btn-cap-har",
                             "导出 HAR",
                             cx.listener(|this, _, _, cx| {
@@ -1010,9 +1018,34 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         .filter(|e| e.protocol == CaptureProtocol::Dns)
         .count();
 
+    // Aggregate host tree stats before applying the active tree host filter.
+    let mut host_map: std::collections::BTreeMap<String, (usize, bool)> =
+        std::collections::BTreeMap::new();
+    for e in &all_captured {
+        let entry = host_map.entry(e.host.clone()).or_insert((0, false));
+        entry.0 += 1;
+        if e.status >= 400 {
+            entry.1 = true;
+        }
+    }
+    let mut host_tree: Vec<(String, usize, bool)> = host_map
+        .into_iter()
+        .map(|(h, (c, err))| (h, c, err))
+        .collect();
+    host_tree.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
     let pfilter = app.capture_proto_filter;
+    let tree_mode = app.capture_tree_mode;
+    let tree_host = app.capture_tree_host.clone();
+    let slow_threshold = app.config.mitm.slow_threshold_ms.max(100);
     let mut entries: Vec<_> = all_captured
         .into_iter()
+        .filter(|e| {
+            tree_host
+                .as_deref()
+                .map(|h| e.host == h)
+                .unwrap_or(true)
+        })
         .filter(|e| match pfilter {
             CaptureProtocolFilter::All => true,
             CaptureProtocolFilter::Http => matches!(
@@ -1096,7 +1129,29 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                         .child(proto_chip("pf-ws", format!("WS {}", count_ws), CaptureProtocolFilter::WebSocket, pfilter, cx))
                         .child(proto_chip("pf-tcp", format!("TCP {}", count_tcp), CaptureProtocolFilter::Tcp, pfilter, cx))
                         .child(proto_chip("pf-udp", format!("UDP {}", count_udp), CaptureProtocolFilter::Udp, pfilter, cx))
-                        .child(proto_chip("pf-dns", format!("DNS {}", count_dns), CaptureProtocolFilter::Dns, pfilter, cx)),
+                        .child(proto_chip("pf-dns", format!("DNS {}", count_dns), CaptureProtocolFilter::Dns, pfilter, cx))
+                        .child(if tree_mode {
+                            button_primary(
+                                "btn-cap-tree-toggle",
+                                "✓ 域名树",
+                                cx.listener(|this, _, _, cx| {
+                                    this.capture_tree_mode = false;
+                                    this.capture_tree_host = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        } else {
+                            button_subtle(
+                                "btn-cap-tree-toggle",
+                                "域名树",
+                                cx.listener(|this, _, _, cx| {
+                                    this.capture_tree_mode = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        }),
                 ),
         )
         .child(
@@ -1106,6 +1161,86 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                 .flex()
                 .flex_row()
                 .items_stretch()
+                .children(tree_mode.then(|| {
+                    let active_h = tree_host.clone();
+                    div()
+                        .id("capture-domain-tree")
+                        .w(px(196.0))
+                        .h_full()
+                        .mr_2()
+                        .p_2()
+                        .rounded_xl()
+                        .bg(theme::bg_group())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("tree-host-all")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if active_h.is_none() {
+                                    theme::bg_card_selected()
+                                } else {
+                                    theme::bg_group()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.capture_tree_host = None;
+                                    cx.notify();
+                                }))
+                                .child(format!("全部域名 ({})", count_all)),
+                        )
+                        .children(host_tree.into_iter().take(80).map(|(h, cnt, has_err)| {
+                            let is_active = active_h.as_deref() == Some(h.as_str());
+                            let h_click = h.clone();
+                            div()
+                                .id(SharedString::from(format!("tree-h-{}", h)))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if is_active {
+                                    theme::bg_card_selected()
+                                } else {
+                                    theme::bg_group()
+                                })
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.capture_tree_host = Some(h_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(if has_err {
+                                            theme::sys_red()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(h),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme::text_tertiary())
+                                        .child(cnt.to_string()),
+                                )
+                        }))
+                }))
                 // Left sortable scrollable flow table
                 .child(
                     div()
@@ -1243,6 +1378,14 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                         })
                                         .bg(if is_sel {
                                             theme::bg_card_selected()
+                                        } else if item.status >= 500 {
+                                            theme::tint_red()
+                                        } else if item.status >= 400 {
+                                            theme::tint_amber()
+                                        } else if item.rewritten {
+                                            theme::tint_indigo()
+                                        } else if item.duration_ms >= slow_threshold {
+                                            theme::tint_amber()
                                         } else {
                                             theme::bg_group()
                                         })
@@ -1687,6 +1830,48 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                         item.req_body_preview.clone()
                                                     }
                                                     CaptureBodyMode::RawHttp => raw_http,
+                                                    CaptureBodyMode::Sse => {
+                                                        let events = netprism_mitm::parse_sse_events(
+                                                            &item.resp_body_preview,
+                                                        );
+                                                        if events.is_empty() {
+                                                            "未检测到 SSE (event:/data:) 流式事件块".into()
+                                                        } else {
+                                                            events
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, ev)| {
+                                                                    format!(
+                                                                        "── Event #{} [{}]{} ──\n{}",
+                                                                        idx + 1,
+                                                                        ev.event,
+                                                                        ev.id
+                                                                            .map(|i| format!(" (id={})", i))
+                                                                            .unwrap_or_default(),
+                                                                        ev.pretty_json.unwrap_or(ev.data)
+                                                                    )
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                                .join("\n\n")
+                                                        }
+                                                    }
+                                                    CaptureBodyMode::Protobuf => {
+                                                        let raw_bytes = item
+                                                            .spilled_resp_path
+                                                            .as_deref()
+                                                            .and_then(|p| std::fs::read(p).ok())
+                                                            .unwrap_or_else(|| {
+                                                                item.resp_body_preview
+                                                                    .as_bytes()
+                                                                    .to_vec()
+                                                            });
+                                                        netprism_mitm::decode_grpc_or_protobuf(
+                                                            &raw_bytes,
+                                                        )
+                                                        .unwrap_or_else(|| {
+                                                            "非有效 gRPC / Protobuf Wire Format 载荷".into()
+                                                        })
+                                                    }
                                                 };
                                                 let pretty_on = app.capture_body_pretty;
                                                 let display_text = if pretty_on
@@ -1779,6 +1964,26 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                                         cx.listener(|this, _, _, cx| {
                                                                             this.capture_body_mode =
                                                                                 CaptureBodyMode::RawHttp;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(seg_btn(
+                                                                        "bm-sse",
+                                                                        "SSE",
+                                                                        bmode == CaptureBodyMode::Sse,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Sse;
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(seg_btn(
+                                                                        "bm-pb",
+                                                                        "Protobuf",
+                                                                        bmode == CaptureBodyMode::Protobuf,
+                                                                        cx.listener(|this, _, _, cx| {
+                                                                            this.capture_body_mode =
+                                                                                CaptureBodyMode::Protobuf;
                                                                             cx.notify();
                                                                         }),
                                                                     )),

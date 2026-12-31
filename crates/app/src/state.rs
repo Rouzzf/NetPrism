@@ -13,24 +13,29 @@ use netprism_core::{
     AccentColor, AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy,
     HostEntry, InboundMode, PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode, ProxyNode,
     ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler,
-    SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle, default_sidebar_items,
-    evaluate_route, export_surge_conf, format_node_uri, normalize_subscription_input,
-    parse_sgmodule, parse_subscription_bundle,
+    SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle, apply_subscription_pipeline,
+    default_sidebar_items, evaluate_route, export_surge_conf, format_node_uri,
+    normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
 };
 use netprism_mitm::{
     BreakpointAction, BreakpointHub, CaAuthority, CaptureProtocol, CaptureStore, CapturedExchange,
-    DiffLine, DnsCaptureHandle, DnsLabReport, FetchedSubscription, LogHub, LogLevel,
-    MitmServerConfig, MitmServerHandle, PacketRecord, PacketStore, PendingBreakpoint, PonteConfig,
-    PonteHandle, PortForwardManager, PortForwardStatus, PortScanResult, RawSocketResult,
-    RepeaterRequest, RepeaterResponse, TlsInspectResult, apply_profile_override_script,
-    build_synthetic_packet, compute_line_diff, decode_transform, dissect_raw_packet,
-    enrich_packet_attribution, export_har, fetch_subscription_full, fetch_subscription_url,
-    format_curl, inspect_tls_endpoint, raw_socket_exchange, replay_exchange, run_dns_lab,
-    run_surge_js_cron, scan_tcp_ports, send_repeater_request, start_dns_capture_server,
-    start_mitm_server, start_ponte_server,
+    CidrCalcResult, DiffLine, DnsCaptureHandle, DnsLabReport, FetchedSubscription,
+    HttpBenchReport, HttpWaterfallReport, LanHostInfo, LocalServerHandle, LocalServerMode, LogHub,
+    LogLevel, MitmServerConfig, MitmServerHandle, MtrReport, PacketRecord, PacketStore,
+    PendingBreakpoint, PonteConfig, PonteHandle, PortForwardManager, PortForwardStatus,
+    PortScanResult, RawSocketResult, RdapResult, RepeaterRequest, RepeaterResponse,
+    SseClientHandle, SseEvent, TlsInspectResult, UnlockReport, WebhookHit, WsClientHandle,
+    WsClientMessage, apply_profile_override_script, build_synthetic_packet, calculate_cidr,
+    check_ip_in_cidr, compute_line_diff, connect_sse_client, connect_ws_client, decode_transform,
+    discover_lan_hosts, dissect_raw_packet, enrich_packet_attribution, export_har,
+    fetch_subscription_full, fetch_subscription_url, format_curl, import_har,
+    inspect_http_waterfall, inspect_tls_endpoint, lookup_rdap, probe_service_unlocks,
+    raw_socket_exchange, replay_exchange, run_dns_lab, run_http_benchmark, run_mtr_and_ping,
+    run_surge_js_cron, scan_tcp_ports, send_repeater_request, send_wake_on_lan,
+    start_dns_capture_server, start_local_http_server, start_mitm_server, start_ponte_server,
 };
 use netprism_platform::{
     ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp,
@@ -76,6 +81,12 @@ pub enum ToolkitSubTab {
     ScanPath,
     SocketFwd,
     DecoderDiff,
+    MtrPing,
+    HttpBench,
+    WsSse,
+    LocalSrv,
+    CidrRdap,
+    LanWol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +203,8 @@ pub enum CaptureBodyMode {
     Response,
     Request,
     RawHttp,
+    Sse,
+    Protobuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +384,75 @@ pub struct NetPrismApp {
     pub rule_source_filter: RuleSourceFilter,
     pub rule_note_input: Entity<TextField>,
     pub node_detour_input: Entity<TextField>,
+    pub node_reality_pk_input: Entity<TextField>,
+    pub node_reality_sid_input: Entity<TextField>,
+    pub node_ws_host_input: Entity<TextField>,
+    pub node_grpc_svc_input: Entity<TextField>,
+    pub node_alpn_input: Entity<TextField>,
+    pub node_obfs_input: Entity<TextField>,
+    pub node_obfs_pw_input: Entity<TextField>,
+    pub node_wg_addr_input: Entity<TextField>,
+    pub node_wg_peer_pk_input: Entity<TextField>,
+    pub node_ssh_key_input: Entity<TextField>,
+    pub sub_include_input: Entity<TextField>,
+    pub sub_exclude_input: Entity<TextField>,
+    pub sub_filter_include: String,
+    pub sub_filter_exclude: String,
+    pub unlock_report: Option<UnlockReport>,
+    pub unlock_running: bool,
+    pub unlock_slot: Arc<RwLock<Option<UnlockReport>>>,
+    pub capture_tree_mode: bool,
+    pub capture_tree_host: Option<String>,
+    pub diff_base_capture: Option<CapturedExchange>,
+    pub rw_req_hdr_input: Entity<TextField>,
+    pub rw_resp_hdr_input: Entity<TextField>,
+    pub rw_url_regex_input: Entity<TextField>,
+    pub rw_url_redirect_input: Entity<TextField>,
+    pub rw_map_local_file_input: Entity<TextField>,
+    pub mtr_target_input: Entity<TextField>,
+    pub mtr_port_input: Entity<TextField>,
+    pub mtr_via_proxy: bool,
+    pub mtr_running: bool,
+    pub mtr_report: Option<MtrReport>,
+    pub mtr_slot: Arc<RwLock<Option<MtrReport>>>,
+    pub bench_url_input: Entity<TextField>,
+    pub bench_conc_input: Entity<TextField>,
+    pub bench_total_input: Entity<TextField>,
+    pub bench_via_proxy: bool,
+    pub waterfall_running: bool,
+    pub waterfall_report: Option<std::result::Result<HttpWaterfallReport, String>>,
+    pub waterfall_slot: Arc<RwLock<Option<std::result::Result<HttpWaterfallReport, String>>>>,
+    pub bench_running: bool,
+    pub bench_report: Option<std::result::Result<HttpBenchReport, String>>,
+    pub bench_slot: Arc<RwLock<Option<std::result::Result<HttpBenchReport, String>>>>,
+    pub ws_url_input: Entity<TextField>,
+    pub ws_send_input: Entity<TextField>,
+    pub ws_via_proxy: bool,
+    pub ws_handle: Option<WsClientHandle>,
+    pub ws_messages: Arc<RwLock<Vec<WsClientMessage>>>,
+    pub sse_handle: Option<SseClientHandle>,
+    pub sse_events: Arc<RwLock<Vec<SseEvent>>>,
+    pub local_srv_port_input: Entity<TextField>,
+    pub local_srv_dir_input: Entity<TextField>,
+    pub local_srv_status_input: Entity<TextField>,
+    pub local_srv_body_input: Entity<TextField>,
+    pub local_srv_mode_static: bool,
+    pub local_srv_handle: Option<LocalServerHandle>,
+    pub local_srv_addr: Option<String>,
+    pub webhook_hits: Arc<RwLock<Vec<WebhookHit>>>,
+    pub cidr_input: Entity<TextField>,
+    pub cidr_check_ip_input: Entity<TextField>,
+    pub cidr_result: Option<std::result::Result<CidrCalcResult, String>>,
+    pub cidr_contains_result: Option<String>,
+    pub rdap_query_input: Entity<TextField>,
+    pub rdap_running: bool,
+    pub rdap_result: Option<std::result::Result<RdapResult, String>>,
+    pub rdap_slot: Arc<RwLock<Option<std::result::Result<RdapResult, String>>>>,
+    pub lan_hosts: Vec<LanHostInfo>,
+    pub lan_scanning: bool,
+    pub lan_scan_slot: Arc<RwLock<Option<Vec<LanHostInfo>>>>,
+    pub wol_mac_input: Entity<TextField>,
+    pub wol_bcast_input: Entity<TextField>,
     pub grp_include_input: Entity<TextField>,
     pub grp_exclude_input: Entity<TextField>,
     pub grp_interval_input: Entity<TextField>,
@@ -882,6 +964,39 @@ impl NetPrismApp {
         let node_sni_input = cx.new(|cx| TextField::new("SNI (可选)", "", cx));
         let node_ws_path_input = cx.new(|cx| TextField::new("WS/gRPC Path (可选)", "", cx));
         let node_detour_input = cx.new(|cx| TextField::new("前置中转节点 Tag (留空直连，用于代理链)", "", cx));
+        let node_reality_pk_input = cx.new(|cx| TextField::new("Reality PublicKey (pbk)", "", cx));
+        let node_reality_sid_input = cx.new(|cx| TextField::new("Reality ShortID (sid)", "", cx));
+        let node_ws_host_input = cx.new(|cx| TextField::new("WS / HTTPUpgrade Host", "", cx));
+        let node_grpc_svc_input = cx.new(|cx| TextField::new("gRPC ServiceName", "", cx));
+        let node_alpn_input = cx.new(|cx| TextField::new("ALPN (逗号分隔, 如 h3,h2)", "", cx));
+        let node_obfs_input = cx.new(|cx| TextField::new("HY2 Obfs (如 salamander)", "", cx));
+        let node_obfs_pw_input = cx.new(|cx| TextField::new("HY2 Obfs 密码", "", cx));
+        let node_wg_addr_input = cx.new(|cx| TextField::new("WireGuard 内网地址 (如 172.16.0.2/32)", "", cx));
+        let node_wg_peer_pk_input = cx.new(|cx| TextField::new("WireGuard Peer PublicKey", "", cx));
+        let node_ssh_key_input = cx.new(|cx| TextField::new("SSH 私钥 PEM (可选)", "", cx));
+        let sub_include_input = cx.new(|cx| TextField::new("订阅保留正则 (可选, 如 HK|JP|US)", "", cx));
+        let sub_exclude_input = cx.new(|cx| TextField::new("订阅过滤正则 (如 剩余|流量|过期|官网)", "", cx));
+        let rw_req_hdr_input = cx.new(|cx| TextField::new("新增请求头 (K: V; K2: V2)", "", cx));
+        let rw_resp_hdr_input = cx.new(|cx| TextField::new("新增响应头 (K: V; K2: V2)", "", cx));
+        let rw_url_regex_input = cx.new(|cx| TextField::new("URL 正则匹配 (可选, 用于 302/拦截)", "", cx));
+        let rw_url_redirect_input = cx.new(|cx| TextField::new("正则重定向目标 URL (可选)", "", cx));
+        let rw_map_local_file_input = cx.new(|cx| TextField::new("Map Local 磁盘文件路径 (热更新)", "", cx));
+        let mtr_target_input = cx.new(|cx| TextField::new("目标域名或 IP", "1.1.1.1", cx));
+        let mtr_port_input = cx.new(|cx| TextField::new("端口", "443", cx));
+        let bench_url_input = cx.new(|cx| TextField::new("https://example.com/", "https://www.gstatic.com/generate_204", cx));
+        let bench_conc_input = cx.new(|cx| TextField::new("并发", "8", cx));
+        let bench_total_input = cx.new(|cx| TextField::new("总请求", "40", cx));
+        let ws_url_input = cx.new(|cx| TextField::new("ws:// 或 wss:// 或 SSE http(s):// URL", "wss://echo.websocket.events", cx));
+        let ws_send_input = cx.new(|cx| TextField::new("输入要发送的 WS 文本 / JSON...", r#"{"ping":"netprism"}"#, cx));
+        let local_srv_port_input = cx.new(|cx| TextField::new("监听端口", "18999", cx));
+        let local_srv_dir_input = cx.new(|cx| TextField::new("静态共享目录路径", "", cx));
+        let local_srv_status_input = cx.new(|cx| TextField::new("状态码", "200", cx));
+        let local_srv_body_input = cx.new(|cx| TextField::new("Webhook 响应 Body", r#"{"ok":true}"#, cx));
+        let cidr_input = cx.new(|cx| TextField::new("CIDR (IPv4/IPv6)", "192.168.10.0/24", cx));
+        let cidr_check_ip_input = cx.new(|cx| TextField::new("检测 IP 是否归属", "192.168.10.88", cx));
+        let rdap_query_input = cx.new(|cx| TextField::new("IP 或域名 (如 1.1.1.1 / github.com)", "1.1.1.1", cx));
+        let wol_mac_input = cx.new(|cx| TextField::new("目标 MAC (AA:BB:CC:DD:EE:FF)", "", cx));
+        let wol_bcast_input = cx.new(|cx| TextField::new("广播地址", "255.255.255.255", cx));
         let grp_name_input = cx.new(|cx| TextField::new("策略组名称，例如 Streaming", "", cx));
         let grp_members_input = cx.new(|cx| TextField::new("成员名逗号分隔，留空自动加入全部节点", "", cx));
         let grp_include_input = cx.new(|cx| TextField::new("正则包含筛选 (可选，如 香港|HK)", "", cx));
@@ -1068,6 +1183,75 @@ impl NetPrismApp {
             node_sni_input,
             node_ws_path_input,
             node_detour_input,
+            node_reality_pk_input,
+            node_reality_sid_input,
+            node_ws_host_input,
+            node_grpc_svc_input,
+            node_alpn_input,
+            node_obfs_input,
+            node_obfs_pw_input,
+            node_wg_addr_input,
+            node_wg_peer_pk_input,
+            node_ssh_key_input,
+            sub_include_input,
+            sub_exclude_input,
+            sub_filter_include: String::new(),
+            sub_filter_exclude: String::new(),
+            unlock_report: None,
+            unlock_running: false,
+            unlock_slot: Arc::new(RwLock::new(None)),
+            capture_tree_mode: false,
+            capture_tree_host: None,
+            diff_base_capture: None,
+            rw_req_hdr_input,
+            rw_resp_hdr_input,
+            rw_url_regex_input,
+            rw_url_redirect_input,
+            rw_map_local_file_input,
+            mtr_target_input,
+            mtr_port_input,
+            mtr_via_proxy: false,
+            mtr_running: false,
+            mtr_report: None,
+            mtr_slot: Arc::new(RwLock::new(None)),
+            bench_url_input,
+            bench_conc_input,
+            bench_total_input,
+            bench_via_proxy: false,
+            waterfall_running: false,
+            waterfall_report: None,
+            waterfall_slot: Arc::new(RwLock::new(None)),
+            bench_running: false,
+            bench_report: None,
+            bench_slot: Arc::new(RwLock::new(None)),
+            ws_url_input,
+            ws_send_input,
+            ws_via_proxy: false,
+            ws_handle: None,
+            ws_messages: Arc::new(RwLock::new(Vec::new())),
+            sse_handle: None,
+            sse_events: Arc::new(RwLock::new(Vec::new())),
+            local_srv_port_input,
+            local_srv_dir_input,
+            local_srv_status_input,
+            local_srv_body_input,
+            local_srv_mode_static: false,
+            local_srv_handle: None,
+            local_srv_addr: None,
+            webhook_hits: Arc::new(RwLock::new(Vec::new())),
+            cidr_input,
+            cidr_check_ip_input,
+            cidr_result: None,
+            cidr_contains_result: None,
+            rdap_query_input,
+            rdap_running: false,
+            rdap_result: None,
+            rdap_slot: Arc::new(RwLock::new(None)),
+            lan_hosts: Vec::new(),
+            lan_scanning: false,
+            lan_scan_slot: Arc::new(RwLock::new(None)),
+            wol_mac_input,
+            wol_bcast_input,
             grp_new_kind: PolicyGroupKind::Select,
             grp_name_input,
             grp_members_input,
@@ -1901,6 +2085,56 @@ impl NetPrismApp {
                             info.direct_ip, info.proxy_ip
                         );
                         app.exit_ip_info = Some(info);
+                        changed = true;
+                    }
+                    // 6g. Drain v1.1.0 background task results.
+                    if let Some(rep) = app.unlock_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.unlock_running = false;
+                        let ok_n = rep.results.iter().filter(|r| r.status == netprism_mitm::UnlockStatus::Unlocked).count();
+                        app.push_toast(
+                            ToastLevel::Success,
+                            format!("AI / 流媒体解锁检测完成：{}/{} 项解锁", ok_n, rep.results.len()),
+                        );
+                        app.unlock_report = Some(rep);
+                        changed = true;
+                    }
+                    if let Some(rep) = app.mtr_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.mtr_running = false;
+                        app.push_toast(
+                            ToastLevel::Info,
+                            format!("MTR 检测完成：{} (丢包 {:.0}% · {} 跳)", rep.target, rep.loss_pct, rep.hops.len()),
+                        );
+                        app.mtr_report = Some(rep);
+                        changed = true;
+                    }
+                    if let Some(res) = app.waterfall_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.waterfall_running = false;
+                        app.waterfall_report = Some(res);
+                        app.status_banner = "HTTP 耗时瀑布与安全头审计完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app.bench_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.bench_running = false;
+                        app.bench_report = Some(res);
+                        app.status_banner = "HTTP 并发压测完成".into();
+                        changed = true;
+                    }
+                    if let Some(res) = app.rdap_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.rdap_running = false;
+                        app.rdap_result = Some(res);
+                        app.status_banner = "RDAP / WHOIS 查询完成".into();
+                        changed = true;
+                    }
+                    if let Some(hosts) = app.lan_scan_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.lan_scanning = false;
+                        app.status_banner = format!("局域网发现完成：找到 {} 台活跃设备", hosts.len());
+                        app.lan_hosts = hosts;
+                        changed = true;
+                    }
+                    if app.ws_handle.is_some()
+                        || app.sse_handle.is_some()
+                        || app.local_srv_handle.is_some()
+                    {
                         changed = true;
                     }
                     if let Some(gmap) = app
@@ -2866,6 +3100,11 @@ impl NetPrismApp {
                 self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
                 self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
                 self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_req_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_resp_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_url_regex_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_url_redirect_input.update(cx, |tf, cx| tf.clear(cx));
+                self.rw_map_local_file_input.update(cx, |tf, cx| tf.clear(cx));
                 Some(self.rw_name_input.read(cx).focus_handle(cx))
             }
             ActiveModal::EditRewriteRule(Some(_)) => {
@@ -2883,6 +3122,16 @@ impl NetPrismApp {
                 self.node_sni_input.update(cx, |tf, cx| tf.clear(cx));
                 self.node_ws_path_input.update(cx, |tf, cx| tf.clear(cx));
                 self.node_detour_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_reality_pk_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_reality_sid_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_ws_host_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_grpc_svc_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_alpn_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_obfs_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_obfs_pw_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_wg_addr_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_wg_peer_pk_input.update(cx, |tf, cx| tf.clear(cx));
+                self.node_ssh_key_input.update(cx, |tf, cx| tf.clear(cx));
                 Some(self.node_tag_input.read(cx).focus_handle(cx))
             }
             ActiveModal::EditProxyNode(Some(nid)) => {
@@ -2898,6 +3147,16 @@ impl NetPrismApp {
                     self.node_sni_input.update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
                     self.node_ws_path_input.update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
                     self.node_detour_input.update(cx, |tf, cx| tf.set_value(n.detour.unwrap_or_default(), cx));
+                    self.node_reality_pk_input.update(cx, |tf, cx| tf.set_value(n.reality_public_key.unwrap_or_default(), cx));
+                    self.node_reality_sid_input.update(cx, |tf, cx| tf.set_value(n.reality_short_id.unwrap_or_default(), cx));
+                    self.node_ws_host_input.update(cx, |tf, cx| tf.set_value(n.ws_host.unwrap_or_default(), cx));
+                    self.node_grpc_svc_input.update(cx, |tf, cx| tf.set_value(n.grpc_service_name.unwrap_or_default(), cx));
+                    self.node_alpn_input.update(cx, |tf, cx| tf.set_value(n.alpn.join(", "), cx));
+                    self.node_obfs_input.update(cx, |tf, cx| tf.set_value(n.obfs.unwrap_or_default(), cx));
+                    self.node_obfs_pw_input.update(cx, |tf, cx| tf.set_value(n.obfs_password.unwrap_or_default(), cx));
+                    self.node_wg_addr_input.update(cx, |tf, cx| tf.set_value(n.wg_local_address.unwrap_or_default(), cx));
+                    self.node_wg_peer_pk_input.update(cx, |tf, cx| tf.set_value(n.wg_peer_public_key.unwrap_or_default(), cx));
+                    self.node_ssh_key_input.update(cx, |tf, cx| tf.set_value(n.ssh_private_key.unwrap_or_default(), cx));
                 }
                 Some(self.node_tag_input.read(cx).focus_handle(cx))
             }
@@ -4261,6 +4520,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if let Some(ph) = self.ponte_handle.take() {
             ph.stop();
         }
+        if let Some(wh) = self.ws_handle.take() {
+            wh.stop();
+        }
+        if let Some(sh) = self.sse_handle.take() {
+            sh.stop();
+        }
+        if let Some(lh) = self.local_srv_handle.take() {
+            lh.stop();
+        }
         if self.config.proxy_enabled {
             self.toggle_proxy();
         }
@@ -4949,6 +5217,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn import_subscription_input(&mut self, cx: &mut Context<Self>) {
+        self.sub_filter_include = self.sub_include_input.read(cx).value().trim().to_string();
+        self.sub_filter_exclude = self.sub_exclude_input.read(cx).value().trim().to_string();
         let raw_orig = self.sub_url_input.read(cx).value().to_string();
         let raw = normalize_subscription_input(&raw_orig);
         if raw.is_empty() {
@@ -5002,7 +5272,23 @@ hostname = %APPEND% api.example.com, -*.apple.com
         source_meta: Option<(String, FetchedSubscription)>,
     ) -> bool {
         match parse_subscription_bundle(payload) {
-            Ok(bundle) if !bundle.nodes.is_empty() => {
+            Ok(mut bundle) if !bundle.nodes.is_empty() => {
+                let raw_count = bundle.nodes.len();
+                let inc_opt = (!self.sub_filter_include.trim().is_empty())
+                    .then_some(self.sub_filter_include.as_str());
+                let exc_opt = (!self.sub_filter_exclude.trim().is_empty())
+                    .then_some(self.sub_filter_exclude.as_str());
+                if inc_opt.is_some() || exc_opt.is_some() {
+                    let filtered = apply_subscription_pipeline(bundle.nodes.clone(), inc_opt, exc_opt, None, None);
+                    if !filtered.is_empty() {
+                        bundle.nodes = filtered;
+                    } else {
+                        self.push_toast(
+                            ToastLevel::Warn,
+                            format!("过滤正则过于严格（{} 节点全部被排除），已保留原始节点", raw_count),
+                        );
+                    }
+                }
                 let total_parsed = bundle.nodes.len();
                 let source_id_opt = source_meta.as_ref().map(|(url, _)| {
                     self.config
@@ -5183,6 +5469,10 @@ hostname = %APPEND% api.example.com, -*.apple.com
                             expire_unix: meta.expire_unix.unwrap_or(0),
                             update_interval_hours: meta.update_interval_hours.unwrap_or(0),
                             home_url: meta.home_url,
+                            include_regex: None,
+                            exclude_regex: None,
+                            rename_from: None,
+                            rename_to: None,
                         });
                     }
                 }
@@ -5709,6 +5999,23 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let sni_raw = self.node_sni_input.read(cx).value().trim().to_string();
         let ws_raw = self.node_ws_path_input.read(cx).value().trim().to_string();
         let detour_raw = self.node_detour_input.read(cx).value().trim().to_string();
+        let reality_pk = self.node_reality_pk_input.read(cx).value().trim().to_string();
+        let reality_sid = self.node_reality_sid_input.read(cx).value().trim().to_string();
+        let ws_host = self.node_ws_host_input.read(cx).value().trim().to_string();
+        let grpc_svc = self.node_grpc_svc_input.read(cx).value().trim().to_string();
+        let alpn: Vec<String> = self
+            .node_alpn_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let obfs = self.node_obfs_input.read(cx).value().trim().to_string();
+        let obfs_pw = self.node_obfs_pw_input.read(cx).value().trim().to_string();
+        let wg_addr = self.node_wg_addr_input.read(cx).value().trim().to_string();
+        let wg_peer_pk = self.node_wg_peer_pk_input.read(cx).value().trim().to_string();
+        let ssh_key = self.node_ssh_key_input.read(cx).value().trim().to_string();
         if let Some(eid) = editing_id {
             let mut renamed: Option<String> = None;
             if let Some(existing) = self.config.nodes.iter_mut().find(|n| n.id == eid) {
@@ -5725,9 +6032,21 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 node.udp = self.node_edit_proto.supports_udp();
                 node.skip_cert_verify = self.node_edit_skip_cert;
                 node.detour = (!detour_raw.is_empty()).then_some(detour_raw);
-                if !ws_raw.is_empty() {
+                node.reality_public_key = (!reality_pk.is_empty()).then_some(reality_pk);
+                node.reality_short_id = (!reality_sid.is_empty()).then_some(reality_sid);
+                node.ws_host = (!ws_host.is_empty()).then_some(ws_host);
+                node.grpc_service_name = (!grpc_svc.is_empty()).then_some(grpc_svc);
+                node.alpn = alpn;
+                node.obfs = (!obfs.is_empty()).then_some(obfs);
+                node.obfs_password = (!obfs_pw.is_empty()).then_some(obfs_pw);
+                node.wg_local_address = (!wg_addr.is_empty()).then_some(wg_addr);
+                node.wg_peer_public_key = (!wg_peer_pk.is_empty()).then_some(wg_peer_pk);
+                node.ssh_private_key = (!ssh_key.is_empty()).then_some(ssh_key);
+                if node.grpc_service_name.is_some() {
+                    node.network = Some("grpc".into());
+                } else if !ws_raw.is_empty() {
                     node.ws_path = Some(ws_raw);
-                    if node.network.is_none() {
+                    if node.network.is_none() || node.network.as_deref() == Some("grpc") {
                         node.network = Some("ws".into());
                     }
                 } else if node.network.as_deref() == Some("ws") {
@@ -5758,6 +6077,13 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             }
             self.push_toast(ToastLevel::Success, format!("已更新节点: {}", tag));
         } else {
+            let network = if !grpc_svc.is_empty() {
+                Some("grpc".into())
+            } else if !ws_raw.is_empty() {
+                Some("ws".into())
+            } else {
+                None
+            };
             let node = ProxyNode {
                 id: format!("node-{}", &Uuid::new_v4().to_string()[..8]),
                 tag: tag.clone(),
@@ -5768,21 +6094,25 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 method_or_flow: method,
                 tls: self.node_edit_tls,
                 sni: (!sni_raw.is_empty()).then_some(sni_raw),
-                reality_public_key: None,
-                reality_short_id: None,
+                reality_public_key: (!reality_pk.is_empty()).then_some(reality_pk),
+                reality_short_id: (!reality_sid.is_empty()).then_some(reality_sid),
                 udp: self.node_edit_proto.supports_udp(),
                 latency_ms: None,
                 skip_cert_verify: self.node_edit_skip_cert,
-                network: (!ws_raw.is_empty()).then(|| "ws".into()),
+                network,
                 ws_path: (!ws_raw.is_empty()).then_some(ws_raw),
-                ws_host: None,
-                grpc_service_name: None,
-                alpn: Vec::new(),
-                obfs: None,
-                obfs_password: None,
+                ws_host: (!ws_host.is_empty()).then_some(ws_host),
+                grpc_service_name: (!grpc_svc.is_empty()).then_some(grpc_svc),
+                alpn,
+                obfs: (!obfs.is_empty()).then_some(obfs),
+                obfs_password: (!obfs_pw.is_empty()).then_some(obfs_pw),
                 alter_id: 0,
                 source_id: None,
                 detour: (!detour_raw.is_empty()).then_some(detour_raw),
+                wg_peer_public_key: (!wg_peer_pk.is_empty()).then_some(wg_peer_pk),
+                wg_local_address: (!wg_addr.is_empty()).then_some(wg_addr),
+                wg_mtu: (self.node_edit_proto == ProxyProtocol::WireGuard).then_some(1280),
+                ssh_private_key: (!ssh_key.is_empty()).then_some(ssh_key),
             };
             if let Some(g) = self.config.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
                 if !g.members.contains(&tag) {
@@ -6043,6 +6373,26 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 .update(cx, |tf, cx| tf.set_value(r.del_response_headers.join(", "), cx));
             self.rw_script_input
                 .update(cx, |tf, cx| tf.set_value(r.script.unwrap_or_default(), cx));
+            let req_h = r
+                .add_request_headers
+                .iter()
+                .map(|(k, v)| format!("{}: {}", k, v))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let resp_h = r
+                .add_response_headers
+                .iter()
+                .map(|(k, v)| format!("{}: {}", k, v))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.rw_req_hdr_input.update(cx, |tf, cx| tf.set_value(req_h, cx));
+            self.rw_resp_hdr_input.update(cx, |tf, cx| tf.set_value(resp_h, cx));
+            self.rw_url_regex_input
+                .update(cx, |tf, cx| tf.set_value(r.url_regex.unwrap_or_default(), cx));
+            self.rw_url_redirect_input
+                .update(cx, |tf, cx| tf.set_value(r.url_redirect.unwrap_or_default(), cx));
+            self.rw_map_local_file_input
+                .update(cx, |tf, cx| tf.set_value(r.map_local_file.unwrap_or_default(), cx));
             self.open_modal(ActiveModal::EditRewriteRule(Some(rule_id.to_string())), window, cx);
         }
     }
@@ -6093,14 +6443,23 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .filter(|s| !s.is_empty())
             .collect();
         let script = self.rw_script_input.read(cx).value().trim().to_string();
+        let req_hdrs = parse_kv_pairs(&self.rw_req_hdr_input.read(cx).value());
+        let resp_hdrs = parse_kv_pairs(&self.rw_resp_hdr_input.read(cx).value());
+        let url_regex = self.rw_url_regex_input.read(cx).value().trim().to_string();
+        let url_redirect = self.rw_url_redirect_input.read(cx).value().trim().to_string();
+        let map_local_file = self.rw_map_local_file_input.read(cx).value().trim().to_string();
 
         if name.is_empty()
             && path.is_empty()
             && host.is_empty()
             && script.is_empty()
             && del_hdrs.is_empty()
+            && req_hdrs.is_empty()
+            && resp_hdrs.is_empty()
+            && url_regex.is_empty()
+            && map_local_file.is_empty()
         {
-            self.status_banner = "请至少填写规则名称、匹配条件、删除头或脚本".into();
+            self.status_banner = "请至少填写规则名称、匹配条件、Header、URL 正则、本地文件或脚本".into();
             return false;
         }
 
@@ -6110,7 +6469,8 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             name
         };
 
-        let is_map_local = !body.is_empty();
+        let has_body = !body.is_empty();
+        let is_map_local = has_body || !map_local_file.is_empty();
         let is_map_remote = !map_remote.is_empty();
         let is_body_replace = !rep_from.is_empty();
         let has_script = !script.is_empty();
@@ -6121,18 +6481,24 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 updated.name = rule_name.clone();
                 updated.host_contains = host;
                 updated.path_contains = path;
+                updated.add_request_headers = req_hdrs;
+                updated.add_response_headers = resp_hdrs;
                 updated.del_response_headers = del_hdrs;
                 updated.map_local_status = is_map_local.then(|| updated.map_local_status.unwrap_or(200));
-                updated.map_local_body = is_map_local.then_some(body);
-                updated.map_local_content_type = is_map_local.then(|| {
+                updated.map_local_body = has_body.then_some(body);
+                updated.map_local_content_type = has_body.then(|| {
                     updated
                         .map_local_content_type
                         .unwrap_or_else(|| "application/json".into())
                 });
+                updated.map_local_file = (!map_local_file.is_empty()).then_some(map_local_file);
                 updated.map_remote_url = is_map_remote.then_some(map_remote);
                 updated.body_replace_from = is_body_replace.then_some(rep_from);
                 updated.body_replace_to = is_body_replace.then_some(rep_to);
                 updated.script = has_script.then_some(script);
+                updated.url_regex = (!url_regex.is_empty()).then_some(url_regex);
+                updated.url_redirect = (!url_redirect.is_empty()).then_some(url_redirect.clone());
+                updated.url_redirect_status = (!url_redirect.is_empty()).then(|| updated.url_redirect_status.unwrap_or(302));
                 *existing = updated;
             }
             self.status_banner = format!("已更新改包规则: {}", rule_name);
@@ -6143,34 +6509,22 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 enabled: true,
                 host_contains: host,
                 path_contains: path,
-                add_request_headers: if is_map_local
-                    || is_map_remote
-                    || is_body_replace
-                    || has_script
-                    || !del_hdrs.is_empty()
-                {
-                    Vec::new()
-                } else {
-                    vec![("X-NetPrism-Rewrite".into(), "1".into())]
-                },
+                add_request_headers: req_hdrs,
                 del_request_headers: Vec::new(),
-                add_response_headers: if del_hdrs.is_empty() {
-                    vec![("X-Intercepted-By".into(), "NetPrism".into())]
-                } else {
-                    Vec::new()
-                },
+                add_response_headers: resp_hdrs,
                 del_response_headers: del_hdrs,
                 map_local_status: is_map_local.then_some(200),
-                map_local_body: is_map_local.then_some(body),
-                map_local_content_type: is_map_local.then_some("application/json".into()),
+                map_local_body: has_body.then_some(body),
+                map_local_content_type: has_body.then_some("application/json".into()),
+                map_local_file: (!map_local_file.is_empty()).then_some(map_local_file),
                 map_remote_url: is_map_remote.then_some(map_remote),
                 body_replace_from: is_body_replace.then_some(rep_from),
                 body_replace_to: is_body_replace.then_some(rep_to),
                 script: has_script.then_some(script),
                 script_url: None,
-                url_regex: None,
-                url_redirect: None,
-                url_redirect_status: None,
+                url_regex: (!url_regex.is_empty()).then_some(url_regex),
+                url_redirect: (!url_redirect.is_empty()).then_some(url_redirect.clone()),
+                url_redirect_status: (!url_redirect.is_empty()).then_some(302),
                 reject: false,
             };
             self.config.rewrite_rules.insert(0, new_rule);
@@ -6186,6 +6540,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_req_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_resp_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_url_regex_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_url_redirect_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_map_local_file_input.update(cx, |tf, cx| tf.clear(cx));
         self.recompile();
         true
     }
@@ -6486,6 +6845,481 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         self.status_banner = "CA 证书信任命令已复制到剪贴板".into();
     }
+
+    // ---- v1.1.0 Phase 1/2/3 Action Methods ----
+
+    pub fn run_unlock_probe(&mut self) {
+        if self.unlock_running {
+            return;
+        }
+        self.unlock_running = true;
+        let proxy_addr = self
+            .config
+            .proxy_enabled
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        let slot = Arc::clone(&self.unlock_slot);
+        self.status_banner = if proxy_addr.is_some() {
+            "正在经当前代理并发检测 AI 与流媒体解锁...".into()
+        } else {
+            "正在直连并发检测 AI 与流媒体解锁...".into()
+        };
+        self.tokio_rt.spawn(async move {
+            let report = probe_service_unlocks(proxy_addr).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(report);
+            }
+        });
+    }
+
+    pub fn quick_add_process_rule(&mut self, process_name: &str, target: &str) {
+        let proc_clean = process_name.trim();
+        if proc_clean.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.config.app_rules.iter_mut().find(|r| {
+            matches!(&r.matcher, AppMatcher::ProcessName(p) if p.eq_ignore_ascii_case(proc_clean))
+        }) {
+            existing.enabled = true;
+            existing.target_outbound = target.to_string();
+        } else {
+            self.config.app_rules.insert(
+                0,
+                AppRule {
+                    id: Uuid::new_v4().to_string(),
+                    display_name: proc_clean.to_string(),
+                    matcher: AppMatcher::ProcessName(proc_clean.to_string()),
+                    extra_matchers: Vec::new(),
+                    target_outbound: target.to_string(),
+                    mitm_enabled: false,
+                    enabled: true,
+                },
+            );
+        }
+        self.context_menu = None;
+        self.push_toast(
+            ToastLevel::Success,
+            format!("已设置进程规则: {} → {}", proc_clean, target),
+        );
+        self.recompile();
+    }
+
+    pub fn import_captures_har(&mut self) {
+        let Some(path) = pick_text_file_native("选择 HAR (.har / .json) 抓包文件导入") else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            self.push_toast(ToastLevel::Error, format!("无法读取文件: {}", path));
+            return;
+        };
+        match import_har(&raw) {
+            Ok(list) if !list.is_empty() => {
+                let mut first_id = None;
+                let count = list.len();
+                if let Ok(mut st) = self.capture_store.write() {
+                    for ex in list {
+                        let stored = st.push_existing(ex);
+                        if first_id.is_none() {
+                            first_id = Some(stored.id);
+                        }
+                    }
+                }
+                if first_id.is_some() {
+                    self.selected_capture_id = first_id;
+                    self.active_tab = ActiveTab::Capture;
+                    self.capture_sub_tab = CaptureSubTab::Flows;
+                }
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("已导入 {} 条 HAR 会话记录", count),
+                );
+            }
+            Ok(_) => self.push_toast(ToastLevel::Warn, "HAR 文件中没有有效记录"),
+            Err(e) => self.push_toast(ToastLevel::Error, format!("HAR 导入失败: {}", e)),
+        }
+    }
+
+    pub fn set_diff_base_capture(&mut self, ex: CapturedExchange) {
+        let label = format!("{} {}", ex.method, ex.path);
+        self.diff_base_capture = Some(ex);
+        self.context_menu = None;
+        self.push_toast(ToastLevel::Info, format!("已设为 Diff 基准 (A): {}", label));
+    }
+
+    pub fn compare_capture_with_base(&mut self, ex: &CapturedExchange, cx: &mut Context<Self>) {
+        let Some(base) = self.diff_base_capture.clone() else {
+            self.push_toast(ToastLevel::Warn, "请先右键一条记录「设为 Diff 基准 (A)」");
+            return;
+        };
+        let fmt_ex = |e: &CapturedExchange| -> String {
+            let hdrs = e
+                .resp_headers
+                .iter()
+                .map(|(k, v)| format!("{}: {}", k, v))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "{} {}://{}{}\nHTTP {} ({} ms)\n{}\n\n{}",
+                e.method, e.scheme, e.host, e.path, e.status, e.duration_ms, hdrs, e.resp_body_preview
+            )
+        };
+        let left = fmt_ex(&base);
+        let right = fmt_ex(ex);
+        self.diff_left_input
+            .update(cx, |tf, cx| tf.set_value(left.clone(), cx));
+        self.diff_right_input
+            .update(cx, |tf, cx| tf.set_value(right.clone(), cx));
+        self.diff_lines = compute_line_diff(&left, &right);
+        self.context_menu = None;
+        self.active_tab = ActiveTab::Toolkit;
+        self.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
+        self.push_toast(ToastLevel::Success, "已生成两条抓包记录的 Header + Body 对比");
+    }
+
+    pub fn pick_map_local_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = pick_text_file_native("选择 Map Local 本地响应文件") {
+            self.rw_map_local_file_input
+                .update(cx, |tf, cx| tf.set_value(p, cx));
+        }
+    }
+
+    pub fn run_mtr_probe(&mut self, cx: &Context<Self>) {
+        if self.mtr_running {
+            return;
+        }
+        let target = self.mtr_target_input.read(cx).value().trim().to_string();
+        if target.is_empty() {
+            self.push_toast(ToastLevel::Warn, "请输入目标域名或 IP");
+            return;
+        }
+        let port = self
+            .mtr_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(443)
+            .max(1);
+        let proxy_addr = self
+            .mtr_via_proxy
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        self.mtr_running = true;
+        self.status_banner = format!("正在执行 MTR 路径与抖动探测: {}:{} ...", target, port);
+        let slot = Arc::clone(&self.mtr_slot);
+        self.tokio_rt.spawn(async move {
+            let rep = run_mtr_and_ping(&target, port, 6, proxy_addr).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(rep);
+            }
+        });
+    }
+
+    pub fn run_http_waterfall_probe(&mut self, cx: &Context<Self>) {
+        if self.waterfall_running {
+            return;
+        }
+        let url = self.bench_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.push_toast(ToastLevel::Warn, "请输入完整 HTTP/HTTPS URL");
+            return;
+        }
+        let proxy_addr = self
+            .bench_via_proxy
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        self.waterfall_running = true;
+        self.status_banner = format!("正在分析 HTTP 耗时瀑布与安全头: {}", url);
+        let slot = Arc::clone(&self.waterfall_slot);
+        self.tokio_rt.spawn(async move {
+            let res = inspect_http_waterfall(&url, proxy_addr)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn run_http_bench_probe(&mut self, cx: &Context<Self>) {
+        if self.bench_running {
+            return;
+        }
+        let url = self.bench_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.push_toast(ToastLevel::Warn, "请输入压测 URL");
+            return;
+        }
+        let conc = self
+            .bench_conc_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(8);
+        let total = self
+            .bench_total_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(40);
+        let proxy_addr = self
+            .bench_via_proxy
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        self.bench_running = true;
+        self.status_banner = format!("正在压测 {} (并发 {} / 总计 {})...", url, conc, total);
+        let slot = Arc::clone(&self.bench_slot);
+        self.tokio_rt.spawn(async move {
+            let res = run_http_benchmark(&url, "GET", conc, total, proxy_addr)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn toggle_ws_client(&mut self, cx: &Context<Self>) {
+        if let Some(h) = self.ws_handle.take() {
+            h.stop();
+            self.status_banner = "WebSocket 调试连接已断开".into();
+            return;
+        }
+        let url = self.ws_url_input.read(cx).value().trim().to_string();
+        let proxy_addr = self
+            .ws_via_proxy
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        let msgs = Arc::clone(&self.ws_messages);
+        if let Ok(mut g) = msgs.write() {
+            g.clear();
+        }
+        match self.tokio_rt.block_on(connect_ws_client(&url, proxy_addr, msgs)) {
+            Ok(h) => {
+                self.ws_handle = Some(h);
+                self.push_toast(ToastLevel::Success, format!("已连接 WebSocket: {}", url));
+            }
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, format!("WS 连接失败: {}", e));
+            }
+        }
+    }
+
+    pub fn send_ws_text_now(&mut self, cx: &Context<Self>) {
+        let Some(ref h) = self.ws_handle else {
+            self.push_toast(ToastLevel::Warn, "请先建立 WebSocket 连接");
+            return;
+        };
+        let payload = self.ws_send_input.read(cx).value().to_string();
+        if !payload.is_empty() && !h.send_text(payload) {
+            self.push_toast(ToastLevel::Error, "发送失败：连接已关闭");
+        }
+    }
+
+    pub fn send_ws_ping_now(&mut self) {
+        if let Some(ref h) = self.ws_handle {
+            let _ = h.send_ping();
+        }
+    }
+
+    pub fn toggle_sse_client(&mut self, cx: &Context<Self>) {
+        if let Some(h) = self.sse_handle.take() {
+            h.stop();
+            self.status_banner = "SSE 监听已停止".into();
+            return;
+        }
+        let url = self.ws_url_input.read(cx).value().trim().to_string();
+        let proxy_addr = self
+            .ws_via_proxy
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        let events = Arc::clone(&self.sse_events);
+        if let Ok(mut g) = events.write() {
+            g.clear();
+        }
+        match self.tokio_rt.block_on(connect_sse_client(&url, proxy_addr, events)) {
+            Ok(h) => {
+                self.sse_handle = Some(h);
+                self.push_toast(ToastLevel::Success, format!("已开始监听 SSE: {}", url));
+            }
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, format!("SSE 连接失败: {}", e));
+            }
+        }
+    }
+
+    pub fn pick_local_srv_dir(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = pick_directory_native("选择要通过局域网共享的本地目录") {
+            self.local_srv_dir_input
+                .update(cx, |tf, cx| tf.set_value(dir, cx));
+        }
+    }
+
+    pub fn toggle_local_server(&mut self, cx: &Context<Self>) {
+        if let Some(h) = self.local_srv_handle.take() {
+            h.stop();
+            self.local_srv_addr = None;
+            self.status_banner = "本地 Webhook / 文件服务已停止".into();
+            return;
+        }
+        let port = self
+            .local_srv_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(18999);
+        let bind_host = if self.config.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let Ok(bind_addr) = format!("{}:{}", bind_host, port).parse::<SocketAddr>() else {
+            self.push_toast(ToastLevel::Error, "监听端口无效");
+            return;
+        };
+        let mode = if self.local_srv_mode_static {
+            let dir = self.local_srv_dir_input.read(cx).value().trim().to_string();
+            if dir.is_empty() {
+                self.push_toast(ToastLevel::Warn, "请先选择要共享的本地目录");
+                return;
+            }
+            LocalServerMode::StaticDir {
+                root: PathBuf::from(dir),
+            }
+        } else {
+            let status = self
+                .local_srv_status_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(200);
+            let response_body = self.local_srv_body_input.read(cx).value().to_string();
+            LocalServerMode::Webhook {
+                status,
+                response_body,
+            }
+        };
+        let hits = Arc::clone(&self.webhook_hits);
+        match self.tokio_rt.block_on(start_local_http_server(bind_addr, mode, hits)) {
+            Ok(h) => {
+                let addr = format!(
+                    "http://{}:{}",
+                    if self.config.allow_lan {
+                        self.lan_ip.as_deref().unwrap_or("127.0.0.1")
+                    } else {
+                        "127.0.0.1"
+                    },
+                    h.local_addr().port()
+                );
+                self.local_srv_addr = Some(addr.clone());
+                self.local_srv_handle = Some(h);
+                self.push_toast(ToastLevel::Success, format!("本地服务已启动: {}", addr));
+            }
+            Err(e) => self.push_toast(ToastLevel::Error, format!("启动失败: {}", e)),
+        }
+    }
+
+    pub fn send_webhook_hit_to_repeater(&mut self, hit: &WebhookHit, cx: &mut Context<Self>) {
+        let base = self.local_srv_addr.clone().unwrap_or_else(|| "http://127.0.0.1:18999".into());
+        self.rep_method = hit.method.clone();
+        self.rep_url_input
+            .update(cx, |tf, cx| tf.set_value(format!("{}{}", base, hit.path), cx));
+        let hdrs = hit
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
+            .map(|(k, v)| format!("{}: {}", k, v))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.rep_headers_input.update(cx, |tf, cx| tf.set_value(hdrs, cx));
+        self.rep_body_input
+            .update(cx, |tf, cx| tf.set_value(hit.body.clone(), cx));
+        self.active_tab = ActiveTab::Capture;
+        self.capture_sub_tab = CaptureSubTab::Repeater;
+    }
+
+    pub fn run_cidr_calc(&mut self, cx: &Context<Self>) {
+        let cidr = self.cidr_input.read(cx).value().trim().to_string();
+        let ip = self.cidr_check_ip_input.read(cx).value().trim().to_string();
+        self.cidr_result = Some(calculate_cidr(&cidr).map_err(|e| e.to_string()));
+        self.cidr_contains_result = if ip.is_empty() {
+            None
+        } else {
+            Some(match check_ip_in_cidr(&ip, &cidr) {
+                Ok(true) => format!("✓ {} 属于 {}", ip, cidr),
+                Ok(false) => format!("✗ {} 不在 {} 内", ip, cidr),
+                Err(e) => format!("检测错误: {}", e),
+            })
+        };
+    }
+
+    pub fn run_rdap_lookup(&mut self, cx: &Context<Self>) {
+        if self.rdap_running {
+            return;
+        }
+        let query = self.rdap_query_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let proxy_addr = self
+            .config
+            .proxy_enabled
+            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
+            .flatten();
+        self.rdap_running = true;
+        let slot = Arc::clone(&self.rdap_slot);
+        self.status_banner = format!("正在查询 RDAP / WHOIS: {} ...", query);
+        self.tokio_rt.spawn(async move {
+            let res = lookup_rdap(&query, proxy_addr)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn run_lan_discovery(&mut self) {
+        if self.lan_scanning {
+            return;
+        }
+        self.lan_scanning = true;
+        self.status_banner = "正在扫描局域网活跃设备与常用端口...".into();
+        let slot = Arc::clone(&self.lan_scan_slot);
+        self.tokio_rt.spawn(async move {
+            let hosts = discover_lan_hosts().await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(hosts);
+            }
+        });
+    }
+
+    pub fn send_wol_now(&mut self, cx: &Context<Self>) {
+        let mac = self.wol_mac_input.read(cx).value().trim().to_string();
+        let bcast = self.wol_bcast_input.read(cx).value().trim().to_string();
+        match send_wake_on_lan(&mac, &bcast, 9) {
+            Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+            Err(e) => self.push_toast(ToastLevel::Error, format!("唤醒失败: {}", e)),
+        }
+    }
+}
+
+fn parse_kv_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split([';', '\n'])
+        .filter_map(|seg| {
+            let (k, v) = seg.split_once(':')?;
+            let kt = k.trim();
+            if kt.is_empty() {
+                None
+            } else {
+                Some((kt.to_string(), v.trim().to_string()))
+            }
+        })
+        .collect()
 }
 
 impl Drop for NetPrismApp {
@@ -6498,6 +7332,15 @@ impl Drop for NetPrismApp {
         }
         if let Some(ph) = self.ponte_handle.take() {
             ph.stop();
+        }
+        if let Some(wh) = self.ws_handle.take() {
+            wh.stop();
+        }
+        if let Some(sh) = self.sse_handle.take() {
+            sh.stop();
+        }
+        if let Some(lh) = self.local_srv_handle.take() {
+            lh.stop();
         }
         for fwd in self.port_forward_mgr.list() {
             self.port_forward_mgr.stop_forward(&fwd.id);

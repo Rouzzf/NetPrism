@@ -9,3 +9,4 @@ pub mod nodes;
 pub mod overview;
 pub mod rules;
 pub mod toolkit;
+pub mod toolkit_ext;

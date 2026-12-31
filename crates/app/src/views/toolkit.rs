@@ -34,6 +34,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .border_color(theme::border_hairline())
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap_1()
                         .child(seg_tab(
                             "tk-radar",
@@ -82,10 +83,64 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
                                 cx.notify();
                             }),
+                        ))
+                        .child(seg_tab(
+                            "tk-mtr",
+                            "MTR 与抖动",
+                            sub == ToolkitSubTab::MtrPing,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::MtrPing;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-bench",
+                            "瀑布与压测",
+                            sub == ToolkitSubTab::HttpBench,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::HttpBench;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-wssse",
+                            "WS / SSE",
+                            sub == ToolkitSubTab::WsSse,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::WsSse;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-localsrv",
+                            "Webhook 与文件服",
+                            sub == ToolkitSubTab::LocalSrv,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::LocalSrv;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-cidrrdap",
+                            "CIDR 与 RDAP",
+                            sub == ToolkitSubTab::CidrRdap,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::CidrRdap;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_tab(
+                            "tk-lanwol",
+                            "局域网与唤醒",
+                            sub == ToolkitSubTab::LanWol,
+                            cx.listener(|this, _, _, cx| {
+                                this.toolkit_sub_tab = ToolkitSubTab::LanWol;
+                                cx.notify();
+                            }),
                         )),
                 )
                 .child(pill_badge(
-                    "极客网络瑞士军刀 · Native Rust",
+                    "极客网络瑞士军刀 · 11 大原生工具",
                     theme::sys_blue(),
                     theme::tint_blue(),
                 )),
@@ -96,6 +151,12 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
             ToolkitSubTab::ScanPath => render_scan_path_pane(app, cx).into_any_element(),
             ToolkitSubTab::SocketFwd => render_socket_fwd_pane(app, cx).into_any_element(),
             ToolkitSubTab::DecoderDiff => render_decoder_diff_pane(app, cx).into_any_element(),
+            ToolkitSubTab::MtrPing => crate::views::toolkit_ext::render_mtr_ping_pane(app, cx).into_any_element(),
+            ToolkitSubTab::HttpBench => crate::views::toolkit_ext::render_http_bench_pane(app, cx).into_any_element(),
+            ToolkitSubTab::WsSse => crate::views::toolkit_ext::render_ws_sse_pane(app, cx).into_any_element(),
+            ToolkitSubTab::LocalSrv => crate::views::toolkit_ext::render_local_srv_pane(app, cx).into_any_element(),
+            ToolkitSubTab::CidrRdap => crate::views::toolkit_ext::render_cidr_rdap_pane(app, cx).into_any_element(),
+            ToolkitSubTab::LanWol => crate::views::toolkit_ext::render_lan_wol_pane(app, cx).into_any_element(),
         })
 }
 

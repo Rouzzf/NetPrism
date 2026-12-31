@@ -14,6 +14,6 @@ pub use model::{
 pub use sgmodule::parse_sgmodule;
 pub use singbox::SingBoxCompiler;
 pub use subscription::{
-    ParsedSubscription, export_surge_conf, format_node_uri, normalize_subscription_input,
-    parse_subscription, parse_subscription_bundle,
+    ParsedSubscription, apply_subscription_pipeline, export_surge_conf, format_node_uri,
+    normalize_subscription_input, parse_subscription, parse_subscription_bundle,
 };

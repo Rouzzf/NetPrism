@@ -419,6 +419,8 @@ pub fn protocol_badge_colors(proto: ProxyProtocol) -> (Rgba, Rgba) {
         ProxyProtocol::Direct => (sys_green(), tint_green()),
         ProxyProtocol::Block => (sys_red(), tint_red()),
         ProxyProtocol::Socks5 | ProxyProtocol::Http => (text_secondary(), bg_pill()),
+        ProxyProtocol::WireGuard => (sys_green(), tint_green()),
+        ProxyProtocol::Ssh => (sys_amber(), tint_amber()),
     }
 }
 

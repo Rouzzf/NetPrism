@@ -205,6 +205,16 @@ impl CaptureStore {
         item
     }
 
+    /// Inserts an imported exchange (e.g. from HAR) assigning a fresh sequential id.
+    pub fn push_existing(&mut self, mut item: CapturedExchange) -> CapturedExchange {
+        let id = self.next_id;
+        self.next_id += 1;
+        item.id = id;
+        self.evict_if_full();
+        self.entries.push_back(item.clone());
+        item
+    }
+
     /// Inserts or updates a live non-HTTP flow mirrored from `sing-box` Clash API `/connections`.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_external_flow(

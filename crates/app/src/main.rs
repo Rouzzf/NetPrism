@@ -252,6 +252,22 @@ impl Render for NetPrismApp {
                 } else if cmd && key == "\\" {
                     this.toggle_sidebar_collapsed();
                     cx.notify();
+                } else if !cmd
+                    && !this.show_command_palette
+                    && this.active_modal.is_none()
+                    && this.active_tab == ActiveTab::Capture
+                    && key == "down"
+                {
+                    this.step_capture_selection(1);
+                    cx.notify();
+                } else if !cmd
+                    && !this.show_command_palette
+                    && this.active_modal.is_none()
+                    && this.active_tab == ActiveTab::Capture
+                    && key == "up"
+                {
+                    this.step_capture_selection(-1);
+                    cx.notify();
                 } else if cmd && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
                     this.active_tab = match key {
                         "1" => ActiveTab::Overview,
@@ -851,7 +867,7 @@ fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         root = root.child(render_command_palette_modal(app, cx));
     }
     if let Some(menu) = &app.context_menu {
-        root = root.child(render_context_menu(menu, cx));
+        root = root.child(render_context_menu(menu, app.diff_base_capture.is_some(), cx));
     }
     root
 }
@@ -1474,7 +1490,39 @@ fn render_modal_sheet(
                             .child(div().flex_1().child(app.rw_path_input.clone())),
                     )
                     .child(app.rw_body_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.rw_map_local_file_input.clone()))
+                            .child(button_subtle(
+                                "rw-pick-local-file",
+                                "选文件",
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_map_local_file(cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
                     .child(app.rw_map_remote_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.rw_req_hdr_input.clone()))
+                            .child(div().flex_1().child(app.rw_resp_hdr_input.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.rw_url_regex_input.clone()))
+                            .child(div().flex_1().child(app.rw_url_redirect_input.clone())),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1509,6 +1557,8 @@ fn render_modal_sheet(
                 ProxyProtocol::Tuic,
                 ProxyProtocol::Socks5,
                 ProxyProtocol::Http,
+                ProxyProtocol::WireGuard,
+                ProxyProtocol::Ssh,
             ];
             (
                 if is_edit { "编辑代理节点" } else { "手动添加代理节点" },
@@ -1574,6 +1624,58 @@ fn render_modal_sheet(
                             .child(div().flex_1().child(app.node_ws_path_input.clone())),
                     )
                     .child(app.node_detour_input.clone())
+                    .children((cur_proto == ProxyProtocol::WireGuard).then(|| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().flex_1().child(app.node_wg_addr_input.clone()))
+                            .child(div().flex_1().child(app.node_wg_peer_pk_input.clone()))
+                    }))
+                    .children((cur_proto == ProxyProtocol::Ssh).then(|| {
+                        app.node_ssh_key_input.clone()
+                    }))
+                    .children(
+                        matches!(
+                            cur_proto,
+                            ProxyProtocol::Vless
+                                | ProxyProtocol::Vmess
+                                | ProxyProtocol::Trojan
+                                | ProxyProtocol::Hysteria2
+                                | ProxyProtocol::Tuic
+                        )
+                        .then(|| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(div().flex_1().child(app.node_reality_pk_input.clone()))
+                                        .child(div().flex_1().child(app.node_reality_sid_input.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(div().flex_1().child(app.node_ws_host_input.clone()))
+                                        .child(div().flex_1().child(app.node_grpc_svc_input.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(div().flex_1().child(app.node_alpn_input.clone()))
+                                        .child(div().flex_1().child(app.node_obfs_input.clone()))
+                                        .child(div().flex_1().child(app.node_obfs_pw_input.clone())),
+                                )
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2192,6 +2294,7 @@ fn render_policy_picker_modal(
 
 fn render_context_menu(
     menu: &ContextMenuState,
+    has_diff_base: bool,
     cx: &mut Context<NetPrismApp>,
 ) -> impl IntoElement {
     let left = px(f32::from(menu.position.x).clamp(12.0, 1020.0));
@@ -2209,9 +2312,11 @@ fn render_context_menu(
                 let ex_rw = ex.clone();
                 let ex_fetch = ex.clone();
                 let ex_py = ex.clone();
+                let ex_diff_a = ex.clone();
+                let ex_diff_b = ex.clone();
                 let url = format!("{}://{}{}", ex.scheme, ex.host, ex.path);
                 let curl = netprism_mitm::format_curl(ex);
-                vec![
+                let mut flow_items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> = vec![
                     (
                         "cm-to-rep",
                         "送入 Repeater 改包重发".into(),
@@ -2220,6 +2325,24 @@ fn render_context_menu(
                             app.send_capture_to_repeater(&ex_rep, cx);
                         }),
                     ),
+                    (
+                        "cm-diff-a",
+                        "设为 Diff 基准 (A)".into(),
+                        Box::new(move |app, _| {
+                            app.set_diff_base_capture(ex_diff_a.clone());
+                        }),
+                    ),
+                ];
+                if has_diff_base {
+                    flow_items.push((
+                        "cm-diff-b",
+                        "与基准对比 Diff (B)".into(),
+                        Box::new(move |app, cx| {
+                            app.compare_capture_with_base(&ex_diff_b, cx);
+                        }),
+                    ));
+                }
+                flow_items.extend::<Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)>>(vec![
                     (
                         "cm-copy-fetch",
                         "复制 JS Fetch 代码".into(),
@@ -2289,7 +2412,8 @@ fn render_context_menu(
                         "复制 cURL 命令".into(),
                         Box::new(move |app, cx| app.copy_text(curl.clone(), "cURL", cx)),
                     ),
-                ]
+                ]);
+                flow_items
             }
             ContextMenuTarget::PacketRecord(pkt) => {
                 let pid = pkt.id;
@@ -2382,8 +2506,9 @@ fn render_context_menu(
                 let host = conn.host.clone();
                 let host_d = conn.host.clone();
                 let host_b = conn.host.clone();
+                let proc_name = conn.process.clone();
                 let cid = conn.id.clone();
-                vec![
+                let mut conn_items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> = vec![
                     (
                         "cm-c-proxy",
                         format!("域名 {} → Proxy", host),
@@ -2399,12 +2524,33 @@ fn render_context_menu(
                         format!("域名 {} → BLOCK", host_b),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host_b, "BLOCK")),
                     ),
-                    (
-                        "cm-c-kill",
-                        "立即断开此连接".into(),
-                        Box::new(move |app, _| app.kill_connection(&cid)),
-                    ),
-                ]
+                ];
+                if !proc_name.is_empty() {
+                    let pp = proc_name.clone();
+                    let pd = proc_name.clone();
+                    let pb = proc_name.clone();
+                    conn_items.push((
+                        "cm-cp-proxy",
+                        format!("进程 {} → Proxy", proc_name),
+                        Box::new(move |app, _| app.quick_add_process_rule(&pp, "Proxy")),
+                    ));
+                    conn_items.push((
+                        "cm-cp-direct",
+                        format!("进程 {} → DIRECT", proc_name),
+                        Box::new(move |app, _| app.quick_add_process_rule(&pd, "DIRECT")),
+                    ));
+                    conn_items.push((
+                        "cm-cp-block",
+                        format!("进程 {} → BLOCK", proc_name),
+                        Box::new(move |app, _| app.quick_add_process_rule(&pb, "BLOCK")),
+                    ));
+                }
+                conn_items.push((
+                    "cm-c-kill",
+                    "立即断开此连接".into(),
+                    Box::new(move |app, _| app.kill_connection(&cid)),
+                ));
+                conn_items
             }
         };
 
