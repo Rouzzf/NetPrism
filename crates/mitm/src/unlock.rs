@@ -255,10 +255,11 @@ async fn send_get_and_read<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let raw = String::from_utf8_lossy(&buf);
-    let (head, body) = raw
+    let (head, raw_body) = raw
         .split_once("\r\n\r\n")
         .or_else(|| raw.split_once("\n\n"))
         .unwrap_or((raw.as_ref(), ""));
+    let body = crate::net_tools::decode_chunked_body_if_needed(head, raw_body);
     let status = head
         .lines()
         .next()
@@ -272,7 +273,7 @@ async fn send_get_and_read<S: AsyncRead + AsyncWrite + Unpin>(
             k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
         })
         .unwrap_or_default();
-    Ok((status, location, body.to_string()))
+    Ok((status, location, body))
 }
 
 pub async fn probe_service_unlocks(proxy_addr: Option<SocketAddr>) -> UnlockReport {

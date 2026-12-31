@@ -60,6 +60,26 @@ pub fn render_mtr_ping_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                             }),
                         )),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(theme::text_tertiary()).child("快捷目标:"))
+                        .children(["1.1.1.1", "8.8.8.8", "github.com"].into_iter().map(|t| {
+                            button_subtle(
+                                SharedString::from(format!("mtr-p-{}", t)),
+                                t,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.mtr_target_input
+                                        .update(cx, |tf, cx| tf.set_value(t, cx));
+                                    cx.notify();
+                                }),
+                            )
+                        })),
+                )
                 .children(report.into_iter().map(|rep| {
                     let avg_s = rep.avg_ms.map(|v| format!("{:.1} ms", v)).unwrap_or_else(|| "-".into());
                     let min_s = rep.min_ms.map(|v| format!("{:.1} ms", v)).unwrap_or_else(|| "-".into());
@@ -370,7 +390,13 @@ pub fn render_ws_sse_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         )
                         .child(button_primary(
                             "btn-ws-toggle",
-                            if ws_on { "断开 WS" } else { "连接 WS" },
+                            if ws_on {
+                                "断开 WS"
+                            } else if app.ws_connecting {
+                                "连接中..."
+                            } else {
+                                "连接 WS"
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_ws_client(cx);
                                 cx.notify();
@@ -378,9 +404,28 @@ pub fn render_ws_sse_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         ))
                         .child(button_subtle(
                             "btn-sse-toggle",
-                            if sse_on { "停止 SSE" } else { "监听 SSE" },
+                            if sse_on {
+                                "停止 SSE"
+                            } else if app.sse_connecting {
+                                "连接中..."
+                            } else {
+                                "监听 SSE"
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_sse_client(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-ws-clear",
+                            "清空日志",
+                            cx.listener(|this, _, _, cx| {
+                                if let Ok(mut g) = this.ws_messages.write() {
+                                    g.clear();
+                                }
+                                if let Ok(mut g) = this.sse_events.write() {
+                                    g.clear();
+                                }
                                 cx.notify();
                             }),
                         )),
@@ -499,8 +544,32 @@ pub fn render_local_srv_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -
                             }),
                         ))
                         .children(app.local_srv_addr.clone().map(|url| {
-                            pill_badge(url, theme::sys_green(), theme::tint_green())
-                        })),
+                            let url_cp = url.clone();
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(pill_badge(url, theme::sys_green(), theme::tint_green()))
+                                .child(button_subtle(
+                                    "btn-ls-copy",
+                                    "复制地址",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_text(url_cp.clone(), "本地服务地址", cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                        }))
+                        .child(button_subtle(
+                            "btn-ls-clear",
+                            "清空记录",
+                            cx.listener(|this, _, _, cx| {
+                                if let Ok(mut g) = this.webhook_hits.write() {
+                                    g.clear();
+                                }
+                                cx.notify();
+                            }),
+                        )),
                 )
                 .child(if is_static {
                     div()
@@ -617,6 +686,26 @@ pub fn render_cidr_rdap_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -
                                 cx.notify();
                             }),
                         )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(theme::text_tertiary()).child("常用网段:"))
+                        .children(["10.0.0.0/8", "192.168.1.0/24", "198.18.0.0/15", "2001:db8::/32"].into_iter().map(|c| {
+                            button_subtle(
+                                SharedString::from(format!("cidr-p-{}", c)),
+                                c,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cidr_input.update(cx, |tf, cx| tf.set_value(c, cx));
+                                    this.run_cidr_calc(cx);
+                                    cx.notify();
+                                }),
+                            )
+                        })),
                 )
                 .children(contains.map(|msg| {
                     let ok = msg.starts_with('✓');

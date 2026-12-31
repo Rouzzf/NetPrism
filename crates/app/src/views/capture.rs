@@ -1241,8 +1241,17 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 )
                         }))
                 }))
-                // Left sortable scrollable flow table
+                // Remaining horizontal space hosts [flow table | splitter | inspector]
                 .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_row()
+                        .items_stretch()
+                        // Left sortable scrollable flow table
+                        .child(
                     div()
                         .w(relative(ratio))
                         .min_w(px(260.0))
@@ -2213,6 +2222,7 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 }),
                         ),
                 ),
+                ),
         )
 }
 
@@ -2895,21 +2905,48 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                     let rid_sw = rule.id.clone();
                     let rid_del = rule.id.clone();
                     let is_script = rule.script.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                    let is_mock_file = rule.map_local_file.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
                     let is_mock = rule.map_local_status.is_some();
                     let is_remote = rule.map_remote_url.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
                     let is_replace = rule.body_replace_from.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+                    let is_url_re = rule.url_regex.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
                     let (badge_txt, badge_fg, badge_bg) = if is_script {
                         ("SCRIPT", theme::sys_blue(), theme::tint_blue())
+                    } else if is_mock_file {
+                        ("MAP-LOCAL FILE", theme::sys_amber(), theme::tint_amber())
                     } else if is_mock {
                         ("MAP-LOCAL", theme::sys_amber(), theme::tint_amber())
                     } else if is_remote {
                         ("MAP-REMOTE", theme::sys_teal(), theme::tint_teal())
+                    } else if is_url_re {
+                        if rule.reject {
+                            ("URL-REJECT", theme::sys_red(), theme::tint_red())
+                        } else {
+                            ("URL-REDIRECT", theme::sys_indigo(), theme::tint_indigo())
+                        }
                     } else if is_replace {
                         ("BODY-REPLACE", theme::sys_green(), theme::tint_green())
                     } else {
                         ("HEADER", theme::sys_indigo(), theme::tint_indigo())
                     };
-                    let script_preview = rule.script.clone();
+                    let detail_preview = if let Some(fp) = rule.map_local_file.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(format!("文件映射: {}", fp))
+                    } else if let Some(sc) = rule.script.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(sc.to_string())
+                    } else if let Some(ur) = rule.url_regex.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(match rule.url_redirect.as_deref().filter(|s| !s.trim().is_empty()) {
+                            Some(to) => format!("正则 {} → {}", ur, to),
+                            None => format!("正则拦截 {}", ur),
+                        })
+                    } else if !rule.add_request_headers.is_empty() || !rule.add_response_headers.is_empty() {
+                        Some(format!(
+                            "Headers: +{} Req / +{} Resp",
+                            rule.add_request_headers.len(),
+                            rule.add_response_headers.len()
+                        ))
+                    } else {
+                        None
+                    };
 
                     div()
                         .px_3p5()
@@ -2966,7 +3003,7 @@ fn render_rewrites_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> imp
                                             }
                                         )),
                                 )
-                                .child(match script_preview {
+                                .child(match detail_preview {
                                     Some(sc) if !sc.trim().is_empty() => div()
                                         .font_family(mono_font())
                                         .text_xs()

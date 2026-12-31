@@ -22,11 +22,13 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .p(px(3.0))
                         .rounded_lg()
                         .bg(theme::bg_segmented_track())
@@ -139,11 +141,15 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                             }),
                         )),
                 )
-                .child(pill_badge(
-                    "极客网络瑞士军刀 · 11 大原生工具",
-                    theme::sys_blue(),
-                    theme::tint_blue(),
-                )),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(pill_badge(
+                            "极客网络瑞士军刀 · 11 大原生工具",
+                            theme::sys_blue(),
+                            theme::tint_blue(),
+                        )),
+                ),
         )
         .child(match sub {
             ToolkitSubTab::Radar => render_radar_pane(app, cx).into_any_element(),

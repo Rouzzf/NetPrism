@@ -428,8 +428,12 @@ pub struct NetPrismApp {
     pub ws_url_input: Entity<TextField>,
     pub ws_send_input: Entity<TextField>,
     pub ws_via_proxy: bool,
+    pub ws_connecting: bool,
+    pub ws_connect_slot: Arc<RwLock<Option<std::result::Result<WsClientHandle, String>>>>,
     pub ws_handle: Option<WsClientHandle>,
     pub ws_messages: Arc<RwLock<Vec<WsClientMessage>>>,
+    pub sse_connecting: bool,
+    pub sse_connect_slot: Arc<RwLock<Option<std::result::Result<SseClientHandle, String>>>>,
     pub sse_handle: Option<SseClientHandle>,
     pub sse_events: Arc<RwLock<Vec<SseEvent>>>,
     pub local_srv_port_input: Entity<TextField>,
@@ -1227,8 +1231,12 @@ impl NetPrismApp {
             ws_url_input,
             ws_send_input,
             ws_via_proxy: false,
+            ws_connecting: false,
+            ws_connect_slot: Arc::new(RwLock::new(None)),
             ws_handle: None,
             ws_messages: Arc::new(RwLock::new(Vec::new())),
+            sse_connecting: false,
+            sse_connect_slot: Arc::new(RwLock::new(None)),
             sse_handle: None,
             sse_events: Arc::new(RwLock::new(Vec::new())),
             local_srv_port_input,
@@ -2129,6 +2137,32 @@ impl NetPrismApp {
                         app.lan_scanning = false;
                         app.status_banner = format!("局域网发现完成：找到 {} 台活跃设备", hosts.len());
                         app.lan_hosts = hosts;
+                        changed = true;
+                    }
+                    if let Some(res) = app.ws_connect_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.ws_connecting = false;
+                        match res {
+                            Ok(h) => {
+                                app.ws_handle = Some(h);
+                                app.push_toast(ToastLevel::Success, "WebSocket 已连接");
+                            }
+                            Err(e) => {
+                                app.push_toast(ToastLevel::Error, format!("WS 连接失败: {}", e));
+                            }
+                        }
+                        changed = true;
+                    }
+                    if let Some(res) = app.sse_connect_slot.write().ok().and_then(|mut s| s.take()) {
+                        app.sse_connecting = false;
+                        match res {
+                            Ok(h) => {
+                                app.sse_handle = Some(h);
+                                app.push_toast(ToastLevel::Success, "SSE 流监听已建立");
+                            }
+                            Err(e) => {
+                                app.push_toast(ToastLevel::Error, format!("SSE 连接失败: {}", e));
+                            }
+                        }
                         changed = true;
                     }
                     if app.ws_handle.is_some()
@@ -4792,7 +4826,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
     pub fn step_capture_selection(&mut self, delta: isize) {
         match self.capture_sub_tab {
             CaptureSubTab::Packets => {
-                let ids: Vec<u64> = self.packet_entries().iter().map(|p| p.id).collect();
+                let ids: Vec<u64> = self
+                    .packet_entries()
+                    .into_iter()
+                    .rev()
+                    .map(|p| p.id)
+                    .collect();
                 if ids.is_empty() {
                     return;
                 }
@@ -4804,7 +4843,53 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 self.selected_packet_id = Some(ids[next]);
             }
             CaptureSubTab::Flows => {
-                let ids: Vec<u64> = self.captured_entries().iter().map(|e| e.id).collect();
+                let pfilter = self.capture_proto_filter;
+                let tree_host = self.capture_tree_host.clone();
+                let mut entries: Vec<_> = self
+                    .captured_entries()
+                    .into_iter()
+                    .filter(|e| {
+                        tree_host
+                            .as_deref()
+                            .map(|h| e.host == h)
+                            .unwrap_or(true)
+                    })
+                    .filter(|e| match pfilter {
+                        CaptureProtocolFilter::All => true,
+                        CaptureProtocolFilter::Http => matches!(
+                            e.protocol,
+                            CaptureProtocol::Http | CaptureProtocol::Https | CaptureProtocol::Http2
+                        ),
+                        CaptureProtocolFilter::WebSocket => {
+                            e.protocol == CaptureProtocol::WebSocket
+                        }
+                        CaptureProtocolFilter::Tcp => e.protocol == CaptureProtocol::Tcp,
+                        CaptureProtocolFilter::Udp => e.protocol == CaptureProtocol::Udp,
+                        CaptureProtocolFilter::Dns => e.protocol == CaptureProtocol::Dns,
+                    })
+                    .collect();
+                let sort_col = self.capture_sort_col;
+                let sort_asc = self.capture_sort_asc;
+                entries.sort_by(|a, b| {
+                    let ord = match sort_col {
+                        CaptureSortColumn::Id => a.id.cmp(&b.id),
+                        CaptureSortColumn::Method => a.method.cmp(&b.method),
+                        CaptureSortColumn::Status => a.status.cmp(&b.status),
+                        CaptureSortColumn::Host => {
+                            a.host.cmp(&b.host).then_with(|| a.path.cmp(&b.path))
+                        }
+                        CaptureSortColumn::Process => a
+                            .process_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(b.process_name.as_deref().unwrap_or("")),
+                        CaptureSortColumn::Size => (a.req_body_len + a.resp_body_len)
+                            .cmp(&(b.req_body_len + b.resp_body_len)),
+                        CaptureSortColumn::Duration => a.duration_ms.cmp(&b.duration_ms),
+                    };
+                    if sort_asc { ord } else { ord.reverse() }
+                });
+                let ids: Vec<u64> = entries.into_iter().map(|e| e.id).collect();
                 if ids.is_empty() {
                     return;
                 }
@@ -6155,6 +6240,16 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.node_sni_input.update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
         self.node_ws_path_input.update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
         self.node_detour_input.update(cx, |tf, cx| tf.set_value(n.detour.unwrap_or_default(), cx));
+        self.node_reality_pk_input.update(cx, |tf, cx| tf.set_value(n.reality_public_key.unwrap_or_default(), cx));
+        self.node_reality_sid_input.update(cx, |tf, cx| tf.set_value(n.reality_short_id.unwrap_or_default(), cx));
+        self.node_ws_host_input.update(cx, |tf, cx| tf.set_value(n.ws_host.unwrap_or_default(), cx));
+        self.node_grpc_svc_input.update(cx, |tf, cx| tf.set_value(n.grpc_service_name.unwrap_or_default(), cx));
+        self.node_alpn_input.update(cx, |tf, cx| tf.set_value(n.alpn.join(", "), cx));
+        self.node_obfs_input.update(cx, |tf, cx| tf.set_value(n.obfs.unwrap_or_default(), cx));
+        self.node_obfs_pw_input.update(cx, |tf, cx| tf.set_value(n.obfs_password.unwrap_or_default(), cx));
+        self.node_wg_addr_input.update(cx, |tf, cx| tf.set_value(n.wg_local_address.unwrap_or_default(), cx));
+        self.node_wg_peer_pk_input.update(cx, |tf, cx| tf.set_value(n.wg_peer_public_key.unwrap_or_default(), cx));
+        self.node_ssh_key_input.update(cx, |tf, cx| tf.set_value(n.ssh_private_key.unwrap_or_default(), cx));
         self.push_toast(ToastLevel::Success, format!("已从剪贴板解析节点: {}", tag));
     }
 
@@ -6416,6 +6511,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
         self.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_req_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_resp_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_url_regex_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_url_redirect_input.update(cx, |tf, cx| tf.clear(cx));
+        self.rw_map_local_file_input.update(cx, |tf, cx| tf.clear(cx));
         self.context_menu = None;
         self.active_tab = ActiveTab::Capture;
         self.capture_sub_tab = CaptureSubTab::Rewrites;
@@ -7087,7 +7187,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             self.status_banner = "WebSocket 调试连接已断开".into();
             return;
         }
+        if self.ws_connecting {
+            return;
+        }
         let url = self.ws_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.push_toast(ToastLevel::Warn, "请输入 ws:// 或 wss:// 地址");
+            return;
+        }
         let proxy_addr = self
             .ws_via_proxy
             .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
@@ -7096,15 +7203,17 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if let Ok(mut g) = msgs.write() {
             g.clear();
         }
-        match self.tokio_rt.block_on(connect_ws_client(&url, proxy_addr, msgs)) {
-            Ok(h) => {
-                self.ws_handle = Some(h);
-                self.push_toast(ToastLevel::Success, format!("已连接 WebSocket: {}", url));
+        self.ws_connecting = true;
+        self.status_banner = format!("正在异步连接 WebSocket: {} ...", url);
+        let slot = Arc::clone(&self.ws_connect_slot);
+        self.tokio_rt.spawn(async move {
+            let res = connect_ws_client(&url, proxy_addr, msgs)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
             }
-            Err(e) => {
-                self.push_toast(ToastLevel::Error, format!("WS 连接失败: {}", e));
-            }
-        }
+        });
     }
 
     pub fn send_ws_text_now(&mut self, cx: &Context<Self>) {
@@ -7130,7 +7239,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             self.status_banner = "SSE 监听已停止".into();
             return;
         }
+        if self.sse_connecting {
+            return;
+        }
         let url = self.ws_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.push_toast(ToastLevel::Warn, "请输入 SSE http(s):// 地址");
+            return;
+        }
         let proxy_addr = self
             .ws_via_proxy
             .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
@@ -7139,15 +7255,17 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if let Ok(mut g) = events.write() {
             g.clear();
         }
-        match self.tokio_rt.block_on(connect_sse_client(&url, proxy_addr, events)) {
-            Ok(h) => {
-                self.sse_handle = Some(h);
-                self.push_toast(ToastLevel::Success, format!("已开始监听 SSE: {}", url));
+        self.sse_connecting = true;
+        self.status_banner = format!("正在异步连接 SSE: {} ...", url);
+        let slot = Arc::clone(&self.sse_connect_slot);
+        self.tokio_rt.spawn(async move {
+            let res = connect_sse_client(&url, proxy_addr, events)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
             }
-            Err(e) => {
-                self.push_toast(ToastLevel::Error, format!("SSE 连接失败: {}", e));
-            }
-        }
+        });
     }
 
     pub fn pick_local_srv_dir(&mut self, cx: &mut Context<Self>) {

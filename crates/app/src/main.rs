@@ -256,6 +256,9 @@ impl Render for NetPrismApp {
                     && !this.show_command_palette
                     && this.active_modal.is_none()
                     && this.active_tab == ActiveTab::Capture
+                    && !this.capture_filter_input.read(cx).focus_handle(cx).is_focused(window)
+                    && !this.capture_body_search_input.read(cx).focus_handle(cx).is_focused(window)
+                    && !this.wireshark_filter_input.read(cx).focus_handle(cx).is_focused(window)
                     && key == "down"
                 {
                     this.step_capture_selection(1);
@@ -264,6 +267,9 @@ impl Render for NetPrismApp {
                     && !this.show_command_palette
                     && this.active_modal.is_none()
                     && this.active_tab == ActiveTab::Capture
+                    && !this.capture_filter_input.read(cx).focus_handle(cx).is_focused(window)
+                    && !this.capture_body_search_input.read(cx).focus_handle(cx).is_focused(window)
+                    && !this.wireshark_filter_input.read(cx).focus_handle(cx).is_focused(window)
                     && key == "up"
                 {
                     this.step_capture_selection(-1);
@@ -1949,7 +1955,8 @@ fn render_modal_sheet(
         .child(
             div()
                 .id("surge-modal-sheet")
-                .w(px(520.0))
+                .w(px(560.0))
+                .max_h(px(680.0))
                 .p_4()
                 .rounded_xl()
                 .bg(theme::bg_group())
@@ -1982,7 +1989,14 @@ fn render_modal_sheet(
                             }),
                         )),
                 )
-                .child(body)
+                .child(
+                    div()
+                        .id("modal-body-scroll")
+                        .max_h(px(510.0))
+                        .overflow_y_scroll()
+                        .pr_1()
+                        .child(body),
+                )
                 .child(
                     div()
                         .pt_2()
@@ -2371,6 +2385,16 @@ fn render_context_menu(
                             app.rw_body_input.update(cx, |tf, cx| {
                                 tf.set_value(ex_rw.resp_body_preview.clone(), cx)
                             });
+                            app.rw_map_remote_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_replace_from_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_replace_to_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_del_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_script_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_req_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_resp_hdr_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_url_regex_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_url_redirect_input.update(cx, |tf, cx| tf.clear(cx));
+                            app.rw_map_local_file_input.update(cx, |tf, cx| tf.clear(cx));
                             app.context_menu = None;
                             app.active_tab = ActiveTab::Capture;
                             app.capture_sub_tab = state::CaptureSubTab::Rewrites;

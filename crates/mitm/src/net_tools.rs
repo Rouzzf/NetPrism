@@ -337,10 +337,63 @@ pub fn audit_security_headers(headers: &[(String, String)], is_https: bool) -> (
     (score, checks)
 }
 
+/// Decodes HTTP/1.1 `Transfer-Encoding: chunked` payloads when the header is present.
+/// Falls back cleanly to the raw body on malformed input.
+pub fn decode_chunked_body_if_needed(headers: &str, body: &str) -> String {
+    let is_chunked = headers.lines().any(|l| {
+        let Some((k, v)) = l.split_once(':') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+    });
+    if !is_chunked {
+        return body.to_string();
+    }
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(bytes.len());
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(bytes.len());
+        let raw_len = String::from_utf8_lossy(&bytes[pos..line_end]);
+        let hex = raw_len
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+            return body.to_string();
+        };
+        pos = (line_end + 1).min(bytes.len());
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > bytes.len() {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        out.extend_from_slice(&bytes[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if pos < bytes.len() && bytes[pos] == b'\r' {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 async fn read_http1_response<S: AsyncRead + Unpin>(
     stream: &mut S,
     max_body: usize,
-) -> Result<(u16, String, Vec<(String, String)>, usize)> {
+) -> Result<(u16, String, Vec<(String, String)>, usize, u64, u64)> {
+    let started = Instant::now();
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -356,6 +409,7 @@ async fn read_http1_response<S: AsyncRead + Unpin>(
             bail!("HTTP headers too large");
         }
     };
+    let ttfb_ms = started.elapsed().as_millis() as u64;
     let head_str = String::from_utf8_lossy(&raw[..head_end]);
     let mut lines = head_str.lines();
     let status_line = lines.next().unwrap_or("");
@@ -376,7 +430,8 @@ async fn read_http1_response<S: AsyncRead + Unpin>(
             Ok(Err(_)) => break,
         }
     }
-    Ok((status, http_version, headers, body_bytes))
+    let transfer_ms = started.elapsed().as_millis().saturating_sub(ttfb_ms as u128) as u64;
+    Ok((status, http_version, headers, body_bytes, ttfb_ms, transfer_ms))
 }
 
 pub async fn inspect_http_waterfall(
@@ -437,17 +492,13 @@ pub async fn inspect_http_waterfall(
         let sni = ServerName::try_from(host.clone())?;
         let mut tls = tokio::time::timeout(Duration::from_secs(6), conn.connect(sni, tcp)).await??;
         let tls_ms = s0.elapsed().as_millis() as u64;
-        let b0 = Instant::now();
         tls.write_all(req_raw.as_bytes()).await?;
-        let (st, ver, hdrs, bytes) = read_http1_response(&mut tls, 512 * 1024).await?;
-        let tt = b0.elapsed().as_millis() as u64;
-        (tls_ms, tt / 2 + 1, tt.saturating_sub(tt / 2 + 1), st, ver, hdrs, bytes)
+        let (st, ver, hdrs, bytes, ttfb, xfer) = read_http1_response(&mut tls, 512 * 1024).await?;
+        (tls_ms, ttfb, xfer, st, ver, hdrs, bytes)
     } else {
-        let b0 = Instant::now();
         tcp.write_all(req_raw.as_bytes()).await?;
-        let (st, ver, hdrs, bytes) = read_http1_response(&mut tcp, 512 * 1024).await?;
-        let tt = b0.elapsed().as_millis() as u64;
-        (0, tt / 2 + 1, tt.saturating_sub(tt / 2 + 1), st, ver, hdrs, bytes)
+        let (st, ver, hdrs, bytes, ttfb, xfer) = read_http1_response(&mut tcp, 512 * 1024).await?;
+        (0, ttfb, xfer, st, ver, hdrs, bytes)
     };
 
     let (security_score, security_checks) = audit_security_headers(&headers, is_https);
@@ -538,11 +589,11 @@ pub async fn run_http_benchmark(
                     let sni = ServerName::try_from(host_c)?;
                     let mut tls = tc.connect(sni, stream).await?;
                     tls.write_all(req_raw.as_bytes()).await?;
-                    let (st, _, _, bytes) = read_http1_response(&mut tls, 256 * 1024).await?;
+                    let (st, _, _, bytes, _, _) = read_http1_response(&mut tls, 256 * 1024).await?;
                     Ok((st, bytes))
                 } else {
                     stream.write_all(req_raw.as_bytes()).await?;
-                    let (st, _, _, bytes) = read_http1_response(&mut stream, 256 * 1024).await?;
+                    let (st, _, _, bytes, _, _) = read_http1_response(&mut stream, 256 * 1024).await?;
                     Ok((st, bytes))
                 }
             }
@@ -671,9 +722,14 @@ pub async fn connect_ws_client(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let key = B64.encode(nanos.to_le_bytes());
+    let host_hdr = if (!is_tls && port == 80) || (is_tls && port == 443) {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        path, host, port, key
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        path, host_hdr, key
     );
 
     if is_tls {
@@ -779,7 +835,14 @@ async fn run_ws_client_loop<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     }
                     Ok(n) => {
                         for f in dec.push(&buf[..n]) {
+                            let is_ping = f.opcode.eq_ignore_ascii_case("ping");
+                            let preview = f.payload_preview.clone();
                             push_msg("IN", &f.opcode, f.payload_preview);
+                            if is_ping {
+                                mask_seq = mask_seq.wrapping_mul(1664525).wrapping_add(1013904223);
+                                let pong = encode_ws_frame(0x0a, preview.as_bytes(), Some(mask_seq.to_be_bytes()));
+                                let _ = wr.write_all(&pong).await;
+                            }
                         }
                     }
                 }
@@ -841,10 +904,10 @@ pub async fn connect_sse_client(
                     r = tls.read(&mut tmp) => match r {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                            buf.push_str(&String::from_utf8_lossy(&tmp[..n]).replace("\r\n", "\n"));
                             if !stripped {
-                                if let Some(pos) = buf.find("\r\n\r\n") {
-                                    buf.drain(..pos + 4);
+                                if let Some(pos) = buf.find("\n\n") {
+                                    buf.drain(..pos + 2);
                                     stripped = true;
                                 } else { continue; }
                             }
@@ -876,10 +939,10 @@ pub async fn connect_sse_client(
                     r = tcp.read(&mut tmp) => match r {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                            buf.push_str(&String::from_utf8_lossy(&tmp[..n]).replace("\r\n", "\n"));
                             if !stripped {
-                                if let Some(pos) = buf.find("\r\n\r\n") {
-                                    buf.drain(..pos + 4);
+                                if let Some(pos) = buf.find("\n\n") {
+                                    buf.drain(..pos + 2);
                                     stripped = true;
                                 } else { continue; }
                             }
@@ -1276,7 +1339,8 @@ pub async fn lookup_rdap(query: &str, proxy_addr: Option<SocketAddr>) -> Result<
         }
     }
     let raw = String::from_utf8_lossy(&buf);
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
+    let (head, raw_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
+    let body = decode_chunked_body_if_needed(head, raw_body);
     // Follow 302 redirect from rdap.org to authoritative RIR/registry once.
     let final_body = if head.contains(" 302") || head.contains(" 301") {
         if let Some(loc) = head.lines().find_map(|l| {
@@ -1369,7 +1433,7 @@ async fn fetch_rdap_url(raw_url: &str, proxy_addr: Option<SocketAddr>) -> Result
     let raw = String::from_utf8_lossy(&buf);
     Ok(raw
         .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
+        .map(|(h, b)| decode_chunked_body_if_needed(h, b))
         .unwrap_or_default())
 }
 
@@ -1635,5 +1699,78 @@ mod tests {
         assert!(sr.contains("hi-netprism"));
         sf.stop();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decodes_http11_chunked_json_body() {
+        let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json";
+        let chunked = "b;ext=1\r\n{\"hello\":\"w\r\n7\r\norld!\"}\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body_if_needed(headers, chunked);
+        assert_eq!(decoded, "{\"hello\":\"world!\"}");
+        let plain = decode_chunked_body_if_needed("HTTP/1.1 200 OK", "{\"ok\":1}");
+        assert_eq!(plain, "{\"ok\":1}");
+    }
+
+    #[tokio::test]
+    async fn live_ws_and_sse_crlf_client_e2e() {
+        // 1. Minimal RFC 6455 echo server
+        let ws_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_l.local_addr().unwrap();
+        let ws_srv = tokio::spawn(async move {
+            let (mut s, _) = ws_l.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n").await.unwrap();
+            let mut dec = WsFrameDecoder::new(WsDirection::ClientToServer);
+            if let Ok(n) = s.read(&mut buf).await {
+                for f in dec.push(&buf[..n]) {
+                    let echo = encode_ws_frame(0x01, f.payload_preview.as_bytes(), None);
+                    let _ = s.write_all(&echo).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let ws_msgs = Arc::new(RwLock::new(Vec::new()));
+        let wsh = connect_ws_client(&format!("ws://{}/echo", ws_addr), None, Arc::clone(&ws_msgs))
+            .await
+            .unwrap();
+        assert!(wsh.send_text("hello-ws"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let g = ws_msgs.read().unwrap();
+            assert!(
+                g.iter().any(|m| m.direction == "IN" && m.payload == "hello-ws"),
+                "expected WS echo, got: {:?}",
+                *g
+            );
+        }
+        wsh.stop();
+        let _ = ws_srv.await;
+
+        // 2. Minimal CRLF SSE server
+        let sse_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_l.local_addr().unwrap();
+        let sse_srv = tokio::spawn(async move {
+            let (mut s, _) = sse_l.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: token\r\ndata: {\"t\":\"hi\"}\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let sse_evs = Arc::new(RwLock::new(Vec::new()));
+        let sseh = connect_sse_client(&format!("http://{}/stream", sse_addr), None, Arc::clone(&sse_evs))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let g = sse_evs.read().unwrap();
+            assert_eq!(g.len(), 1, "expected 1 CRLF SSE event, got: {:?}", *g);
+            assert_eq!(g[0].event, "token");
+            assert!(g[0].data.contains("hi"));
+        }
+        sseh.stop();
+        let _ = sse_srv.await;
     }
 }
