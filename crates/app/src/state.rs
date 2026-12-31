@@ -4821,16 +4821,16 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         };
         let best = grp
-            .members
-            .iter()
+            .resolve_members(&self.config.nodes)
+            .into_iter()
             .filter_map(|m| {
                 let lat = self
                     .config
                     .nodes
                     .iter()
-                    .find(|n| n.tag == *m)
+                    .find(|n| n.tag == m)
                     .and_then(|n| n.latency_ms)?;
-                Some((m.clone(), lat))
+                Some((m, lat))
             })
             .min_by_key(|(_, ms)| *ms);
         if let Some((tag, ms)) = best {
@@ -4878,7 +4878,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .policy_groups
             .iter()
             .find(|g| g.id == group_id)
-            .map(|g| g.members.clone());
+            .map(|g| g.resolve_members(&self.config.nodes));
         self.run_latency_test_for_tags(tags);
     }
 
@@ -5038,6 +5038,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 let mut added = 0;
                 let mut new_tags: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
+                let mut ordered_new_tags: Vec<String> = Vec::new();
                 let mut first_new_tag: Option<String> = None;
                 for mut node in bundle.nodes {
                     if let Some(ref sid) = source_id_opt {
@@ -5048,6 +5049,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     }
                     if !self.config.nodes.iter().any(|n| n.tag == node.tag) {
                         new_tags.insert(node.tag.clone());
+                        ordered_new_tags.push(node.tag.clone());
                         if first_new_tag.is_none() {
                             first_new_tag = Some(node.tag.clone());
                         }
@@ -5066,7 +5068,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         grp.members
                             .retain(|m| !old_sub_tags.contains(m) || new_tags.contains(m));
                     }
-                    for tag in &new_tags {
+                    for tag in &ordered_new_tags {
                         if !grp.members.contains(tag) {
                             grp.members.push(tag.clone());
                         }
@@ -5080,6 +5082,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 }
 
                 let mut added_groups = 0;
+                let nodes_ref = &self.config.nodes;
                 for grp in bundle.groups {
                     if let Some(existing) = self
                         .config
@@ -5090,8 +5093,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         existing.kind = grp.kind;
                         existing.members = grp.members;
                         existing.test_url = grp.test_url;
-                        if !existing.members.contains(&existing.selected) {
-                            existing.selected = existing.members[0].clone();
+                        let resolved = existing.resolve_members(nodes_ref);
+                        if !resolved.contains(&existing.selected) {
+                            existing.selected = resolved
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "DIRECT".into());
                         }
                     } else {
                         self.config.policy_groups.push(grp);
@@ -5603,6 +5610,26 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .value()
             .trim()
             .to_string();
+        if !fakeip.is_empty() {
+            let valid_fakeip = fakeip
+                .split_once('/')
+                .map(|(ip_s, pfx_s)| {
+                    ip_s.trim().parse::<std::net::Ipv4Addr>().is_ok()
+                        && pfx_s
+                            .trim()
+                            .parse::<u8>()
+                            .map(|p| (8..=30).contains(&p))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !valid_fakeip {
+                self.push_toast(
+                    ToastLevel::Error,
+                    "Fake-IP 网段格式无效，例如 198.18.0.0/15",
+                );
+                return;
+            }
+        }
         if !local.is_empty() {
             self.config.dns.local_dns = local;
         }
@@ -5624,6 +5651,13 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let ip = self.host_ip_input.read(cx).value().trim().to_string();
         if domain.is_empty() || ip.is_empty() {
             self.status_banner = "请同时填写域名与目标 IP".into();
+            return;
+        }
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            self.push_toast(
+                ToastLevel::Error,
+                "目标 IP 格式无效（请输入合法 IPv4 或 IPv6 地址）",
+            );
             return;
         }
         self.config.dns.hosts.push(HostEntry {
@@ -5675,53 +5709,81 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let sni_raw = self.node_sni_input.read(cx).value().trim().to_string();
         let ws_raw = self.node_ws_path_input.read(cx).value().trim().to_string();
         let detour_raw = self.node_detour_input.read(cx).value().trim().to_string();
-        let node = ProxyNode {
-            id: editing_id
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().to_string()[..8])),
-            tag: tag.clone(),
-            protocol: self.node_edit_proto,
-            server,
-            port,
-            password_or_uuid: secret,
-            method_or_flow: method,
-            tls: self.node_edit_tls,
-            sni: (!sni_raw.is_empty()).then_some(sni_raw),
-            reality_public_key: None,
-            reality_short_id: None,
-            udp: self.node_edit_proto.supports_udp(),
-            latency_ms: None,
-            skip_cert_verify: self.node_edit_skip_cert,
-            network: (!ws_raw.is_empty()).then(|| "ws".into()),
-            ws_path: (!ws_raw.is_empty()).then_some(ws_raw),
-            ws_host: None,
-            grpc_service_name: None,
-            alpn: Vec::new(),
-            obfs: None,
-            obfs_password: None,
-            alter_id: 0,
-            source_id: None,
-            detour: (!detour_raw.is_empty()).then_some(detour_raw),
-        };
         if let Some(eid) = editing_id {
+            let mut renamed: Option<String> = None;
             if let Some(existing) = self.config.nodes.iter_mut().find(|n| n.id == eid) {
                 let old_tag = existing.tag.clone();
+                let mut node = existing.clone();
+                node.tag = tag.clone();
+                node.protocol = self.node_edit_proto;
+                node.server = server;
+                node.port = port;
+                node.password_or_uuid = secret;
+                node.method_or_flow = method;
+                node.tls = self.node_edit_tls;
+                node.sni = (!sni_raw.is_empty()).then_some(sni_raw);
+                node.udp = self.node_edit_proto.supports_udp();
+                node.skip_cert_verify = self.node_edit_skip_cert;
+                node.detour = (!detour_raw.is_empty()).then_some(detour_raw);
+                if !ws_raw.is_empty() {
+                    node.ws_path = Some(ws_raw);
+                    if node.network.is_none() {
+                        node.network = Some("ws".into());
+                    }
+                } else if node.network.as_deref() == Some("ws") {
+                    node.ws_path = None;
+                    node.network = None;
+                }
                 *existing = node;
                 if old_tag != tag {
-                    for g in &mut self.config.policy_groups {
-                        for m in &mut g.members {
-                            if *m == old_tag {
-                                *m = tag.clone();
-                            }
+                    renamed = Some(old_tag);
+                }
+            }
+            if let Some(old_tag) = renamed {
+                for g in &mut self.config.policy_groups {
+                    for m in &mut g.members {
+                        if *m == old_tag {
+                            *m = tag.clone();
                         }
-                        if g.selected == old_tag {
-                            g.selected = tag.clone();
-                        }
+                    }
+                    if g.selected == old_tag {
+                        g.selected = tag.clone();
+                    }
+                }
+                for n in &mut self.config.nodes {
+                    if n.detour.as_deref() == Some(old_tag.as_str()) {
+                        n.detour = Some(tag.clone());
                     }
                 }
             }
             self.push_toast(ToastLevel::Success, format!("已更新节点: {}", tag));
         } else {
+            let node = ProxyNode {
+                id: format!("node-{}", &Uuid::new_v4().to_string()[..8]),
+                tag: tag.clone(),
+                protocol: self.node_edit_proto,
+                server,
+                port,
+                password_or_uuid: secret,
+                method_or_flow: method,
+                tls: self.node_edit_tls,
+                sni: (!sni_raw.is_empty()).then_some(sni_raw),
+                reality_public_key: None,
+                reality_short_id: None,
+                udp: self.node_edit_proto.supports_udp(),
+                latency_ms: None,
+                skip_cert_verify: self.node_edit_skip_cert,
+                network: (!ws_raw.is_empty()).then(|| "ws".into()),
+                ws_path: (!ws_raw.is_empty()).then_some(ws_raw),
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: Vec::new(),
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
+                source_id: None,
+                detour: (!detour_raw.is_empty()).then_some(detour_raw),
+            };
             if let Some(g) = self.config.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
                 if !g.members.contains(&tag) {
                     g.members.push(tag.clone());
@@ -6052,51 +6114,65 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let is_map_remote = !map_remote.is_empty();
         let is_body_replace = !rep_from.is_empty();
         let has_script = !script.is_empty();
-        let new_rule = RewriteRule {
-            id: editing_id
-                .map(str::to_string)
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            name: rule_name.clone(),
-            enabled: true,
-            host_contains: host,
-            path_contains: path,
-            add_request_headers: if is_map_local
-                || is_map_remote
-                || is_body_replace
-                || has_script
-                || !del_hdrs.is_empty()
-            {
-                Vec::new()
-            } else {
-                vec![("X-NetPrism-Rewrite".into(), "1".into())]
-            },
-            del_request_headers: Vec::new(),
-            add_response_headers: if del_hdrs.is_empty() {
-                vec![("X-Intercepted-By".into(), "NetPrism".into())]
-            } else {
-                Vec::new()
-            },
-            del_response_headers: del_hdrs,
-            map_local_status: is_map_local.then_some(200),
-            map_local_body: is_map_local.then_some(body),
-            map_local_content_type: is_map_local.then_some("application/json".into()),
-            map_remote_url: is_map_remote.then_some(map_remote),
-            body_replace_from: is_body_replace.then_some(rep_from),
-            body_replace_to: is_body_replace.then_some(rep_to),
-            script: has_script.then_some(script),
-            script_url: None,
-            url_regex: None,
-            url_redirect: None,
-            url_redirect_status: None,
-            reject: false,
-        };
 
         if let Some(eid) = editing_id {
             if let Some(existing) = self.config.rewrite_rules.iter_mut().find(|r| r.id == eid) {
-                *existing = new_rule;
+                let mut updated = existing.clone();
+                updated.name = rule_name.clone();
+                updated.host_contains = host;
+                updated.path_contains = path;
+                updated.del_response_headers = del_hdrs;
+                updated.map_local_status = is_map_local.then(|| updated.map_local_status.unwrap_or(200));
+                updated.map_local_body = is_map_local.then_some(body);
+                updated.map_local_content_type = is_map_local.then(|| {
+                    updated
+                        .map_local_content_type
+                        .unwrap_or_else(|| "application/json".into())
+                });
+                updated.map_remote_url = is_map_remote.then_some(map_remote);
+                updated.body_replace_from = is_body_replace.then_some(rep_from);
+                updated.body_replace_to = is_body_replace.then_some(rep_to);
+                updated.script = has_script.then_some(script);
+                *existing = updated;
             }
             self.status_banner = format!("已更新改包规则: {}", rule_name);
         } else {
+            let new_rule = RewriteRule {
+                id: Uuid::new_v4().to_string(),
+                name: rule_name.clone(),
+                enabled: true,
+                host_contains: host,
+                path_contains: path,
+                add_request_headers: if is_map_local
+                    || is_map_remote
+                    || is_body_replace
+                    || has_script
+                    || !del_hdrs.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    vec![("X-NetPrism-Rewrite".into(), "1".into())]
+                },
+                del_request_headers: Vec::new(),
+                add_response_headers: if del_hdrs.is_empty() {
+                    vec![("X-Intercepted-By".into(), "NetPrism".into())]
+                } else {
+                    Vec::new()
+                },
+                del_response_headers: del_hdrs,
+                map_local_status: is_map_local.then_some(200),
+                map_local_body: is_map_local.then_some(body),
+                map_local_content_type: is_map_local.then_some("application/json".into()),
+                map_remote_url: is_map_remote.then_some(map_remote),
+                body_replace_from: is_body_replace.then_some(rep_from),
+                body_replace_to: is_body_replace.then_some(rep_to),
+                script: has_script.then_some(script),
+                script_url: None,
+                url_regex: None,
+                url_redirect: None,
+                url_redirect_status: None,
+                reject: false,
+            };
             self.config.rewrite_rules.insert(0, new_rule);
             self.status_banner = format!("已添加改包规则: {}", rule_name);
         }
@@ -6129,6 +6205,18 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             self.status_banner = "Mixed / MITM / Egress / Clash API 端口不可重复".into();
             return;
         }
+        let dns_port = self.config.mitm.dns_capture_port;
+        let ponte_port = self.config.ponte_port;
+        if ports.iter().any(|&p| p == dns_port || p == ponte_port) {
+            self.push_toast(
+                ToastLevel::Error,
+                format!(
+                    "端口与 DNS 抓包(:{})或 Ponte(:{})冲突",
+                    dns_port, ponte_port
+                ),
+            );
+            return;
+        }
         let bypass: Vec<String> = self
             .sys_bypass_input
             .read(cx)
@@ -6139,6 +6227,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .collect();
 
         let mitm_port_changed = self.config.mitm.listen_port != mitm;
+        let egress_port_changed = self.config.mitm.egress_socks_port != egress;
         self.config.mixed_port = mixed;
         self.config.mitm.listen_port = mitm;
         self.config.mitm.egress_socks_port = egress;
@@ -6155,7 +6244,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 }
             });
         }
-        if mitm_port_changed && self.mitm_handle.is_some() {
+        if (mitm_port_changed || egress_port_changed) && self.mitm_handle.is_some() {
             self.toggle_mitm();
             self.toggle_mitm();
         }

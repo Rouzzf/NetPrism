@@ -144,35 +144,36 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
     }
 
     if config.dns.fake_ip_enabled {
+        let range = if is_valid_ipv4_cidr(&config.dns.fake_ip_inet4_range) {
+            config.dns.fake_ip_inet4_range.trim()
+        } else {
+            "198.18.0.0/15"
+        };
         servers.push(json!({
             "tag": "dns-fakeip",
             "type": "fakeip",
-            "inet4_range": config.dns.fake_ip_inet4_range
+            "inet4_range": range
         }));
     }
 
     let mut dns_rules = Vec::new();
 
     // Custom Hosts mapped cleanly via sing-box 1.12+ DNS rule `action: "predefined"`.
-    let active_hosts: Vec<_> = config
-        .dns
-        .hosts
-        .iter()
-        .filter(|h| h.enabled && !h.domain.trim().is_empty() && !h.ip.trim().is_empty())
-        .collect();
-    if !active_hosts.is_empty() {
-        let domains: Vec<String> = active_hosts.iter().map(|h| h.domain.trim().to_string()).collect();
-        let answers: Vec<String> = active_hosts
-            .iter()
-            .map(|h| {
-                let d = h.domain.trim().trim_end_matches('.');
-                format!("{}. 300 IN A {}", d, h.ip.trim())
-            })
-            .collect();
+    // Emit one rule per Host entry so each domain only receives its own A/AAAA record.
+    for h in config.dns.hosts.iter().filter(|h| h.enabled) {
+        let d = h.domain.trim();
+        if d.is_empty() {
+            continue;
+        }
+        let Ok(ip) = h.ip.trim().parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let fqdn = d.trim_end_matches('.');
+        let rr_type = if ip.is_ipv4() { "A" } else { "AAAA" };
         dns_rules.push(json!({
-            "domain": domains,
+            "domain": [d],
             "action": "predefined",
-            "answer": answers
+            "answer": [format!("{}. 300 IN {} {}", fqdn, rr_type, ip)]
         }));
     }
 
@@ -214,6 +215,31 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         "final": if use_remote_final { "dns-remote" } else { "dns-local" },
         "strategy": config.dns.strategy.as_singbox_str()
     })
+}
+
+fn is_valid_ipv4_cidr(raw: &str) -> bool {
+    let Some((ip_s, pfx_s)) = raw.trim().split_once('/') else {
+        return false;
+    };
+    ip_s.trim().parse::<std::net::Ipv4Addr>().is_ok()
+        && pfx_s.trim().parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+}
+
+fn normalize_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_s, pfx_s)) = trimmed.split_once('/') {
+        let ip = ip_s.trim().parse::<std::net::IpAddr>().ok()?;
+        let pfx = pfx_s.trim().parse::<u8>().ok()?;
+        let max_pfx = if ip.is_ipv4() { 32 } else { 128 };
+        (pfx <= max_pfx).then(|| format!("{}/{}", ip, pfx))
+    } else {
+        let ip = trimmed.parse::<std::net::IpAddr>().ok()?;
+        let pfx = if ip.is_ipv4() { 32 } else { 128 };
+        Some(format!("{}/{}", ip, pfx))
+    }
 }
 
 fn is_doh_or_dot_hostname(raw: &str) -> bool {
@@ -337,8 +363,7 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
             .tun
             .route_exclude_address
             .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter_map(|s| normalize_cidr(s))
             .collect();
         if !excludes.is_empty() {
             tun.insert("route_exclude_address".into(), json!(excludes));
@@ -788,7 +813,11 @@ fn build_route_rules(
         .dns
         .hosts
         .iter()
-        .filter(|h| h.enabled && !h.domain.trim().is_empty() && !h.ip.trim().is_empty())
+        .filter(|h| {
+            h.enabled
+                && !h.domain.trim().is_empty()
+                && h.ip.trim().parse::<std::net::IpAddr>().is_ok()
+        })
         .map(|h| h.domain.trim().to_string())
         .collect();
     if !active_host_domains.is_empty() {
@@ -2112,5 +2141,181 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_file(&cfg_path);
         let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn compiles_per_domain_ipv4_and_ipv6_hosts_and_skips_invalid() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.dns.hosts = vec![
+            crate::HostEntry {
+                id: "h1".into(),
+                domain: "v4.local".into(),
+                ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            crate::HostEntry {
+                id: "h2".into(),
+                domain: "v6.local".into(),
+                ip: "::1".into(),
+                enabled: true,
+            },
+            crate::HostEntry {
+                id: "h3".into(),
+                domain: "bad.local".into(),
+                ip: "not-an-ip".into(),
+                enabled: true,
+            },
+        ];
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let dns_rules = compiled["dns"]["rules"].as_array().unwrap();
+        let predefined: Vec<&Value> = dns_rules
+            .iter()
+            .filter(|r| r["action"] == "predefined")
+            .collect();
+        assert_eq!(predefined.len(), 2, "expected 2 separate predefined host rules");
+        assert_eq!(predefined[0]["domain"], json!(["v4.local"]));
+        assert_eq!(predefined[0]["answer"], json!(["v4.local. 300 IN A 127.0.0.1"]));
+        assert_eq!(predefined[1]["domain"], json!(["v6.local"]));
+        assert_eq!(predefined[1]["answer"], json!(["v6.local. 300 IN AAAA ::1"]));
+
+        let route_rules = compiled["route"]["rules"].as_array().unwrap();
+        let resolve = route_rules.iter().find(|r| r["action"] == "resolve").unwrap();
+        assert_eq!(resolve["domain"], json!(["v4.local", "v6.local"]));
+    }
+
+    #[test]
+    fn normalizes_tun_route_exclude_address_and_invalid_fakeip() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.inbound_mode = InboundMode::Tun;
+        cfg.dns.fake_ip_enabled = true;
+        cfg.dns.fake_ip_inet4_range = "invalid-cidr".into();
+        cfg.tun.route_exclude_address = vec![
+            "10.0.0.1".into(),
+            "2001:db8::1".into(),
+            "192.168.0.0/16".into(),
+            "garbage".into(),
+            "999.0.0.1/24".into(),
+        ];
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let fakeip_srv = compiled["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-fakeip")
+            .unwrap();
+        assert_eq!(fakeip_srv["inet4_range"], json!("198.18.0.0/15"));
+
+        let tun = compiled["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(
+            tun["route_exclude_address"],
+            json!(["10.0.0.1/32", "2001:db8::1/128", "192.168.0.0/16"])
+        );
+    }
+
+    #[test]
+    fn live_singbox_check_all_8_protocols_zero_warnings() {
+        let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/sing-box");
+        if !bin.exists() {
+            eprintln!("skipping live_singbox_check_all_8_protocols_zero_warnings: assets/sing-box missing");
+            return;
+        }
+        let mut cfg = AppConfig::clean_default();
+        cfg.inbound_mode = InboundMode::Mixed;
+        cfg.mitm.enabled = true;
+        cfg.dns.fake_ip_enabled = true;
+        cfg.dns.hosts = vec![
+            crate::HostEntry {
+                id: "h1".into(),
+                domain: "v4.test".into(),
+                ip: "127.0.0.1".into(),
+                enabled: true,
+            },
+            crate::HostEntry {
+                id: "h2".into(),
+                domain: "v6.test".into(),
+                ip: "::1".into(),
+                enabled: true,
+            },
+        ];
+        let mk = |id: &str, tag: &str, proto: ProxyProtocol, secret: &str, method: &str, tls: bool| {
+            ProxyNode {
+                id: id.into(),
+                tag: tag.into(),
+                protocol: proto,
+                server: "1.1.1.1".into(),
+                port: 443,
+                password_or_uuid: secret.into(),
+                method_or_flow: method.into(),
+                tls,
+                sni: tls.then(|| "example.com".into()),
+                reality_public_key: None,
+                reality_short_id: None,
+                udp: proto.supports_udp(),
+                latency_ms: None,
+                skip_cert_verify: false,
+                network: None,
+                ws_path: None,
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: if matches!(proto, ProxyProtocol::Tuic) {
+                    vec!["h3".into()]
+                } else {
+                    Vec::new()
+                },
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
+                source_id: None,
+                detour: None,
+            }
+        };
+        let mut vless = mk("n3", "n-vless", ProxyProtocol::Vless, "11111111-1111-1111-1111-111111111111", "xtls-rprx-vision", true);
+        vless.reality_public_key = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+        vless.reality_short_id = Some("1234".into());
+        let mut vmess = mk("n4", "n-vmess", ProxyProtocol::Vmess, "11111111-1111-1111-1111-111111111111", "auto", true);
+        vmess.network = Some("grpc".into());
+        vmess.grpc_service_name = Some("gun".into());
+        let mut hy2 = mk("n5", "n-hy2", ProxyProtocol::Hysteria2, "pw", "", true);
+        hy2.obfs = Some("salamander".into());
+        hy2.obfs_password = Some("obfs".into());
+        let mut tr = mk("n2", "n-tr", ProxyProtocol::Trojan, "pw", "", true);
+        tr.network = Some("ws".into());
+        tr.ws_path = Some("/ws".into());
+        tr.ws_host = Some("example.com".into());
+
+        cfg.nodes = vec![
+            mk("n1", "n-ss", ProxyProtocol::Shadowsocks, "pw", "aes-256-gcm", false),
+            tr,
+            vless,
+            vmess,
+            hy2,
+            mk("n6", "n-tuic", ProxyProtocol::Tuic, "11111111-1111-1111-1111-111111111111", "pw", true),
+            mk("n7", "n-socks", ProxyProtocol::Socks5, "p", "u", false),
+            mk("n8", "n-http", ProxyProtocol::Http, "p", "u", true),
+        ];
+        if let Some(g) = cfg.policy_groups.iter_mut().find(|g| g.tag == "Proxy") {
+            g.members = cfg.nodes.iter().map(|n| n.tag.clone()).collect();
+            g.selected = "n-ss".into();
+        }
+        let cache_path = std::env::temp_dir().join(format!("netprism-8p-{}.db", std::process::id()));
+        let cfg_path = std::env::temp_dir().join(format!("netprism-8p-{}.json", std::process::id()));
+        let compiled = SingBoxCompiler::compile_with_cache_path(&cfg, Some(&cache_path));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&cfg_path)
+            .output()
+            .expect("run sing-box check");
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&cache_path);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "sing-box check failed: {}", stderr);
+        assert!(stderr.trim().is_empty(), "expected zero deprecation warnings, got: {}", stderr);
     }
 }

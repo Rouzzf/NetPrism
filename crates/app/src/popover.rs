@@ -328,6 +328,7 @@ impl Render for TrayPopoverView {
         let profiles = app_ref.profile_store.profiles.clone();
         let active_profile_id = app_ref.profile_store.active_id.clone();
         let groups: Vec<_> = app_ref.config.policy_groups.clone();
+        let all_nodes: Vec<_> = app_ref.config.nodes.clone();
         let latency_map: std::collections::HashMap<String, Option<u32>> = app_ref
             .config
             .nodes
@@ -573,6 +574,7 @@ impl Render for TrayPopoverView {
                                     .children(groups.into_iter().map(|grp| {
                                         let gid = grp.id.clone();
                                         let sel = grp.selected.clone();
+                                        let resolved_members = grp.resolve_members(&all_nodes);
                                         div()
                                             .flex()
                                             .flex_col()
@@ -590,7 +592,7 @@ impl Render for TrayPopoverView {
                                                     .flex_row()
                                                     .flex_wrap()
                                                     .gap_1()
-                                                    .children(grp.members.into_iter().take(12).map(|m| {
+                                                    .children(resolved_members.into_iter().take(12).map(|m| {
                                                         let is_active = m == sel;
                                                         let lat = latency_map.get(&m).copied().flatten();
                                                         let gid_c = gid.clone();

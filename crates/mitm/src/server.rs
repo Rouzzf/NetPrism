@@ -86,6 +86,26 @@ struct ProxyCtx {
     tls_connector: TlsConnector,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EgressDecision {
+    Block,
+    Socks(SocketAddr, String),
+    Direct,
+}
+
+fn looks_like_http1_request(buf: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"PATCH ",
+        b"HEAD ",
+        b"OPTIONS ",
+    ];
+    METHODS.iter().any(|m| buf.starts_with(m))
+}
+
 impl ProxyCtx {
     fn log(&self, level: LogLevel, msg: impl Into<String>) {
         if let Some(hub) = &self.log_hub {
@@ -93,25 +113,24 @@ impl ProxyCtx {
         }
     }
 
-    fn resolve_egress(&self, host: &str, process_name: Option<&str>) -> Option<(SocketAddr, String)> {
-        if let Some(flag) = &self.egress_socks_enabled {
-            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-        }
-        let addr = self.egress_socks_addr?;
+    fn resolve_egress(&self, host: &str, process_name: Option<&str>) -> EgressDecision {
         let raw_tag = self
             .route_config
             .as_ref()
             .and_then(|rc| rc.read().ok())
-            .map(|cfg| evaluate_route_with_process(&cfg, host, process_name).outbound)
-            .unwrap_or_else(|| "DIRECT".into());
-        let tag = if raw_tag == "BLOCK" {
-            "DIRECT".into()
-        } else {
-            raw_tag
+            .map(|cfg| evaluate_route_with_process(&cfg, host, process_name).outbound);
+        if raw_tag.as_deref() == Some("BLOCK") {
+            return EgressDecision::Block;
+        }
+        if let Some(flag) = &self.egress_socks_enabled {
+            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return EgressDecision::Direct;
+            }
+        }
+        let Some(addr) = self.egress_socks_addr else {
+            return EgressDecision::Direct;
         };
-        Some((addr, tag))
+        EgressDecision::Socks(addr, raw_tag.unwrap_or_else(|| "DIRECT".into()))
     }
 }
 
@@ -414,6 +433,34 @@ async fn handle_connect_tunnel(
 ) -> Result<()> {
     let (host, port) = split_host_port(&authority, 443);
 
+    // Enforce route BLOCK immediately before touching upstream or terminating TLS.
+    if matches!(
+        ctx.resolve_egress(&host, process_name.as_deref()),
+        EgressDecision::Block
+    ) {
+        ctx.log(
+            LogLevel::Info,
+            format!("分流规则拦截 CONNECT (Route BLOCK): {}:{}", host, port),
+        );
+        record_exchange(
+            &ctx,
+            "CONNECT".into(),
+            "tcp".into(),
+            host,
+            format!(":{}", port),
+            403,
+            vec![],
+            vec![],
+            b"",
+            b"Blocked by Route Rule",
+            0,
+            true,
+            Some("Route BLOCK".into()),
+            (*process_name).clone(),
+        );
+        return Ok(());
+    }
+
     // Check Surge `[MITM] hostname` rules (global + enabled modules); negative entries passthrough raw TLS.
     let effective_hostnames: Vec<String> = ctx
         .route_config
@@ -433,12 +480,12 @@ async fn handle_connect_tunnel(
             LogLevel::Debug,
             format!("TLS 透传 (Hostname 排除 + TCP 抓包): {}:{}", host, port),
         );
-        let dynamic_egress = ctx.resolve_egress(&host, process_name.as_deref());
-        let upstream = match dynamic_egress {
-            Some((socks_addr, auth_user)) => {
+        let upstream = match ctx.resolve_egress(&host, process_name.as_deref()) {
+            EgressDecision::Block => return Ok(()),
+            EgressDecision::Socks(socks_addr, auth_user) => {
                 connect_via_socks5(socks_addr, &auth_user, "np", &host, port).await?
             }
-            None => TcpStream::connect((host.as_str(), port)).await?,
+            EgressDecision::Direct => TcpStream::connect((host.as_str(), port)).await?,
         };
         crate::tcp_capture::relay_and_capture_tcp(
             TokioIo::new(upgraded),
@@ -454,7 +501,10 @@ async fn handle_connect_tunnel(
         return Ok(());
     }
 
-    // Peek first byte of upgraded CONNECT stream: non-TLS (not 0x16) falls back cleanly to raw TCP capture!
+    // Peek first byte of upgraded CONNECT stream:
+    // - 0x16 -> TLS ClientHello (MITM h2/h1)
+    // - HTTP/1.x method -> plain HTTP inside CONNECT (e.g. sing-box mitm-in on port 80/8080)
+    // - Anything else -> raw TCP capture
     let mut client_io = TokioIo::new(upgraded);
     let mut first_buf = [0u8; 4096];
     let first_n = tokio::time::timeout(Duration::from_secs(5), client_io.read(&mut first_buf))
@@ -465,16 +515,50 @@ async fn handle_connect_tunnel(
     }
     let initial = first_buf[..first_n].to_vec();
     if initial[0] != 0x16 {
+        if looks_like_http1_request(&initial) {
+            ctx.log(
+                LogLevel::Debug,
+                format!("CONNECT 隧道内检测到明文 HTTP/1.x，启用完整 HTTP 抓包改写: {}:{}", host, port),
+            );
+            let prefixed = PrefixedStream {
+                prefix: initial,
+                pos: 0,
+                inner: client_io,
+            };
+            let host_arc = Arc::new(host);
+            let service = service_fn(move |req: Request<Incoming>| {
+                let c = ctx.clone();
+                let h = Arc::clone(&host_arc);
+                let p = Arc::clone(&process_name);
+                async move {
+                    let path = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_else(|| "/".into());
+                    let resp =
+                        forward_and_capture(req, "http", &h, port, &path, &c, p.as_deref()).await;
+                    Ok::<_, hyper::Error>(resp)
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .preserve_header_case(true)
+                .serve_connection(TokioIo::new(prefixed), service)
+                .with_upgrades()
+                .await
+                .map_err(|e| anyhow::anyhow!("MITM CONNECT plain HTTP tunnel error: {}", e))?;
+            return Ok(());
+        }
         ctx.log(
             LogLevel::Debug,
             format!("非 TLS 隧道，自动切为原始 TCP 抓包: {}:{}", host, port),
         );
-        let dynamic_egress = ctx.resolve_egress(&host, process_name.as_deref());
-        let upstream = match dynamic_egress {
-            Some((socks_addr, auth_user)) => {
+        let upstream = match ctx.resolve_egress(&host, process_name.as_deref()) {
+            EgressDecision::Block => return Ok(()),
+            EgressDecision::Socks(socks_addr, auth_user) => {
                 connect_via_socks5(socks_addr, &auth_user, "np", &host, port).await?
             }
-            None => TcpStream::connect((host.as_str(), port)).await?,
+            EgressDecision::Direct => TcpStream::connect((host.as_str(), port)).await?,
         };
         crate::tcp_capture::relay_and_capture_tcp(
             client_io,
@@ -542,13 +626,31 @@ async fn handle_websocket_upgrade(
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
 
-    let dynamic_egress = ctx.resolve_egress(host, process_name);
-
-    let tcp_res = match dynamic_egress {
-        Some((socks_addr, auth_user)) => {
+    let tcp_res = match ctx.resolve_egress(host, process_name) {
+        EgressDecision::Block => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            record_exchange(
+                ctx,
+                method_str,
+                ws_scheme.to_string(),
+                host.to_string(),
+                path.to_string(),
+                403,
+                req_headers,
+                vec![],
+                b"",
+                b"Blocked by Route Rule",
+                duration_ms,
+                true,
+                Some("Route BLOCK".into()),
+                process_name.map(|s| s.to_string()),
+            );
+            return error_response(StatusCode::FORBIDDEN, "Blocked by Route Rule".into());
+        }
+        EgressDecision::Socks(socks_addr, auth_user) => {
             connect_via_socks5(socks_addr, &auth_user, "np", host, port).await
         }
-        None => TcpStream::connect((host, port)).await.map_err(Into::into),
+        EgressDecision::Direct => TcpStream::connect((host, port)).await.map_err(Into::into),
     };
     let tcp = match tcp_res {
         Ok(s) => s,
@@ -1205,7 +1307,34 @@ async fn forward_and_capture(
         };
 
     // 4. Dynamically evaluate target outbound (including OS process attribution!) for SOCKS5 `auth_user` egress.
-    let dynamic_egress = ctx.resolve_egress(host, process_name);
+    let dynamic_egress = match ctx.resolve_egress(host, process_name) {
+        EgressDecision::Block => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let body = b"Blocked by Route Rule";
+            let id = record_exchange(
+                ctx,
+                method_str,
+                scheme.to_string(),
+                host.to_string(),
+                effective_path,
+                StatusCode::FORBIDDEN.as_u16(),
+                req_headers,
+                vec![],
+                &req_body_bytes,
+                body,
+                duration_ms,
+                true,
+                Some("Route BLOCK".into()),
+                process_name.map(|s| s.to_string()),
+            );
+            if let Ok(mut st) = ctx.store.write() {
+                st.set_http_version(id, http_ver_str);
+            }
+            return error_response(StatusCode::FORBIDDEN, "Blocked by Route Rule".into());
+        }
+        EgressDecision::Socks(addr, tag) => Some((addr, tag)),
+        EgressDecision::Direct => None,
+    };
 
     let upstream_result = send_upstream_request(
         &ctx.tls_connector,
@@ -3472,5 +3601,362 @@ mod tests {
         let _ = upstream_task.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::remove_dir_all(&tmp_dir2);
+    }
+
+    #[tokio::test]
+    async fn live_mitm_connect_plain_http_captures_and_rewrites() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"msg":"orig"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "netprism-connect-http-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ca = Arc::new(CaAuthority::load_or_create(&tmp_dir).unwrap());
+        let store = Arc::new(RwLock::new(CaptureStore::new(16, 4096, tmp_dir.join("spill"))));
+        let rules = Arc::new(RwLock::new(vec![RewriteRule {
+            id: "rw-http-connect".into(),
+            name: "Rewrite CONNECT HTTP".into(),
+            enabled: true,
+            host_contains: "127.0.0.1".into(),
+            path_contains: "/hello".into(),
+            add_request_headers: vec![],
+            del_request_headers: vec![],
+            add_response_headers: vec![("x-netprism-connect-http".into(), "ok".into())],
+            del_response_headers: vec![],
+            map_local_status: None,
+            map_local_body: None,
+            map_local_content_type: None,
+            map_remote_url: None,
+            body_replace_from: Some("orig".into()),
+            body_replace_to: Some("patched".into()),
+            script: None,
+            script_url: None,
+            url_regex: None,
+            url_redirect: None,
+            url_redirect_status: None,
+            reject: false,
+        }]));
+        let handle = start_mitm_server(MitmServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ca,
+            store: Arc::clone(&store),
+            rules,
+            breakpoints: Arc::new(RwLock::new(Vec::new())),
+            breakpoint_hub: Arc::new(BreakpointHub::new()),
+            egress_socks_addr: None,
+            egress_socks_enabled: None,
+            route_config: None,
+            events_tx: None,
+            log_hub: None,
+            kv_path: None,
+        })
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(handle.local_addr()).await.unwrap();
+        let connect_req = format!(
+            "CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+            upstream_addr, upstream_addr
+        );
+        client.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut head_buf = [0u8; 256];
+        let n = client.read(&mut head_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&head_buf[..n]).contains("200 OK"));
+
+        // Send plain HTTP/1.1 inside CONNECT (exact format sing-box mitm-in uses for port 80/8080).
+        let inner_req = format!(
+            "GET /hello HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            upstream_addr
+        );
+        client.write_all(inner_req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK"), "resp={}", resp);
+        assert!(resp.to_ascii_lowercase().contains("x-netprism-connect-http: ok"), "resp={}", resp);
+        assert!(resp.contains("patched"), "resp={}", resp);
+
+        let entries = store.read().unwrap().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].scheme, "http");
+        assert_eq!(entries[0].method, "GET");
+        assert_eq!(entries[0].path, "/hello");
+        assert_eq!(entries[0].status, 200);
+        assert!(entries[0].rewritten);
+
+        handle.stop();
+        let _ = upstream_task.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_mitm_enforces_route_block_on_http_and_connect() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "netprism-route-block-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ca = Arc::new(CaAuthority::load_or_create(&tmp_dir).unwrap());
+        let store = Arc::new(RwLock::new(CaptureStore::new(16, 4096, tmp_dir.join("spill"))));
+        let mut cfg = AppConfig::clean_default();
+        cfg.route_rules.push(netprism_core::RouteRule {
+            id: "r-block".into(),
+            kind: netprism_core::RuleKind::DomainSuffix,
+            pattern: "blocked.test".into(),
+            target_outbound: "BLOCK".into(),
+            note: "test block".into(),
+            enabled: true,
+            source_id: None,
+        });
+        let handle = start_mitm_server(MitmServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ca,
+            store: Arc::clone(&store),
+            rules: Arc::new(RwLock::new(Vec::new())),
+            breakpoints: Arc::new(RwLock::new(Vec::new())),
+            breakpoint_hub: Arc::new(BreakpointHub::new()),
+            egress_socks_addr: None,
+            egress_socks_enabled: None,
+            route_config: Some(Arc::new(RwLock::new(cfg))),
+            events_tx: None,
+            log_hub: None,
+            kv_path: None,
+        })
+        .await
+        .unwrap();
+
+        // 1. Plain HTTP request to blocked domain must return 403.
+        let mut c1 = TcpStream::connect(handle.local_addr()).await.unwrap();
+        c1.write_all(b"GET http://ad.blocked.test/track HTTP/1.1\r\nHost: ad.blocked.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).await.unwrap();
+        assert!(r1.contains("403 Forbidden"), "expected 403, got: {}", r1);
+
+        // 2. CONNECT tunnel to blocked domain must close immediately without connecting upstream.
+        let mut c2 = TcpStream::connect(handle.local_addr()).await.unwrap();
+        c2.write_all(b"CONNECT ad.blocked.test:443 HTTP/1.1\r\nHost: ad.blocked.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 256];
+        let _ = c2.read(&mut head).await;
+        let mut tail = [0u8; 64];
+        let tail_n = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail_n, 0, "expected blocked CONNECT tunnel to close immediately");
+
+        let entries = store.read().unwrap().entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.method == "GET" && e.status == 403 && e.matched_rule.as_deref() == Some("Route BLOCK")));
+        assert!(entries.iter().any(|e| e.method == "CONNECT" && e.status == 403 && e.matched_rule.as_deref() == Some("Route BLOCK")));
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_singbox_plus_mitm_full_chain_e2e() {
+        let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/sing-box");
+        if !bin.exists() {
+            eprintln!("skipping live_singbox_plus_mitm_full_chain_e2e: assets/sing-box missing");
+            return;
+        }
+
+        // Ephemeral upstream HTTP origin server.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"via":"upstream-raw"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let alloc_port = || -> u16 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mixed_port = alloc_port();
+        let egress_port = alloc_port();
+        let clash_port = alloc_port();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "netprism-sb-mitm-e2e-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ca = Arc::new(CaAuthority::load_or_create(&tmp_dir).unwrap());
+        let store = Arc::new(RwLock::new(CaptureStore::new(32, 4096, tmp_dir.join("spill"))));
+
+        let mut cfg = AppConfig::clean_default();
+        cfg.proxy_enabled = true;
+        cfg.mode = netprism_core::ProxyMode::Rule;
+        cfg.inbound_mode = netprism_core::InboundMode::SystemProxy;
+        cfg.mixed_port = mixed_port;
+        cfg.clash_api_port = clash_port;
+        cfg.mitm.enabled = true;
+        cfg.mitm.capture_all_http = true;
+        cfg.mitm.egress_socks_port = egress_port;
+        cfg.tun.direct_private_ip = false;
+        cfg.dns.fake_ip_enabled = false;
+        cfg.dns.bypass_cn_dns = false;
+        cfg.route_rules.push(netprism_core::RouteRule {
+            id: "r-ads".into(),
+            kind: netprism_core::RuleKind::DomainSuffix,
+            pattern: "ads.e2e.test".into(),
+            target_outbound: "BLOCK".into(),
+            note: "block ads".into(),
+            enabled: true,
+            source_id: None,
+        });
+        cfg.route_rules.push(netprism_core::RouteRule {
+            id: "r-app".into(),
+            kind: netprism_core::RuleKind::Domain,
+            pattern: "app.e2e.test".into(),
+            target_outbound: "DIRECT".into(),
+            note: "direct app".into(),
+            enabled: true,
+            source_id: None,
+        });
+
+        let rules = Arc::new(RwLock::new(vec![RewriteRule {
+            id: "rw-e2e".into(),
+            name: "E2E Map Remote + Rewrite".into(),
+            enabled: true,
+            host_contains: "app.e2e.test".into(),
+            path_contains: "/ping".into(),
+            add_request_headers: vec![],
+            del_request_headers: vec![],
+            add_response_headers: vec![("x-netprism-e2e".into(), "full-chain".into())],
+            del_response_headers: vec![],
+            map_local_status: None,
+            map_local_body: None,
+            map_local_content_type: None,
+            map_remote_url: Some(format!("http://{}/ping", upstream_addr)),
+            body_replace_from: Some("upstream-raw".into()),
+            body_replace_to: Some("mitm-rewritten".into()),
+            script: None,
+            script_url: None,
+            url_regex: None,
+            url_redirect: None,
+            url_redirect_status: None,
+            reject: false,
+        }]));
+
+        let mitm_handle = start_mitm_server(MitmServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ca,
+            store: Arc::clone(&store),
+            rules,
+            breakpoints: Arc::new(RwLock::new(Vec::new())),
+            breakpoint_hub: Arc::new(BreakpointHub::new()),
+            egress_socks_addr: Some(format!("127.0.0.1:{}", egress_port).parse().unwrap()),
+            egress_socks_enabled: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            route_config: Some(Arc::new(RwLock::new(cfg.clone()))),
+            events_tx: None,
+            log_hub: None,
+            kv_path: None,
+        })
+        .await
+        .unwrap();
+        cfg.mitm.listen_port = mitm_handle.local_addr().port();
+
+        let cache_path = tmp_dir.join("sb-cache.db");
+        let cfg_path = tmp_dir.join("sb-cfg.json");
+        let compiled = netprism_core::SingBoxCompiler::compile_with_cache_path(&cfg, Some(&cache_path));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+
+        let mut sb = std::process::Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sing-box");
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect(("127.0.0.1", mixed_port)).is_ok()
+                && std::net::TcpStream::connect(("127.0.0.1", egress_port)).is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "sing-box did not become ready in time");
+
+        // 1. Send HTTP on port 8080 through sing-box mixed-in -> mitm-in -> netprism-mitm
+        //    -> Map Remote + Rewrite -> mitm-egress-in -> sing-box DIRECT -> upstream origin.
+        let mut c1 = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
+        c1.write_all(
+            b"GET http://app.e2e.test:8080/ping HTTP/1.1\r\nHost: app.e2e.test:8080\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = String::new();
+        tokio::time::timeout(Duration::from_secs(5), c1.read_to_string(&mut r1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1.contains("200 OK"), "full chain r1={}", r1);
+        assert!(r1.to_ascii_lowercase().contains("x-netprism-e2e: full-chain"), "r1={}", r1);
+        assert!(r1.contains("mitm-rewritten"), "r1={}", r1);
+
+        // 2. Send HTTP to blocked domain through sing-box -> netprism-mitm must enforce 403 BLOCK.
+        let mut c2 = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
+        c2.write_all(
+            b"GET http://ads.e2e.test:8080/track HTTP/1.1\r\nHost: ads.e2e.test:8080\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r2 = String::new();
+        tokio::time::timeout(Duration::from_secs(5), c2.read_to_string(&mut r2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !r2.contains("200 OK")
+                && !r2.contains("upstream-raw")
+                && (r2.contains("403 Forbidden") || r2.contains("502 Bad Gateway")),
+            "expected blocked response (403 or 502 from sing-box after MITM close), got r2={}",
+            r2
+        );
+
+        let entries = store.read().unwrap().entries();
+        assert!(entries.iter().any(|e| e.host == "app.e2e.test" && e.scheme == "http" && e.status == 200 && e.rewritten));
+        assert!(entries.iter().any(|e| e.host == "ads.e2e.test" && e.status == 403 && e.matched_rule.as_deref() == Some("Route BLOCK")));
+
+        let _ = sb.kill();
+        let _ = sb.wait();
+        mitm_handle.stop();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

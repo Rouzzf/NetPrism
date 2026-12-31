@@ -474,7 +474,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                     let tag_set = group.tag.clone();
                     let can_delete_grp = group.tag != "Proxy";
 
-                    let mut members = group.members;
+                    let mut members = group.resolve_members(&app.config.nodes);
                     members.retain(|m| {
                         let match_q = search_q.is_empty()
                             || m.to_ascii_lowercase().contains(&search_q);

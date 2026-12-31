@@ -35,10 +35,24 @@ impl SingBoxSupervisor {
     }
 
     pub fn write_config(&self, config: &Value) -> Result<PathBuf> {
+        let mut effective = config.clone();
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent)?;
+            // Isolate cache_file inside this supervisor's work_dir so a root
+            // LaunchDaemon never leaves a root-owned cache DB in the user's data dir.
+            if let Some(cache_obj) = effective
+                .get_mut("experimental")
+                .and_then(|e| e.get_mut("cache_file"))
+                .and_then(|c| c.as_object_mut())
+            {
+                let isolated_cache = parent.join("sing-box-cache.db");
+                cache_obj.insert(
+                    "path".into(),
+                    serde_json::json!(isolated_cache.to_string_lossy().to_string()),
+                );
+            }
         }
-        let pretty = serde_json::to_string_pretty(config)?;
+        let pretty = serde_json::to_string_pretty(&effective)?;
         std::fs::write(&self.config_path, pretty)
             .with_context(|| format!("failed to write {}", self.config_path.display()))?;
         Ok(self.config_path.clone())
@@ -212,6 +226,26 @@ mod tests {
         assert!(written.exists());
         let raw = std::fs::read_to_string(&written).unwrap();
         assert!(raw.contains("mitm-egress-in"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrites_cache_file_path_into_supervisor_workdir() {
+        let dir = std::env::temp_dir().join(format!("netprism-daemon-cache-{}", std::process::id()));
+        let user_cache = std::env::temp_dir().join("user-owned-dir/sing-box-cache.db");
+        let supervisor = SingBoxSupervisor::new(&dir);
+        let cfg = SingBoxCompiler::compile_with_cache_path(
+            &AppConfig::sample_default(),
+            Some(&user_cache),
+        );
+        let written = supervisor.write_config(&cfg).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&written).unwrap()).unwrap();
+        let expected = dir.join("sing-box-cache.db").to_string_lossy().to_string();
+        assert_eq!(
+            parsed["experimental"]["cache_file"]["path"].as_str(),
+            Some(expected.as_str())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -261,7 +261,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .children(groups.into_iter().map(|grp| {
                     let gid = grp.id.clone();
                     let sel = grp.selected.clone();
-                    let total_members = grp.members.len();
+                    let resolved_members = grp.resolve_members(&app.config.nodes);
+                    let total_members = resolved_members.len();
                     let overflow = total_members.saturating_sub(8);
                     div()
                         .flex()
@@ -284,7 +285,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                         .text_color(theme::text_primary())
                                         .child(grp.tag),
                                 )
-                                .children(grp.members.into_iter().take(8).map(|m| {
+                                .children(resolved_members.into_iter().take(8).map(|m| {
                                     let is_active = m == sel;
                                     let lat = latency_map.get(&m).copied().flatten();
                                     let gid_c = gid.clone();
