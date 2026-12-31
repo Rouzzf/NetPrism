@@ -15,19 +15,92 @@ use components::{
 };
 use gpui::{
     App, Bounds, Context, Entity, Focusable, FontWeight, Global, InteractiveElement, IntoElement,
-    KeyDownEvent, Menu, MenuItem, MouseMoveEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, actions, div, hsla,
-    point, prelude::*, px, rgb, size,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, MouseMoveEvent, OsAction, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, actions,
+    div, hsla, point, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use icons::{IconKind, icon};
-use netprism_core::RuleKind;
+use netprism_core::{ProxyProtocol, RuleKind};
 use state::{
     ActiveModal, ActiveTab, ContextMenuState, ContextMenuTarget, NetPrismApp, PickerTarget,
     ToolkitSubTab,
 };
 
-actions!(netprism, [QuitApp]);
+actions!(
+    netprism,
+    [
+        QuitApp,
+        CloseWindow,
+        HideApp,
+        HideOthers,
+        MinimizeWindow,
+        OpenMainWindow,
+        OpenSettings,
+        ToggleProxyAction,
+        TestLatencyAction,
+        ToggleMitmAction,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
+    ]
+);
+
+pub fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "NetPrism".into(),
+            items: vec![
+                MenuItem::action(i18n::t("偏好设置..."), OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action(i18n::t("隐藏 NetPrism"), HideApp),
+                MenuItem::action(i18n::t("隐藏其他"), HideOthers),
+                MenuItem::separator(),
+                MenuItem::action(i18n::t("退出 NetPrism"), QuitApp),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: i18n::t("文件").into(),
+            items: vec![
+                MenuItem::action(i18n::t("打开 NetPrism 主界面"), OpenMainWindow),
+                MenuItem::separator(),
+                MenuItem::action(i18n::t("关闭窗口"), CloseWindow),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: i18n::t("编辑").into(),
+            items: vec![
+                MenuItem::os_action(i18n::t("撤销"), EditUndo, OsAction::Undo),
+                MenuItem::os_action(i18n::t("重做"), EditRedo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action(i18n::t("剪切"), EditCut, OsAction::Cut),
+                MenuItem::os_action(i18n::t("复制"), EditCopy, OsAction::Copy),
+                MenuItem::os_action(i18n::t("粘贴"), EditPaste, OsAction::Paste),
+                MenuItem::os_action(i18n::t("全选"), EditSelectAll, OsAction::SelectAll),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: i18n::t("代理").into(),
+            items: vec![
+                MenuItem::action(i18n::t("切换代理总开关"), ToggleProxyAction),
+                MenuItem::action(i18n::t("一键测速"), TestLatencyAction),
+                MenuItem::action(i18n::t("切换 MITM 抓包"), ToggleMitmAction),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: i18n::t("窗口").into(),
+            items: vec![MenuItem::action(i18n::t("最小化"), MinimizeWindow)],
+            disabled: false,
+        },
+    ]
+}
 
 pub struct SharedAppState(pub Entity<NetPrismApp>);
 impl Global for SharedAppState {}
@@ -570,9 +643,12 @@ impl Render for NetPrismApp {
                             .items_center()
                             .justify_between()
                             .gap_4()
-                            // Left: Sidebar toggle + Bold macOS page title + subtle status hint
+                            // Left: Sidebar toggle + Bold macOS page title + truncated status hint
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -582,6 +658,7 @@ impl Render for NetPrismApp {
                                             .id("btn-topbar-sidebar-toggle")
                                             .w(px(28.0))
                                             .h(px(28.0))
+                                            .flex_shrink_0()
                                             .rounded_lg()
                                             .bg(theme::bg_group())
                                             .border_1()
@@ -599,6 +676,7 @@ impl Render for NetPrismApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_primary())
@@ -606,14 +684,18 @@ impl Render for NetPrismApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
                                             .child(i18n::tr(&self.status_banner)),
                                     ),
                             )
-                            // Right: Only 3 sleek Apple controls (⌘K Search, Mode Pill, Theme)
+                            // Right: Fixed-width Apple controls (NEVER pushed off-screen)
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -840,8 +922,10 @@ impl Render for NetPrismApp {
                             )
                             .child(
                                 div()
+                                    .max_w(px(520.0))
+                                    .truncate()
                                     .text_color(theme::text_secondary())
-                                    .child(self.status_banner.clone()),
+                                    .child(i18n::tr(&self.status_banner)),
                             ),
                     ),
             )
@@ -864,14 +948,17 @@ fn render_overlays(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
     // Dedicated full-screen backdrop layer BEHIND every modal/dropdown/menu so clicks
     // inside cards NEVER accidentally bubble to close the modal!
     let mut root = div()
+        .id("overlay-root")
         .absolute()
         .inset_0()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id("overlay-backdrop")
                 .absolute()
                 .inset_0()
                 .bg(hsla(0.0, 0.0, 0.0, if dim { 0.45 } else { 0.02 }))
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     // If a sub-picker is open above a modal, ONLY close the sub-picker!
                     if this.active_picker.is_some() && this.active_modal.is_some() {
@@ -1224,7 +1311,9 @@ fn render_toast_stack(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
             };
             div()
                 .id(SharedString::from(format!("toast-{}", tid)))
-                .w(px(300.0))
+                .w(px(360.0))
+                .max_w(px(360.0))
+                .overflow_hidden()
                 .px_3()
                 .py_2()
                 .rounded_xl()
@@ -1247,6 +1336,8 @@ fn render_toast_stack(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
@@ -2224,12 +2315,143 @@ fn render_policy_picker_modal(
         .value()
         .trim()
         .to_ascii_lowercase();
-    let tags: Vec<String> = app
+    let match_q = |s: &str| q.is_empty() || s.to_ascii_lowercase().contains(&q);
+
+    let core_groups: Vec<String> = app
         .config
-        .outbound_tags()
-        .into_iter()
-        .filter(|t| q.is_empty() || t.to_ascii_lowercase().contains(&q))
+        .policy_groups
+        .iter()
+        .map(|g| g.tag.clone())
+        .filter(|t| match_q(t))
         .collect();
+    let region_groups: Vec<(String, Option<u32>)> = app
+        .config
+        .dynamic_region_groups()
+        .into_iter()
+        .filter(|(r, _)| match_q(r.auto_tag) || match_q(r.name_zh))
+        .map(|(r, members)| {
+            let best_ms = members
+                .iter()
+                .filter_map(|m| app.config.nodes.iter().find(|n| n.tag == *m)?.latency_ms)
+                .min();
+            (r.auto_tag.to_string(), best_ms)
+        })
+        .collect();
+    let basics: Vec<&'static str> = ["DIRECT", "BLOCK"]
+        .into_iter()
+        .filter(|t| match_q(t))
+        .collect();
+    let nodes: Vec<_> = app
+        .config
+        .nodes
+        .iter()
+        .filter(|n| {
+            !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                && app.config.is_node_source_enabled(n)
+                && !netprism_core::is_info_dummy_node(&n.tag)
+                && match_q(&n.tag)
+        })
+        .cloned()
+        .collect();
+
+    let sec_hdr = |lbl: &'static str| {
+        div()
+            .px_2()
+            .pt_2()
+            .pb_0p5()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_tertiary())
+            .child(lbl)
+    };
+
+    let row_item = |tag: String, badge: String, badge_color: gpui::Rgba, ico: IconKind, ico_color: gpui::Rgba, cx: &mut Context<NetPrismApp>| {
+        let tag_pick = tag.clone();
+        div()
+            .id(SharedString::from(format!("pick-opt-{}", tag)))
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .hover(|s| s.bg(theme::bg_row_hover()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.apply_picker_choice(&tag_pick);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(ico, 13.0, ico_color))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .child(tag),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono_font())
+                    .text_xs()
+                    .text_color(badge_color)
+                    .child(badge),
+            )
+    };
+
+    let mut list_els: Vec<gpui::AnyElement> = Vec::new();
+    if !core_groups.is_empty() {
+        list_els.push(sec_hdr(crate::i18n::t("核心策略")).into_any_element());
+        for t in core_groups {
+            list_els.push(row_item(t, crate::i18n::t("策略组").into(), theme::sys_teal(), IconKind::Policy, theme::sys_teal(), cx).into_any_element());
+        }
+    }
+    if !region_groups.is_empty() {
+        list_els.push(sec_hdr(crate::i18n::t("按地区自动最快")).into_any_element());
+        for (t, ms) in region_groups {
+            let b = ms.map(|m| format!("{}ms", m)).unwrap_or_else(|| "URL-Test".into());
+            let bc = ms.map(|m| if m < 120 { theme::sys_green() } else { theme::sys_amber() }).unwrap_or_else(theme::text_tertiary);
+            list_els.push(row_item(t, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
+        }
+    }
+    if !basics.is_empty() {
+        list_els.push(sec_hdr(crate::i18n::t("基础出口")).into_any_element());
+        for t in basics {
+            let c = if t == "BLOCK" { theme::sys_red() } else { theme::sys_green() };
+            list_els.push(row_item(t.into(), if t == "BLOCK" { "REJECT".into() } else { "DIRECT".into() }, c, IconKind::Shield, c, cx).into_any_element());
+        }
+    }
+    if !nodes.is_empty() {
+        list_els.push(sec_hdr(crate::i18n::t("单个节点")).into_any_element());
+        for n in nodes {
+            let type_part = match (n.ip_type.as_deref(), n.isp_org.as_deref()) {
+                (Some(t), Some(o)) => format!("{}·{}", t, o),
+                (Some(t), None) => t.to_string(),
+                (None, Some(o)) => o.to_string(),
+                _ => n.protocol.short_label().to_string(),
+            };
+            let lat_part = n.latency_ms.map(|m| format!(" {}ms", m)).unwrap_or_default();
+            let b = format!("{}{}", type_part, lat_part);
+            let bc = if n.ip_type.as_deref() == Some("家宽") {
+                theme::sys_green()
+            } else {
+                theme::text_tertiary()
+            };
+            list_els.push(row_item(n.tag, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
+        }
+    }
 
     div()
         .id("policy-picker-wrap")
@@ -2238,6 +2460,7 @@ fn render_policy_picker_modal(
         .flex()
         .items_center()
         .justify_center()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| {
             this.active_picker = None;
             cx.notify();
@@ -2245,18 +2468,20 @@ fn render_policy_picker_modal(
         .child(
             div()
                 .id("policy-picker-card")
-                .w(px(380.0))
-                .max_h(px(440.0))
+                .w(px(400.0))
+                .max_h(px(480.0))
                 .p_3p5()
                 .rounded_xl()
                 .bg(theme::bg_group())
                 .border_1()
                 .border_color(theme::border_hairline())
+                .shadow_lg()
                 .flex()
                 .flex_col()
                 .gap_2p5()
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -2269,69 +2494,20 @@ fn render_policy_picker_modal(
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child(crate::i18n::t("选择策略组 / 出站节点")),
+                                .child(crate::i18n::t("选择分流出口")),
                         ),
                 )
                 .child(app.picker_search_input.clone())
                 .child(
                     div()
                         .id("picker-scroll-list")
-                        .max_h(px(310.0))
+                        .max_h(px(360.0))
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .children(tags.into_iter().map(|tag| {
-                            let is_grp = app.config.policy_groups.iter().any(|g| g.tag == tag);
-                            let tag_pick = tag.clone();
-                            div()
-                                .id(SharedString::from(format!("pick-opt-{}", tag)))
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .hover(|s| s.bg(theme::bg_row_hover()))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_picker_choice(&tag_pick);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(
-                                            if is_grp {
-                                                IconKind::Policy
-                                            } else {
-                                                IconKind::Zap
-                                            },
-                                            13.0,
-                                            if is_grp {
-                                                theme::sys_teal()
-                                            } else {
-                                                theme::sys_blue()
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(theme::text_primary())
-                                                .child(tag),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_tertiary())
-                                        .child(if is_grp { crate::i18n::t("策略组") } else { crate::i18n::t("节点") }),
-                                )
-                        })),
+                        .gap_0p5()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .children(list_els),
                 ),
         )
 }
@@ -2757,7 +2933,12 @@ fn main() {
 
     state::install_production_panic_hook(netprism_platform::default_data_dir());
 
-    let app = application().with_quit_mode(gpui::QuitMode::Default);
+    let quit_mode = if cfg!(target_os = "macos") {
+        gpui::QuitMode::Explicit
+    } else {
+        gpui::QuitMode::Default
+    };
+    let app = application().with_quit_mode(quit_mode);
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
             if let Some(shared) = cx.try_global::<SharedAppState>() {
@@ -2769,21 +2950,87 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
-            cx.on_action(|_: &QuitApp, cx| cx.quit());
-            cx.set_menus(vec![Menu {
-                name: "NetPrism".into(),
-                items: vec![MenuItem::action(i18n::t("退出 NetPrism"), QuitApp)],
-                disabled: false,
-            }]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-h", HideApp, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+            KeyBinding::new("cmd-m", MinimizeWindow, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-p", ToggleProxyAction, None),
+            KeyBinding::new("cmd-t", TestLatencyAction, None),
+            KeyBinding::new("cmd-shift-m", ToggleMitmAction, None),
+        ]);
 
-            let app_entity = cx.new(|cx| NetPrismApp::new(cx));
-            cx.set_global(SharedAppState(app_entity.clone()));
-            cx.set_menus(vec![Menu {
-                name: "NetPrism".into(),
-                items: vec![MenuItem::action(i18n::t("退出 NetPrism"), QuitApp)],
-                disabled: false,
-            }]);
-
-            open_main_window(cx, app_entity);
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &CloseWindow, cx| {
+            if let Some(w) = cx.active_window() {
+                let _ = w.update(cx, |_, window, _| window.remove_window());
+            }
         });
+        cx.on_action(|_: &MinimizeWindow, cx| {
+            if let Some(w) = cx.active_window() {
+                let _ = w.update(cx, |_, window, _| window.minimize_window());
+            }
+        });
+        cx.on_action(|_: &OpenMainWindow, cx| {
+            if cx.windows().is_empty() {
+                if let Some(shared) = cx.try_global::<SharedAppState>() {
+                    let entity = shared.0.clone();
+                    open_main_window(cx, entity);
+                }
+            } else {
+                cx.activate(true);
+            }
+        });
+        cx.on_action(|_: &OpenSettings, cx| {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                entity.update(cx, |a, cx| {
+                    a.active_tab = ActiveTab::DnsSettings;
+                    cx.notify();
+                });
+                if cx.windows().is_empty() {
+                    open_main_window(cx, entity);
+                } else {
+                    cx.activate(true);
+                }
+            }
+        });
+        cx.on_action(|_: &ToggleProxyAction, cx| {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                entity.update(cx, |a, cx| {
+                    a.toggle_proxy();
+                    cx.notify();
+                });
+            }
+        });
+        cx.on_action(|_: &TestLatencyAction, cx| {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                entity.update(cx, |a, cx| {
+                    a.run_latency_test();
+                    cx.notify();
+                });
+            }
+        });
+        cx.on_action(|_: &ToggleMitmAction, cx| {
+            if let Some(shared) = cx.try_global::<SharedAppState>() {
+                let entity = shared.0.clone();
+                entity.update(cx, |a, cx| {
+                    a.toggle_mitm();
+                    cx.notify();
+                });
+            }
+        });
+
+        let app_entity = cx.new(|cx| NetPrismApp::new(cx));
+        cx.set_global(SharedAppState(app_entity.clone()));
+        cx.set_menus(build_app_menus());
+
+        open_main_window(cx, app_entity);
+    });
 }

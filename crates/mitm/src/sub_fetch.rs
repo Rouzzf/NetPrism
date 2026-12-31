@@ -168,6 +168,144 @@ pub async fn fetch_subscription_full(
     Ok(fetched)
 }
 
+/// Fetches raw binary bytes (used for GitHub `sing-box` `.srs` rule-sets) with proxy fallback.
+pub async fn fetch_binary_url(raw_url: &str, proxy_candidates: &[String]) -> Result<Vec<u8>> {
+    let url = Url::parse(raw_url.trim()).context("无效的规则集 URL")?;
+    let host = url.host_str().context("URL 缺少主机名")?.to_string();
+    let default_port = if url.scheme() == "https" { 443 } else { 80 };
+    let port = url.port().unwrap_or(default_port);
+    let host_header = if port == default_port {
+        format_host_for_header(&host)
+    } else {
+        format!("{}:{}", format_host_for_header(&host), port)
+    };
+    let path_q = match url.query() {
+        Some(q) => format!("{}?{}", url.path(), q),
+        None => url.path().to_string(),
+    };
+
+    let mut routes: Vec<Option<String>> = vec![None];
+    for p in proxy_candidates {
+        let pt = p.trim();
+        if !pt.is_empty() && !routes.iter().any(|r| r.as_deref() == Some(pt)) {
+            routes.push(Some(pt.to_string()));
+        }
+    }
+
+    let mut last_err = String::from("无可用路由");
+    for proxy in routes {
+        let req_uri = if proxy
+            .as_deref()
+            .map(|p| p.starts_with("http://") || p.starts_with("https://"))
+            .unwrap_or(false)
+            && url.scheme() == "http"
+        {
+            url.as_str().to_string()
+        } else {
+            path_q.clone()
+        };
+        let attempt = async {
+            let (status, _hdrs, raw) = if url.scheme() == "https" {
+                send_https_attempt(
+                    &host,
+                    port,
+                    proxy.as_deref(),
+                    &req_uri,
+                    &host_header,
+                    "NetPrism/2.0",
+                    false,
+                )
+                .await?
+            } else {
+                let tcp = match proxy.as_deref() {
+                    Some(p) if p.starts_with("http://") || p.starts_with("https://") => {
+                        let p_url = Url::parse(p)?;
+                        let ph = p_url.host_str().context("无效代理主机")?;
+                        connect_timeout(ph, p_url.port().unwrap_or(80)).await?
+                    }
+                    Some(p) => connect_via_socks5(p, &host, port).await?,
+                    None => connect_timeout(&host, port).await?,
+                };
+                let req = build_get_request(&req_uri, &host_header, "NetPrism/2.0")?;
+                do_http1(tcp, req).await?
+            };
+            if !status.is_success() {
+                bail!("HTTP {}", status);
+            }
+            if raw.len() < 16 {
+                bail!("规则集内容过短");
+            }
+            let head = String::from_utf8_lossy(&raw[..raw.len().min(32)]).to_ascii_lowercase();
+            if head.contains("<!doctype") || head.contains("<html") {
+                bail!("返回了 HTML 页面");
+            }
+            Ok::<Vec<u8>, anyhow::Error>(raw.to_vec())
+        };
+        match tokio::time::timeout(Duration::from_secs(18), attempt).await {
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "请求超时".into(),
+        }
+    }
+    bail!("下载失败: {}", last_err)
+}
+
+/// Syncs official SagerNet `sing-box` binary `.srs` rule-sets from GitHub (with jsDelivr mirror fallback)
+/// into `dest_dir` atomically. Returns `(synced_count, failed_tags)`.
+pub async fn sync_github_rulesets(
+    items: &[(String, bool)], // (name, is_geoip)
+    dest_dir: &std::path::Path,
+    proxy_candidates: &[String],
+) -> (usize, Vec<String>) {
+    let _ = std::fs::create_dir_all(dest_dir);
+    let mut ok = 0usize;
+    let mut failed = Vec::new();
+    for (name, is_geoip) in items {
+        let norm = name.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "private" || norm == "lan" {
+            continue;
+        }
+        let (repo, prefix) = if *is_geoip {
+            ("sing-geoip", "geoip")
+        } else {
+            ("sing-geosite", "geosite")
+        };
+        let tag = format!("{}-{}", prefix, norm);
+        let urls = [
+            format!(
+                "https://raw.githubusercontent.com/SagerNet/{}/rule-set/{}.srs",
+                repo, tag
+            ),
+            format!(
+                "https://cdn.jsdelivr.net/gh/SagerNet/{}@rule-set/{}.srs",
+                repo, tag
+            ),
+        ];
+        let mut downloaded = None;
+        for u in &urls {
+            if let Ok(bytes) = fetch_binary_url(u, proxy_candidates).await {
+                downloaded = Some(bytes);
+                break;
+            }
+        }
+        if let Some(bytes) = downloaded {
+            let final_path = dest_dir.join(format!("{}.srs", tag));
+            let tmp_path = dest_dir.join(format!("{}.srs.tmp", tag));
+            if std::fs::write(&tmp_path, &bytes).is_ok()
+                && std::fs::rename(&tmp_path, &final_path).is_ok()
+            {
+                ok += 1;
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                failed.push(tag);
+            }
+        } else {
+            failed.push(tag);
+        }
+    }
+    (ok, failed)
+}
+
 async fn fetch_subscription_full_single(
     initial: &Url,
     proxy_candidates: &[String],

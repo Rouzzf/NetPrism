@@ -8,7 +8,7 @@ use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div,
 };
-use netprism_core::RuleKind;
+use netprism_core::{RuleKind, RulePresetProfile};
 
 pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
     let query = app
@@ -44,6 +44,84 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .flex()
         .flex_col()
         .gap_4()
+        // Scenario Preset & GitHub Open-Source SRS Rule-Set Sync Bar
+        .child(inset_group(
+            crate::i18n::t("内置开源分流方案 (GitHub SagerNet SRS)"),
+            Some(
+                match &app.config.ruleset_last_synced {
+                    Some(ts) => format!("GitHub 规则库已同步 · {}", ts),
+                    None => "当前使用内置离线兜底 · 点击右侧可同步 GitHub 最新 .srs".into(),
+                }
+                .into(),
+            ),
+            div()
+                .p_3()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .children(RulePresetProfile::all().into_iter().map(|preset| {
+                            let active = app.config.rule_preset == preset;
+                            if active {
+                                button_primary(
+                                    SharedString::from(format!("rpre-{:?}", preset)),
+                                    preset.label(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.apply_rule_preset(preset);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                button_subtle(
+                                    SharedString::from(format!("rpre-{:?}", preset)),
+                                    preset.label(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.apply_rule_preset(preset);
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(button_subtle(
+                            "btn-sync-github-srs",
+                            if app.ruleset_syncing {
+                                "同步中..."
+                            } else {
+                                "更新 GitHub 规则库"
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.sync_github_rulesets_now();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_primary(
+                            "btn-open-add-rule-modal-top",
+                            crate::i18n::t("+ 新增规则"),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_modal(ActiveModal::EditRouteRule(None), window, cx);
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        ))
         // Surge-style Rule Tester
         .child(inset_group(
             crate::i18n::t("规则实时测试器 (Surge Rule Tester)"),
@@ -145,6 +223,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .gap_1p5()
                         .children(
                             [
+                                ("p-tt", "+ TikTok", RuleKind::GeoSite, "tiktok", "Proxy", "TikTok 浏览器与视频分流"),
                                 ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", crate::i18n::t("YouTube 视频与流媒体")),
                                 ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", crate::i18n::t("Google 搜索 / Gmail / Drive")),
                                 ("p-oai", "+ OpenAI", RuleKind::GeoSite, "openai", "Proxy", "OpenAI / ChatGPT"),

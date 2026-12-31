@@ -1,9 +1,12 @@
 use crate::model::{
     AppConfig, AppMatcher, InboundMode, PolicyGroup, PolicyGroupKind, ProxyMode, ProxyNode,
-    ProxyProtocol, RuleKind,
+    ProxyProtocol, RuleKind, is_info_dummy_node,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub struct SingBoxCompiler;
 
@@ -16,12 +19,20 @@ impl SingBoxCompiler {
     /// - Policy groups (`selector` / `urltest`)
     /// - Multi-process gaming bypass & MITM `auth_user` SOCKS5 egress return
     pub fn compile(config: &AppConfig) -> Value {
-        Self::compile_with_cache_path(config, None)
+        Self::compile_with_ruleset_dir(config, None, None)
     }
 
     pub fn compile_with_cache_path(
         config: &AppConfig,
-        cache_db_path: Option<&std::path::Path>,
+        cache_db_path: Option<&Path>,
+    ) -> Value {
+        Self::compile_with_ruleset_dir(config, cache_db_path, None)
+    }
+
+    pub fn compile_with_ruleset_dir(
+        config: &AppConfig,
+        cache_db_path: Option<&Path>,
+        ruleset_dir: Option<&Path>,
     ) -> Value {
         let valid_outbounds = valid_outbound_tags(config);
         let raw_final = match config.mode {
@@ -38,7 +49,8 @@ impl SingBoxCompiler {
         let inbounds = build_inbounds(config, &valid_outbounds);
         let endpoints = build_endpoints(config, &valid_outbounds);
         let outbounds = build_outbounds(config, &valid_outbounds);
-        let (rules, rule_sets) = build_route_rules(config, &valid_outbounds, &final_outbound);
+        let (rules, rule_sets) =
+            build_route_rules(config, &valid_outbounds, &final_outbound, ruleset_dir);
 
         let mut route = Map::new();
         route.insert("default_domain_resolver".into(), json!("dns-local"));
@@ -87,13 +99,89 @@ impl SingBoxCompiler {
     }
 }
 
-/// Outbound tags excluding virtual action target `BLOCK` (which compiles to `action: "reject"`).
+/// Validates and normalizes a Curve25519 key (Reality `public_key` or WireGuard keys).
+/// Rejects malformed/demo keys so a single bad node can NEVER crash `sing-box`.
+fn normalize_curve25519_key(raw: &str, url_safe: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| STANDARD.decode(trimmed))
+        .ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    Some(if url_safe {
+        URL_SAFE_NO_PAD.encode(decoded)
+    } else {
+        STANDARD.encode(decoded)
+    })
+}
+
+/// Validates whether a single `ProxyNode` can be compiled cleanly into `sing-box`.
+pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
+    if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+        return true;
+    }
+    if !config.is_node_source_enabled(node) || is_info_dummy_node(&node.tag) {
+        return false;
+    }
+    if node.server.trim().is_empty() || node.port == 0 {
+        return false;
+    }
+    if let Some(pbk) = node.reality_public_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        if normalize_curve25519_key(pbk, true).is_none() {
+            return false;
+        }
+    }
+    match node.protocol {
+        ProxyProtocol::WireGuard => {
+            let pk = node
+                .wg_peer_public_key
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
+                .unwrap_or("");
+            normalize_curve25519_key(&node.password_or_uuid, false).is_some()
+                && normalize_curve25519_key(pk, false).is_some()
+        }
+        ProxyProtocol::Vless | ProxyProtocol::Vmess | ProxyProtocol::Tuic => {
+            !node.password_or_uuid.trim().is_empty()
+        }
+        _ => true,
+    }
+}
+
+/// Outbound tags excluding virtual action target `BLOCK` and uncompilable nodes.
 fn valid_outbound_tags(config: &AppConfig) -> Vec<String> {
-    let mut tags: Vec<String> = config
-        .outbound_tags()
-        .into_iter()
-        .filter(|t| t != "BLOCK")
-        .collect();
+    let mut tags = Vec::new();
+    for g in &config.policy_groups {
+        if g.tag != "BLOCK" && !tags.contains(&g.tag) {
+            tags.push(g.tag.clone());
+        }
+    }
+    for (region, members) in config.dynamic_region_groups() {
+        let has_valid = members.iter().any(|mt| {
+            config
+                .nodes
+                .iter()
+                .find(|n| n.tag == *mt)
+                .map(|n| is_node_compilable(config, n))
+                .unwrap_or(false)
+        });
+        if has_valid && !tags.iter().any(|t| t == region.auto_tag) {
+            tags.push(region.auto_tag.to_string());
+        }
+    }
+    for n in &config.nodes {
+        if n.tag != "BLOCK" && is_node_compilable(config, n) && !tags.contains(&n.tag) {
+            tags.push(n.tag.clone());
+        }
+    }
     if !tags.iter().any(|t| t == "DIRECT") {
         tags.push("DIRECT".to_string());
     }
@@ -414,7 +502,7 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
 fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> {
     let mut endpoints = Vec::new();
     for node in &config.nodes {
-        if node.protocol != ProxyProtocol::WireGuard {
+        if node.protocol != ProxyProtocol::WireGuard || !is_node_compilable(config, node) {
             continue;
         }
         let local_addrs: Vec<String> = node
@@ -426,17 +514,23 @@ fn build_endpoints(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
             .filter(|s| !s.is_empty())
             .map(|s| normalize_cidr(s).unwrap_or_else(|| "172.16.0.2/32".into()))
             .collect();
-        let peer_pk = node
+        let peer_pk_raw = node
             .wg_peer_public_key
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
             .unwrap_or("");
+        let (Some(priv_key), Some(peer_pk)) = (
+            normalize_curve25519_key(&node.password_or_uuid, false),
+            normalize_curve25519_key(peer_pk_raw, false),
+        ) else {
+            continue;
+        };
         let mut ep = Map::new();
         ep.insert("type".into(), json!("wireguard"));
         ep.insert("tag".into(), json!(node.tag));
         ep.insert("address".into(), json!(if local_addrs.is_empty() { vec!["172.16.0.2/32".to_string()] } else { local_addrs }));
-        ep.insert("private_key".into(), json!(node.password_or_uuid));
+        ep.insert("private_key".into(), json!(priv_key));
         ep.insert(
             "peers".into(),
             json!([{
@@ -463,8 +557,12 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         "server_port": config.mitm.listen_port
     })];
 
+    let mut emitted_tags: HashSet<String> = HashSet::new();
     let safe_members = break_policy_group_cycles(&config.policy_groups, &config.nodes, valid_outbounds);
     for group in &config.policy_groups {
+        if !emitted_tags.insert(group.tag.clone()) {
+            continue;
+        }
         let members = safe_members
             .get(&group.tag)
             .map(Vec::as_slice)
@@ -472,15 +570,46 @@ fn build_outbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value>
         outbounds.push(compile_policy_group(group, members));
     }
 
+    // Dynamic per-region fastest `url-test` groups (e.g. `🇸🇬 新加坡 · 自动最快`).
+    for (region, raw_members) in config.dynamic_region_groups() {
+        if emitted_tags.contains(region.auto_tag) {
+            continue;
+        }
+        let region_members: Vec<String> = raw_members
+            .into_iter()
+            .filter(|m| valid_outbounds.contains(m))
+            .collect();
+        if region_members.is_empty() {
+            continue;
+        }
+        emitted_tags.insert(region.auto_tag.to_string());
+        let test_url = if config.url_test_url.trim().is_empty() {
+            "http://www.gstatic.com/generate_204"
+        } else {
+            config.url_test_url.trim()
+        };
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": region.auto_tag,
+            "outbounds": region_members,
+            "url": test_url,
+            "interval": "3m",
+            "tolerance": 50
+        }));
+    }
+
     for node in &config.nodes {
-        if matches!(node.protocol, ProxyProtocol::Block | ProxyProtocol::WireGuard) {
+        if matches!(node.protocol, ProxyProtocol::Block | ProxyProtocol::WireGuard)
+            || !is_node_compilable(config, node)
+            || !emitted_tags.insert(node.tag.clone())
+        {
             continue;
         }
         let detour_tag = valid_detour_for_node(node, &config.nodes, valid_outbounds);
         outbounds.push(compile_node(node, detour_tag));
     }
 
-    if !config.nodes.iter().any(|n| n.tag == "DIRECT") {
+    if emitted_tags.insert("DIRECT".to_string()) {
         outbounds.push(json!({ "type": "direct", "tag": "DIRECT" }));
     }
 
@@ -846,22 +975,24 @@ fn build_tls_object(node: &ProxyNode) -> Value {
     if !node.alpn.is_empty() {
         tls.insert("alpn".into(), json!(node.alpn));
     }
-    if let Some(pbk) = &node.reality_public_key {
-        let mut reality = Map::new();
-        reality.insert("enabled".into(), json!(true));
-        reality.insert("public_key".into(), json!(pbk));
-        if let Some(sid) = &node.reality_short_id {
-            reality.insert("short_id".into(), json!(sid));
+    if let Some(pbk_raw) = node.reality_public_key.as_deref() {
+        if let Some(pbk) = normalize_curve25519_key(pbk_raw, true) {
+            let mut reality = Map::new();
+            reality.insert("enabled".into(), json!(true));
+            reality.insert("public_key".into(), json!(pbk));
+            if let Some(sid) = &node.reality_short_id {
+                reality.insert("short_id".into(), json!(sid));
+            }
+            tls.insert("reality".into(), Value::Object(reality));
+            // sing-box requires uTLS enabled for Reality clients.
+            tls.insert(
+                "utls".into(),
+                json!({
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                }),
+            );
         }
-        tls.insert("reality".into(), Value::Object(reality));
-        // sing-box requires uTLS enabled for Reality clients.
-        tls.insert(
-            "utls".into(),
-            json!({
-                "enabled": true,
-                "fingerprint": "chrome"
-            }),
-        );
     }
     Value::Object(tls)
 }
@@ -870,6 +1001,7 @@ fn build_route_rules(
     config: &AppConfig,
     valid_outbounds: &[String],
     final_outbound: &str,
+    ruleset_dir: Option<&Path>,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut rules = vec![
         // 1. Hijack DNS traffic action first (replaces deprecated `dns-out` outbound).
@@ -1059,6 +1191,7 @@ fn build_route_rules(
                         final_outbound,
                         &mut rule_sets,
                         &mut seen_rule_sets,
+                        ruleset_dir,
                     ) {
                         rules.push(val);
                     }
@@ -1075,6 +1208,7 @@ fn build_route_rules(
                     final_outbound,
                     &mut rule_sets,
                     &mut seen_rule_sets,
+                    ruleset_dir,
                 ) {
                     rules.push(val);
                 }
@@ -1085,10 +1219,9 @@ fn build_route_rules(
     (rules, rule_sets)
 }
 
-fn push_remote_rule_set(
+fn push_local_rule_set(
     tag: &str,
-    url: &str,
-    _final_outbound: &str,
+    path: &Path,
     rule_sets: &mut Vec<Value>,
     seen: &mut Vec<String>,
 ) {
@@ -1098,11 +1231,33 @@ fn push_remote_rule_set(
     seen.push(tag.to_string());
     let mut rs = Map::new();
     rs.insert("tag".into(), json!(tag));
-    rs.insert("type".into(), json!("remote"));
+    rs.insert("type".into(), json!("local"));
     rs.insert("format".into(), json!("binary"));
-    rs.insert("url".into(), json!(url));
-    rs.insert("update_interval".into(), json!("1d"));
+    rs.insert("path".into(), json!(path.display().to_string()));
     rule_sets.push(Value::Object(rs));
+}
+
+fn builtin_geosite_fallback_domains(norm: &str) -> Option<&'static [&'static str]> {
+    Some(match norm {
+        "tiktok" => &["tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "ibytedtos.com", "musical.ly"],
+        "youtube" => &["youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "ggpht.com"],
+        "google" => &["google.com", "googleapis.com", "gstatic.com", "gmail.com", "googleusercontent.com", "g.co"],
+        "google-gemini" => &["gemini.google.com", "bard.google.com", "generativelanguage.googleapis.com", "aistudio.google.com"],
+        "openai" => &["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"],
+        "anthropic" => &["anthropic.com", "claude.ai", "claude.com"],
+        "netflix" => &["netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com", "nflxso.net"],
+        "disney" => &["disneyplus.com", "disney-plus.net", "bamgrid.com", "dssott.com"],
+        "spotify" => &["spotify.com", "scdn.co", "spoti.fi"],
+        "telegram" => &["telegram.org", "t.me", "telegra.ph", "tdesktop.com"],
+        "twitter" => &["x.com", "twitter.com", "twimg.com", "t.co"],
+        "github" => &["github.com", "githubusercontent.com", "githubassets.com", "ghcr.io", "github.io"],
+        "apple" => &["apple.com", "icloud.com", "mzstatic.com", "aaplimg.com"],
+        "microsoft" => &["microsoft.com", "windows.com", "office.com", "live.com", "outlook.com", "microsoftonline.com"],
+        "steam" => &["steampowered.com", "steamcommunity.com", "steamstatic.com", "steamgames.com"],
+        "category-ads-all" => &["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adsrvr.org", "adservice.google.com"],
+        "cn" => &["cn", "baidu.com", "qq.com", "weixin.qq.com", "taobao.com", "tmall.com", "jd.com", "alipay.com", "bilibili.com", "zhihu.com", "163.com", "douyin.com", "bytedance.com", "xiaohongshu.com", "mi.com", "aliyun.com", "weibo.com"],
+        _ => return None,
+    })
 }
 
 fn compile_route_rule(
@@ -1113,6 +1268,7 @@ fn compile_route_rule(
     final_outbound: &str,
     rule_sets: &mut Vec<Value>,
     seen_rule_sets: &mut Vec<String>,
+    ruleset_dir: Option<&Path>,
 ) -> Option<Value> {
     let pattern = raw_pattern.trim();
     if pattern.is_empty() {
@@ -1208,12 +1364,16 @@ fn compile_route_rule(
         RuleKind::GeoSite => {
             let norm = pattern.to_ascii_lowercase();
             let tag = format!("geosite-{}", norm);
-            let url = format!(
-                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs",
-                norm
-            );
-            push_remote_rule_set(&tag, &url, final_outbound, rule_sets, seen_rule_sets);
-            obj.insert("rule_set".into(), json!([tag]));
+            let local_file = ruleset_dir.map(|d| d.join(format!("{}.srs", tag)));
+            if let Some(p) = local_file.as_ref().filter(|p| p.exists()) {
+                push_local_rule_set(&tag, p, rule_sets, seen_rule_sets);
+                obj.insert("rule_set".into(), json!([tag]));
+            } else if let Some(domains) = builtin_geosite_fallback_domains(&norm) {
+                obj.insert("domain_suffix".into(), json!(domains));
+            } else {
+                // Unknown GeoSite tag without cached local .srs -> skip safely to avoid offline boot hang.
+                return None;
+            }
         }
         RuleKind::GeoIp => {
             let norm = pattern.to_ascii_lowercase();
@@ -1223,12 +1383,14 @@ fn compile_route_rule(
                 }
                 _ => {
                     let tag = format!("geoip-{}", norm);
-                    let url = format!(
-                        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{}.srs",
-                        norm
-                    );
-                    push_remote_rule_set(&tag, &url, final_outbound, rule_sets, seen_rule_sets);
-                    obj.insert("rule_set".into(), json!([tag]));
+                    let local_file = ruleset_dir.map(|d| d.join(format!("{}.srs", tag)));
+                    if let Some(p) = local_file.as_ref().filter(|p| p.exists()) {
+                        push_local_rule_set(&tag, p, rule_sets, seen_rule_sets);
+                        obj.insert("rule_set".into(), json!([tag]));
+                    } else {
+                        // Offline fallback when GeoIP .srs has not been synced from GitHub yet.
+                        return None;
+                    }
                 }
             }
         }
@@ -1426,12 +1588,31 @@ mod tests {
                 .iter()
                 .any(|r| r["ip_cidr"][0] == "192.168.0.0/16" && r["outbound"] == "DIRECT")
         );
-        let rule_sets = compiled["route"]["rule_set"].as_array().unwrap();
-        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-cn" && rs["type"] == "remote"));
-        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geoip-cn" && rs["type"] == "remote"));
-        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-category-ads-all"));
-        assert!(route_rules.iter().any(|r| r["rule_set"][0] == "geosite-cn" && r["outbound"] == "DIRECT"));
-        assert!(route_rules.iter().any(|r| r["rule_set"][0] == "geoip-cn" && r["outbound"] == "DIRECT"));
+        // Hybrid offline fallback: when no local `.srs` cache exists, emit inline domain_suffix rules
+        // so startup never stalls on remote downloads. When `.srs` files exist locally, emit `type: local`.
+        assert!(
+            route_rules.iter().any(|r| {
+                r["domain_suffix"]
+                    .as_array()
+                    .map(|arr| arr.iter().any(|d| d == "bilibili.com"))
+                    .unwrap_or(false)
+                    && r["outbound"] == "DIRECT"
+            })
+        );
+        let rs_dir = std::env::temp_dir().join(format!("netprism-rs-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&rs_dir);
+        for name in ["geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs"] {
+            std::fs::write(rs_dir.join(name), b"SRS").unwrap();
+        }
+        let compiled_local = SingBoxCompiler::compile_with_ruleset_dir(&config, None, Some(&rs_dir));
+        let rule_sets = compiled_local["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-cn" && rs["type"] == "local"));
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geoip-cn" && rs["type"] == "local"));
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "geosite-category-ads-all" && rs["type"] == "local"));
+        let local_rules = compiled_local["route"]["rules"].as_array().unwrap();
+        assert!(local_rules.iter().any(|r| r["rule_set"][0] == "geosite-cn" && r["outbound"] == "DIRECT"));
+        assert!(local_rules.iter().any(|r| r["rule_set"][0] == "geoip-cn" && r["outbound"] == "DIRECT"));
+        let _ = std::fs::remove_dir_all(&rs_dir);
         assert_eq!(
             compiled["experimental"]["clash_api"]["external_controller"],
             "127.0.0.1:9090"
@@ -1498,15 +1679,48 @@ mod tests {
         let mut store = crate::ProfileStore::load_or_init(&dir);
         assert_eq!(store.profiles.len(), 1);
 
-        let mut gaming = AppConfig::sample_default();
-        gaming.default_outbound = "JP-Game-HY2".into();
+        let mut gaming = AppConfig::clean_default();
+        gaming.nodes.push(ProxyNode {
+            id: "node-real-sg".into(),
+            tag: "SG-Real-HY2".into(),
+            protocol: ProxyProtocol::Hysteria2,
+            server: "sg.real-edge.org".into(),
+            port: 8443,
+            password_or_uuid: "secret".into(),
+            method_or_flow: String::new(),
+            tls: true,
+            sni: Some("sg.real-edge.org".into()),
+            reality_public_key: None,
+            reality_short_id: None,
+            udp: true,
+            latency_ms: None,
+            skip_cert_verify: false,
+            network: None,
+            ws_path: None,
+            ws_host: None,
+            grpc_service_name: None,
+            alpn: Vec::new(),
+            obfs: None,
+            obfs_password: None,
+            alter_id: 0,
+            source_id: None,
+            detour: None,
+            wg_peer_public_key: None,
+            wg_local_address: None,
+            wg_mtu: None,
+            ssh_private_key: None,
+            ip_type: None,
+            isp_org: None,
+            exit_country: None,
+        });
+        gaming.default_outbound = "SG-Real-HY2".into();
         let entry = store.create_profile(&dir, "游戏专线", &gaming).unwrap();
         assert_eq!(store.active_id, entry.id);
 
         let reloaded = crate::ProfileStore::load_or_init(&dir);
         assert_eq!(reloaded.profiles.len(), 2);
         let loaded_cfg = reloaded.load_profile(&dir, &entry.id);
-        assert_eq!(loaded_cfg.default_outbound, "JP-Game-HY2");
+        assert_eq!(loaded_cfg.default_outbound, "SG-Real-HY2");
 
         let mut store2 = reloaded;
         assert!(store2.delete_profile(&dir, &entry.id));
@@ -1555,9 +1769,9 @@ mod tests {
         // Verify clean_default ships instant-start offline Google/YouTube/AI/GitHub/SSH/CN rules & validates in sing-box.
         let clean = AppConfig::clean_default();
         assert_eq!(crate::evaluate_route(&clean, "www.youtube.com").outbound, "Proxy");
-        assert!(crate::evaluate_route(&clean, "www.youtube.com").matched_pattern.contains("youtube.com"));
+        assert!(crate::evaluate_route(&clean, "www.youtube.com").matched_pattern.contains("youtube"));
         assert_eq!(crate::evaluate_route(&clean, "www.google.com").outbound, "Proxy");
-        assert!(crate::evaluate_route(&clean, "www.google.com").matched_pattern.contains("google.com"));
+        assert!(crate::evaluate_route(&clean, "www.google.com").matched_pattern.contains("google"));
         assert_eq!(crate::evaluate_route(&clean, "api.openai.com").outbound, "Proxy");
         assert_eq!(crate::evaluate_route(&clean, "github.com").outbound, "Proxy");
         assert_eq!(crate::evaluate_route(&clean, "www.bilibili.com").outbound, "DIRECT");
@@ -1751,6 +1965,9 @@ mod tests {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            ip_type: None,
+            isp_org: None,
+            exit_country: None,
         });
         cfg.nodes.push(ProxyNode {
             id: "hu-vless".into(),
@@ -1781,6 +1998,9 @@ mod tests {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            ip_type: None,
+            isp_org: None,
+            exit_country: None,
         });
         cfg.mitm.enabled = true;
         cfg.mitm.capture_all_http = true;
@@ -2092,6 +2312,9 @@ mod tests {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                ip_type: None,
+                isp_org: None,
+                exit_country: None,
             });
         }
         cfg.policy_groups = vec![PolicyGroup {
@@ -2361,6 +2584,9 @@ mod tests {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                ip_type: None,
+                isp_org: None,
+                exit_country: None,
             }
         };
         let mut vless = mk("n3", "n-vless", ProxyProtocol::Vless, "11111111-1111-1111-1111-111111111111", "xtls-rprx-vision", true);
@@ -2415,5 +2641,47 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "sing-box check failed: {}", stderr);
         assert!(stderr.trim().is_empty(), "expected zero deprecation warnings, got: {}", stderr);
+    }
+
+    #[test]
+    fn skips_invalid_reality_public_key_and_emits_region_groups_and_offline_srs_fallback() {
+        let mut cfg = AppConfig::clean_default();
+        // Valid SG node
+        let mut good_sg = ProxyNode::direct();
+        good_sg.id = "sg-1".into();
+        good_sg.tag = "🇸🇬 新加坡高速01".into();
+        good_sg.protocol = ProxyProtocol::Trojan;
+        good_sg.server = "sg.real.example".into();
+        good_sg.port = 443;
+        good_sg.password_or_uuid = "secret".into();
+        good_sg.tls = true;
+        // Broken Reality VLESS node with invalid public_key (must be skipped, never crash sing-box!)
+        let mut bad_vless = ProxyNode::direct();
+        bad_vless.id = "bad-1".into();
+        bad_vless.tag = "Bad-Reality".into();
+        bad_vless.protocol = ProxyProtocol::Vless;
+        bad_vless.server = "bad.real.example".into();
+        bad_vless.port = 443;
+        bad_vless.password_or_uuid = "11111111-2222-3333-4444-555555555555".into();
+        bad_vless.tls = true;
+        bad_vless.reality_public_key = Some("not-a-valid-32byte-key".into());
+        cfg.nodes.push(good_sg);
+        cfg.nodes.push(bad_vless);
+
+        // Route TikTok specifically to the dynamic SG region-fastest outbound
+        if let Some(tt) = cfg.route_rules.iter_mut().find(|r| r.pattern == "tiktok") {
+            tt.target_outbound = "🇸🇬 新加坡 · 自动最快".into();
+        }
+
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let obs = compiled["outbounds"].as_array().unwrap();
+        assert!(!obs.iter().any(|o| o["tag"] == "Bad-Reality"));
+        assert!(obs.iter().any(|o| o["tag"] == "🇸🇬 新加坡 · 自动最快" && o["type"] == "urltest"));
+        assert!(compiled["route"].get("rule_set").is_none(), "offline fallback must not emit remote GitHub rule_set");
+        let rules = compiled["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "🇸🇬 新加坡 · 自动最快"
+                && r["domain_suffix"].as_array().map(|a| a.iter().any(|v| v == "tiktok.com")).unwrap_or(false)
+        }));
     }
 }

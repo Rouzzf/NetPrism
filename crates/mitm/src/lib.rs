@@ -27,11 +27,11 @@ pub use dissector::{
 pub use dns_capture::{DnsCaptureHandle, start_dns_capture_server};
 pub use net_tools::{
     CidrCalcResult, HttpBenchReport, HttpWaterfallReport, LanHostInfo, LocalServerHandle,
-    LocalServerMode, MtrHopStat, MtrReport, PingSample, RdapResult, SseClientHandle, WebhookHit,
-    WsClientHandle, WsClientMessage, audit_security_headers, build_wol_magic_packet,
+    LocalServerMode, MtrHopStat, MtrReport, NodeIpIntel, PingSample, RdapResult, SseClientHandle,
+    WebhookHit, WsClientHandle, WsClientMessage, audit_security_headers, build_wol_magic_packet,
     calculate_cidr, check_ip_in_cidr, connect_sse_client, connect_ws_client, discover_lan_hosts,
-    inspect_http_waterfall, lookup_mac_vendor, lookup_rdap, run_http_benchmark, run_mtr_and_ping,
-    send_wake_on_lan, start_local_http_server,
+    inspect_http_waterfall, lookup_mac_vendor, lookup_rdap, probe_exit_ip_intel,
+    run_http_benchmark, run_mtr_and_ping, send_wake_on_lan, start_local_http_server,
 };
 pub use toolkit::{
     DiffLine, DnsLabReport, DnsResolverResult, PortForwardManager, PortForwardStatus,
@@ -53,5 +53,8 @@ pub use server::{
     start_mitm_server,
 };
 pub use store::{CaptureProtocol, CaptureStore, CapturedExchange};
-pub use sub_fetch::{FetchedSubscription, fetch_subscription_full, fetch_subscription_url};
+pub use sub_fetch::{
+    FetchedSubscription, fetch_binary_url, fetch_subscription_full, fetch_subscription_url,
+    sync_github_rulesets,
+};
 pub use ws::{WsDirection, WsFrame, WsFrameDecoder, encode_ws_frame};

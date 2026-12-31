@@ -356,101 +356,112 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                     .into_any_element()
             },
         ))
-        // Live running apps list with real extracted macOS icons
+        // Live running apps in a clean 2-column compact card grid (Nano Banana Screen 4)
         .child(inset_group(
             crate::i18n::t1("本机运行中的应用 ({0})", &(running.len())),
             Some(crate::i18n::t("macOS 自动按 .app 包聚合并提取原生图标 · Windows 按安装目录聚合").into()),
-            div()
-                .flex()
-                .flex_col()
-                .children(running.into_iter().enumerate().map(|(i, item)| {
-                    let app_clone = item.clone();
-                    let icon_path = app.app_icon_cache.get(&item.app_bundle_or_dir).cloned();
-                    div()
-                        .px_3p5()
-                        .py_2()
-                        .border_t_1()
-                        .border_color(if i == 0 {
-                            theme::bg_group()
-                        } else {
-                            theme::border_hairline()
-                        })
-                        .hover(|s| s.bg(theme::bg_row_hover()))
+            {
+                let mut grid_rows = Vec::new();
+                for (row_idx, pair) in running.chunks(2).enumerate() {
+                    let mut row = div()
+                        .w_full()
                         .flex()
                         .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
+                        .items_stretch()
+                        .gap_2p5();
+                    for (col_idx, item) in pair.iter().enumerate() {
+                        let i = row_idx * 2 + col_idx;
+                        let app_clone = item.clone();
+                        let icon_path = app.app_icon_cache.get(&item.app_bundle_or_dir).cloned();
+                        row = row.child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .hover(|s| s.bg(theme::bg_row_hover()))
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap_2p5()
-                                .flex_1()
-                                .child(match icon_path {
-                                    Some(p) => img(p)
-                                        .w(px(22.0))
-                                        .h(px(22.0))
-                                        .rounded_md()
-                                        .flex_shrink_0()
-                                        .into_any_element(),
-                                    None => div()
-                                        .w(px(22.0))
-                                        .h(px(22.0))
-                                        .rounded_md()
-                                        .bg(theme::bg_pill())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(icon(IconKind::Folder, 12.0, theme::text_tertiary()))
-                                        .into_any_element(),
-                                })
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
                                         .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(match icon_path {
+                                            Some(p) => img(p)
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .rounded_md()
+                                                .flex_shrink_0()
+                                                .into_any_element(),
+                                            None => div()
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .rounded_md()
+                                                .bg(theme::bg_pill())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(icon(IconKind::Folder, 13.0, theme::text_tertiary()))
+                                                .into_any_element(),
+                                        })
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
+                                                .flex_col()
+                                                .gap_0p5()
                                                 .child(
                                                     div()
+                                                        .truncate()
                                                         .text_sm()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme::text_primary())
-                                                        .child(item.display_name),
+                                                        .child(item.display_name.clone()),
                                                 )
                                                 .child(
                                                     div()
+                                                        .truncate()
                                                         .font_family(mono_font())
                                                         .text_xs()
                                                         .text_color(theme::text_tertiary())
-                                                        .child(format!("{} MB", item.memory_mb)),
+                                                        .child(format!("PID {} · {} MB", item.pid, item.memory_mb)),
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(mono_font())
-                                                .text_xs()
-                                                .text_color(theme::text_tertiary())
-                                                .child(item.app_bundle_or_dir),
                                         ),
-                                ),
-                        )
-                        .child(button_subtle(
-                            SharedString::from(format!("bind-app-{}-{}", item.pid, i)),
-                            crate::i18n::t("+ 添加分流"),
-                            cx.listener(move |this, _, _, cx| {
-                                this.bind_running_app_by_path(&app_clone);
-                                cx.notify();
-                            }),
-                        ))
-                })),
+                                )
+                                .child(button_subtle(
+                                    SharedString::from(format!("bind-app-{}-{}", item.pid, i)),
+                                    crate::i18n::t("+ 添加分流"),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.bind_running_app_by_path(&app_clone);
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+                    }
+                    if pair.len() < 2 {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    grid_rows.push(row);
+                }
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .children(grid_rows)
+            },
         ))
 }

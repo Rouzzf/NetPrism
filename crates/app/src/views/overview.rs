@@ -17,13 +17,15 @@ use std::collections::HashMap;
 pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
     let proxy_on = app.config.proxy_enabled;
     let mode = app.config.mode;
-    let tun_on = matches!(
+    let tun_configured = matches!(
         app.config.inbound_mode,
         InboundMode::Tun | InboundMode::Mixed
     );
+    let tun_on = proxy_on && tun_configured;
     let sys_proxy_on = app.system_proxy_applied;
     let mitm_on = app.mitm_handle.is_some();
     let rewrite_on = app.config.rewrite_enabled;
+    let rewrite_active = rewrite_on && mitm_on;
     let fake_ip_on = app.config.dns.fake_ip_enabled;
     let bypass_sniff_on = app.config.tun.bypass_sniff_server_first;
     let samples = app.traffic_history.snapshot();
@@ -197,7 +199,13 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     "ov-tile-tun",
                                     IconKind::Zap,
                                     crate::i18n::t("增强模式 (TUN)"),
-                                    crate::i18n::t("零死锁虚拟网卡接管"),
+                                    if tun_on {
+                                        crate::i18n::t("零死锁虚拟网卡接管")
+                                    } else if tun_configured {
+                                        crate::i18n::t("待机 · 核心未运行")
+                                    } else {
+                                        crate::i18n::t("待机 · 点击启用")
+                                    },
                                     tun_on,
                                     theme::sys_green(),
                                     theme::tint_green(),
@@ -234,8 +242,14 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     "ov-tile-rw",
                                     IconKind::Modules,
                                     crate::i18n::t("Rewrite 改写"),
-                                    crate::i18n::t1("{0} 条规则生效", &(app.config.rewrite_rules.iter().filter(|r| r.enabled).count())),
-                                    rewrite_on,
+                                    if rewrite_active {
+                                        crate::i18n::t1("{0} 条规则生效", &(app.config.rewrite_rules.iter().filter(|r| r.enabled).count()))
+                                    } else if rewrite_on {
+                                        crate::i18n::t("需开启 MITM 抓包").to_string()
+                                    } else {
+                                        crate::i18n::t("已关闭").to_string()
+                                    },
+                                    rewrite_active,
                                     theme::sys_indigo(),
                                     theme::tint_indigo(),
                                     cx.listener(|this, _, _, cx| {
@@ -246,111 +260,86 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ),
                 ),
         )
-        // Row 2: Inline Policy Group Quick Switcher (Surge 5 signature!)
+        // Row 2: Clean Core Policy Summary (ONLY Proxy & Auto — zero clutter!)
         .child(inset_group(
-            crate::i18n::t("策略组快速切换"),
-            Some(crate::i18n::t2("{0} 个策略组 · {1} 个节点", &(groups.len()), &(app.config.nodes.len())).into()),
+            crate::i18n::t("核心策略"),
+            Some(crate::i18n::t1("{0} 个可用节点", &(app.config.nodes.iter().filter(|n| !matches!(n.protocol, netprism_core::ProxyProtocol::Direct | netprism_core::ProxyProtocol::Block) && app.config.is_node_source_enabled(n)).count())).into()),
             div()
                 .p_3p5()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .children(groups.into_iter().map(|grp| {
-                    let gid = grp.id.clone();
-                    let sel = grp.selected.clone();
-                    let resolved_members = grp.resolve_members(&app.config.nodes);
-                    let total_members = resolved_members.len();
-                    let overflow = total_members.saturating_sub(8);
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
+                .gap_2p5()
+                .children(
+                    groups
+                        .into_iter()
+                        .filter(|g| g.tag == "Proxy" || g.tag == "Auto")
+                        .map(|grp| {
+                            let gid = grp.id.clone();
+                            let sel = grp.selected.clone();
+                            let lat = latency_map.get(&sel).copied().flatten();
+                            let is_auto = grp.tag == "Auto";
+                            let sel_label = match lat {
+                                Some(ms) => format!("{}  ·  {}ms", sel, ms),
+                                None => sel.clone(),
+                            };
                             div()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_hairline())
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
                                 .items_center()
-                                .gap_2()
+                                .justify_between()
+                                .gap_3()
                                 .child(
                                     div()
-                                        .w(px(110.0))
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::text_primary())
-                                        .child(grp.tag),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .child(if is_auto {
+                                                    crate::i18n::t("自动测速 (Auto)")
+                                                } else {
+                                                    crate::i18n::t("节点选择 (Proxy)")
+                                                }),
+                                        )
+                                        .child(pill_badge(
+                                            sel_label,
+                                            if is_auto { theme::sys_teal() } else { theme::sys_blue() },
+                                            if is_auto { theme::tint_teal() } else { theme::tint_blue() },
+                                        )),
                                 )
-                                .children(resolved_members.into_iter().take(8).map(|m| {
-                                    let is_active = m == sel;
-                                    let lat = latency_map.get(&m).copied().flatten();
-                                    let gid_c = gid.clone();
-                                    let m_c = m.clone();
-                                    let label = match lat {
-                                        Some(ms) => format!("{}  {}ms", m, ms),
-                                        None => m.clone(),
-                                    };
-                                    div()
-                                        .id(SharedString::from(format!("ov-grp-{}-{}", gid, m)))
-                                        .h(px(28.0))
-                                        .px_2p5()
-                                        .rounded_lg()
-                                        .bg(if is_active {
-                                            theme::sys_blue()
-                                        } else {
-                                            theme::bg_pill()
-                                        })
-                                        .hover(|s| {
-                                            s.bg(if is_active {
-                                                theme::sys_blue_hover()
-                                            } else {
-                                                theme::bg_pill_hover()
-                                            })
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_active {
-                                            theme::text_on_accent()
-                                        } else {
-                                            theme::text_primary()
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_group_member(&gid_c, &m_c);
+                                .child(if is_auto {
+                                    button_subtle(
+                                        "ov-btn-quick-test",
+                                        crate::i18n::t("测速"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.run_latency_test();
                                             cx.notify();
-                                        }))
-                                        .child(label)
-                                }))
-                                .children((overflow > 0).then(|| {
-                                    div()
-                                        .id(SharedString::from(format!("ov-grp-more-{}", gid)))
-                                        .h(px(28.0))
-                                        .px_2p5()
-                                        .rounded_lg()
-                                        .bg(theme::bg_input())
-                                        .border_1()
-                                        .border_color(theme::border_hairline())
-                                        .hover(|s| s.bg(theme::bg_row_hover()))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(theme::sys_blue())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        }),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    button_subtle(
+                                        SharedString::from(format!("ov-grp-pick-{}", gid)),
+                                        crate::i18n::t("切换节点"),
+                                        cx.listener(|this, _, _, cx| {
                                             this.active_tab = ActiveTab::Nodes;
                                             cx.notify();
-                                        }))
-                                        .child(crate::i18n::t1("+{0} 更多", &(overflow)))
-                                })),
-                        )
-                }))
+                                        }),
+                                    )
+                                    .into_any_element()
+                                })
+                        }),
+                )
                 .child(
                     div()
                         .pt_2()

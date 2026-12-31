@@ -316,6 +316,9 @@ fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -
         wg_local_address: None,
         wg_mtu: None,
         ssh_private_key: None,
+        ip_type: None,
+        isp_org: None,
+        exit_country: None,
     }
 }
 

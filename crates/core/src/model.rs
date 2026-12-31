@@ -150,6 +150,12 @@ pub struct ProxyNode {
     pub wg_mtu: Option<u16>,
     #[serde(default)]
     pub ssh_private_key: Option<String>,
+    #[serde(default)]
+    pub ip_type: Option<String>,
+    #[serde(default)]
+    pub isp_org: Option<String>,
+    #[serde(default)]
+    pub exit_country: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -187,6 +193,9 @@ impl ProxyNode {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            ip_type: None,
+            isp_org: None,
+            exit_country: None,
         }
     }
 
@@ -220,6 +229,190 @@ impl ProxyNode {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            ip_type: None,
+            isp_org: None,
+            exit_country: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionInfo {
+    pub code: &'static str,
+    pub flag: &'static str,
+    pub name_zh: &'static str,
+    pub auto_tag: &'static str,
+}
+
+/// Infers node region, flag emoji, and dynamic auto-fastest outbound tag from its name.
+pub fn infer_node_region(tag: &str) -> RegionInfo {
+    let u = tag.to_ascii_uppercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| tag.contains(k) || u.contains(k));
+    if has(&["香港", "HONG KONG", "HONGKONG", "🇭🇰"]) || u.contains("HK") || u.contains("HKT") {
+        RegionInfo { code: "HK", flag: "🇭🇰", name_zh: "香港", auto_tag: "🇭🇰 香港 · 自动最快" }
+    } else if has(&["台湾", "台灣", "TAIWAN", "HINET", "台北", "🇹🇼"]) || u.contains("TW") {
+        RegionInfo { code: "TW", flag: "🇹🇼", name_zh: "台湾", auto_tag: "🇹🇼 台湾 · 自动最快" }
+    } else if has(&["新加坡", "狮城", "SINGAPORE", "🇸🇬"]) || u.contains("SG") || u.contains("SGP") {
+        RegionInfo { code: "SG", flag: "🇸🇬", name_zh: "新加坡", auto_tag: "🇸🇬 新加坡 · 自动最快" }
+    } else if has(&["日本", "东京", "東京", "大阪", "JAPAN", "TOKYO", "OSAKA", "🇯🇵"]) || u.contains("JP") {
+        RegionInfo { code: "JP", flag: "🇯🇵", name_zh: "日本", auto_tag: "🇯🇵 日本 · 自动最快" }
+    } else if has(&["美国", "美國", "洛杉矶", "圣何塞", "纽约", "西雅图", "UNITED STATES", "🇺🇸", "USA", "LA ", "SJC", "LAX"]) || u.contains("US") {
+        RegionInfo { code: "US", flag: "🇺🇸", name_zh: "美国", auto_tag: "🇺🇸 美国 · 自动最快" }
+    } else if has(&["英国", "英國", "伦敦", "倫敦", "LONDON", "BRITAIN", "🇬🇧"]) || u.contains("UK") || u.contains("GB") {
+        RegionInfo { code: "GB", flag: "🇬🇧", name_zh: "英国", auto_tag: "🇬🇧 英国 · 自动最快" }
+    } else if has(&["韩国", "韓國", "首尔", "首爾", "KOREA", "SEOUL", "🇰🇷"]) || u.contains("KR") {
+        RegionInfo { code: "KR", flag: "🇰🇷", name_zh: "韩国", auto_tag: "🇰🇷 韩国 · 自动最快" }
+    } else if has(&["德国", "德國", "法兰克福", "GERMANY", "FRANKFURT", "🇩🇪"]) || u.contains("DE") {
+        RegionInfo { code: "DE", flag: "🇩🇪", name_zh: "德国", auto_tag: "🇩🇪 德国 · 自动最快" }
+    } else {
+        RegionInfo { code: "OTHER", flag: "🌐", name_zh: "其他", auto_tag: "🌐 其他 · 自动最快" }
+    }
+}
+
+/// Heuristic line-type & ISP/vendor tag extraction from node name and server hostname.
+pub fn infer_node_line_tags(tag: &str, server: &str) -> (Option<String>, Option<String>) {
+    let combined = format!("{} {}", tag, server);
+    let u = combined.to_ascii_uppercase();
+
+    let isp = [
+        ("HKT", "HKT"),
+        ("HKBN", "HKBN"),
+        ("HINET", "Hinet"),
+        ("CHUNGHWA", "Hinet"),
+        ("AT&T", "AT&T"),
+        ("ATT", "AT&T"),
+        ("COMCAST", "Comcast"),
+        ("VERIZON", "Verizon"),
+        ("SOFTBANK", "SoftBank"),
+        ("DOCOMO", "Docomo"),
+        ("NTT", "NTT"),
+        ("KT ", "KT"),
+        ("SKT", "SKT"),
+        ("STARHUB", "StarHub"),
+        ("SINGTEL", "Singtel"),
+        ("AWS", "AWS"),
+        ("AMAZON", "AWS"),
+        ("GCP", "GCP"),
+        ("GOOGLE", "GCP"),
+        ("AZURE", "Azure"),
+        ("CLOUDFLARE", "Cloudflare"),
+        ("ORACLE", "Oracle"),
+        ("DIGITALOCEAN", "DO"),
+        ("VULTR", "Vultr"),
+        ("HETZNER", "Hetzner"),
+        ("LINODE", "Linode"),
+        ("AKAMAI", "Akamai"),
+        ("DMIT", "DMIT"),
+        ("BANDWAGON", "BWG"),
+        ("BWG", "BWG"),
+        ("ALIYUN", "Aliyun"),
+        ("TENCENT", "Tencent"),
+        ("MISAKA", "Misaka"),
+        ("OVH", "OVH"),
+        ("BGP", "BGP"),
+        ("CTCU", "CTCU"),
+        ("CMCU", "CMCU"),
+        ("CMI", "CMI"),
+        ("CN2", "CN2"),
+    ]
+    .into_iter()
+    .find(|(k, _)| u.contains(k))
+    .map(|(_, v)| v.to_string());
+
+    let ip_type = if ["家宽", "住宅", "RESIDENTIAL", "HOME", "ISP", "HKT", "HKBN", "HINET", "AT&T", "COMCAST", "VERIZON", "STARHUB", "SINGTEL", "SOFTBANK", "家寬"]
+        .iter()
+        .any(|k| combined.contains(k) || u.contains(k))
+    {
+        Some("家宽".to_string())
+    } else if ["IEPL", "IPLC", "专线", "專線", "CN2", "GIA"]
+        .iter()
+        .any(|k| combined.contains(k) || u.contains(k))
+    {
+        Some("专线".to_string())
+    } else if combined.contains("原生") || u.contains("NATIVE") {
+        Some("原生".to_string())
+    } else if ["IDC", "机房", "機房", "AWS", "GCP", "AZURE", "CLOUDFLARE", "ORACLE", "DIGITALOCEAN", "VULTR", "HETZNER", "LINODE", "DMIT", "BWG", "BANDWAGON", "BGP", "OVH", "CLOUD"]
+        .iter()
+        .any(|k| combined.contains(k) || u.contains(k))
+    {
+        Some("IDC".to_string())
+    } else {
+        None
+    };
+
+    (ip_type, isp)
+}
+
+/// Detects airport metadata / dummy status nodes (quota, expiry, website announcements).
+pub fn is_info_dummy_node(tag: &str) -> bool {
+    let u = tag.to_ascii_uppercase();
+    [
+        "剩余流量",
+        "剩餘流量",
+        "套餐到期",
+        "距离下次重置",
+        "距離下次重置",
+        "过期时间",
+        "過期時間",
+        "到期时间",
+        "官网",
+        "官網",
+        "最新网址",
+        "防失联",
+        "群组",
+        "通知",
+        "TRAFFIC",
+        "EXPIRE",
+        "RESET DAY",
+    ]
+    .iter()
+    .any(|k| tag.contains(k) || u.contains(k))
+}
+
+/// Strips ANSI escape sequences (e.g. `\x1b[31mFATAL\x1b[0m`) from daemon / sing-box logs.
+pub fn strip_ansi_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RulePresetProfile {
+    #[default]
+    FineGrained,
+    GlobalDirectCn,
+    Minimal,
+}
+
+impl RulePresetProfile {
+    pub fn all() -> [RulePresetProfile; 3] {
+        [
+            RulePresetProfile::FineGrained,
+            RulePresetProfile::GlobalDirectCn,
+            RulePresetProfile::Minimal,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RulePresetProfile::FineGrained => "精细分流 (推荐)",
+            RulePresetProfile::GlobalDirectCn => "全局代理 (国内直连)",
+            RulePresetProfile::Minimal => "极简纯净",
         }
     }
 }
@@ -566,6 +759,8 @@ pub struct SubscriptionSource {
     pub rename_from: Option<String>,
     #[serde(default)]
     pub rename_to: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1496,6 +1691,10 @@ pub struct AppConfig {
     pub override_enabled: bool,
     #[serde(default)]
     pub override_script: String,
+    #[serde(default)]
+    pub rule_preset: RulePresetProfile,
+    #[serde(default)]
+    pub ruleset_last_synced: Option<String>,
 }
 
 fn default_ponte_port() -> u16 {
@@ -1694,6 +1893,9 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                ip_type: None,
+                isp_org: None,
+                exit_country: None,
             },
             ProxyNode {
                 id: "node-sg-vless".into(),
@@ -1724,6 +1926,9 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                ip_type: None,
+                isp_org: None,
+                exit_country: None,
             },
             ProxyNode {
                 id: "node-us-trojan".into(),
@@ -1754,6 +1959,9 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                ip_type: None,
+                isp_org: None,
+                exit_country: None,
             },
             ProxyNode::direct(),
             ProxyNode::block(),
@@ -1892,6 +2100,8 @@ impl AppConfig {
             }],
             override_enabled: false,
             override_script: String::new(),
+            rule_preset: RulePresetProfile::FineGrained,
+            ruleset_last_synced: None,
         }
     }
 
@@ -2050,7 +2260,7 @@ impl AppConfig {
         }]
     }
 
-    /// Returns PolicyGroup tags first, then Node tags (deduplicated).
+    /// Returns Core PolicyGroup tags, dynamic region-fastest tags, then enabled Node tags (deduplicated).
     pub fn outbound_tags(&self) -> Vec<String> {
         let mut tags = Vec::new();
         for g in &self.policy_groups {
@@ -2058,7 +2268,16 @@ impl AppConfig {
                 tags.push(g.tag.clone());
             }
         }
+        for (region, _) in self.dynamic_region_groups() {
+            let t = region.auto_tag.to_string();
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
+        }
         for n in &self.nodes {
+            if !self.is_node_source_enabled(n) {
+                continue;
+            }
             if !tags.contains(&n.tag) {
                 tags.push(n.tag.clone());
             }
@@ -2066,110 +2285,89 @@ impl AppConfig {
         tags
     }
 
-    /// Real-world built-in routing rules (Google, YouTube, AI, GitHub, Telegram, Netflix, X, SSH, LAN, CN).
-    /// Zero remote GitHub `.srs` download required — starts `sing-box` in ~20ms even completely offline!
+    pub fn is_node_source_enabled(&self, node: &ProxyNode) -> bool {
+        match node.source_id.as_deref() {
+            None => true,
+            Some(sid) => self
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.enabled)
+                .unwrap_or(true),
+        }
+    }
+
+    /// Computes dynamic per-region fastest `url-test` groups from all enabled user nodes.
+    pub fn dynamic_region_groups(&self) -> Vec<(RegionInfo, Vec<String>)> {
+        let order = ["HK", "TW", "SG", "JP", "US", "GB", "KR", "DE", "OTHER"];
+        let mut buckets: std::collections::HashMap<&'static str, (RegionInfo, Vec<String>)> =
+            std::collections::HashMap::new();
+        for n in &self.nodes {
+            if matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                || !self.is_node_source_enabled(n)
+                || is_info_dummy_node(&n.tag)
+            {
+                continue;
+            }
+            let r = infer_node_region(&n.tag);
+            let entry = buckets
+                .entry(r.code)
+                .or_insert_with(|| (r, Vec::new()));
+            if !entry.1.contains(&n.tag) {
+                entry.1.push(n.tag.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for code in order {
+            if let Some(pair) = buckets.remove(code) {
+                if !pair.1.is_empty() {
+                    out.push(pair);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns curated built-in routing rules for the requested scenario preset.
+    pub fn rules_for_preset(preset: RulePresetProfile) -> Vec<RouteRule> {
+        match preset {
+            RulePresetProfile::FineGrained => vec![
+                RouteRule { id: "rr-pre-ads".into(), kind: RuleKind::GeoSite, pattern: "category-ads-all".into(), target_outbound: "BLOCK".into(), note: "广告与跟踪拦截".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-private".into(), kind: RuleKind::GeoIp, pattern: "private".into(), target_outbound: "DIRECT".into(), note: "局域网 / Docker / Tailscale 直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-ssh".into(), kind: RuleKind::Port, pattern: "22".into(), target_outbound: "DIRECT".into(), note: "SSH 默认直连防死锁".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-openai".into(), kind: RuleKind::GeoSite, pattern: "openai".into(), target_outbound: "Proxy".into(), note: "OpenAI / ChatGPT".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-claude".into(), kind: RuleKind::GeoSite, pattern: "anthropic".into(), target_outbound: "Proxy".into(), note: "Claude / Anthropic".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-gemini".into(), kind: RuleKind::GeoSite, pattern: "google-gemini".into(), target_outbound: "Proxy".into(), note: "Google Gemini AI".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-tiktok".into(), kind: RuleKind::GeoSite, pattern: "tiktok".into(), target_outbound: "Proxy".into(), note: "TikTok 浏览器与视频分流".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-youtube".into(), kind: RuleKind::GeoSite, pattern: "youtube".into(), target_outbound: "Proxy".into(), note: "YouTube 视频与流媒体".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-netflix".into(), kind: RuleKind::GeoSite, pattern: "netflix".into(), target_outbound: "Proxy".into(), note: "Netflix 流媒体".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-disney".into(), kind: RuleKind::GeoSite, pattern: "disney".into(), target_outbound: "Proxy".into(), note: "Disney+ 流媒体".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-spotify".into(), kind: RuleKind::GeoSite, pattern: "spotify".into(), target_outbound: "Proxy".into(), note: "Spotify 音乐".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-telegram".into(), kind: RuleKind::GeoSite, pattern: "telegram".into(), target_outbound: "Proxy".into(), note: "Telegram 即时通讯".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-twitter".into(), kind: RuleKind::GeoSite, pattern: "twitter".into(), target_outbound: "Proxy".into(), note: "X / Twitter".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-github".into(), kind: RuleKind::GeoSite, pattern: "github".into(), target_outbound: "Proxy".into(), note: "GitHub 代码与 Release".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-google".into(), kind: RuleKind::GeoSite, pattern: "google".into(), target_outbound: "Proxy".into(), note: "Google 搜索 / Gmail / Drive".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-apple".into(), kind: RuleKind::GeoSite, pattern: "apple".into(), target_outbound: "DIRECT".into(), note: "Apple 服务直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-ms".into(), kind: RuleKind::GeoSite, pattern: "microsoft".into(), target_outbound: "DIRECT".into(), note: "Microsoft / Office".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-steam".into(), kind: RuleKind::GeoSite, pattern: "steam".into(), target_outbound: "Proxy".into(), note: "Steam 商店与社区".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-gs-cn".into(), kind: RuleKind::GeoSite, pattern: "cn".into(), target_outbound: "DIRECT".into(), note: "中国大陆常见站点直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-gi-cn".into(), kind: RuleKind::GeoIp, pattern: "cn".into(), target_outbound: "DIRECT".into(), note: "中国大陆 IP 直连".into(), enabled: true, source_id: None },
+            ],
+            RulePresetProfile::GlobalDirectCn => vec![
+                RouteRule { id: "rr-pre-private".into(), kind: RuleKind::GeoIp, pattern: "private".into(), target_outbound: "DIRECT".into(), note: "局域网 / Docker / Tailscale 直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-ssh".into(), kind: RuleKind::Port, pattern: "22".into(), target_outbound: "DIRECT".into(), note: "SSH 默认直连防死锁".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-gs-cn".into(), kind: RuleKind::GeoSite, pattern: "cn".into(), target_outbound: "DIRECT".into(), note: "中国大陆常见站点直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-gi-cn".into(), kind: RuleKind::GeoIp, pattern: "cn".into(), target_outbound: "DIRECT".into(), note: "中国大陆 IP 直连".into(), enabled: true, source_id: None },
+            ],
+            RulePresetProfile::Minimal => vec![
+                RouteRule { id: "rr-pre-private".into(), kind: RuleKind::GeoIp, pattern: "private".into(), target_outbound: "DIRECT".into(), note: "局域网 / Docker / Tailscale 直连".into(), enabled: true, source_id: None },
+                RouteRule { id: "rr-pre-ssh".into(), kind: RuleKind::Port, pattern: "22".into(), target_outbound: "DIRECT".into(), note: "SSH 默认直连防死锁".into(), enabled: true, source_id: None },
+            ],
+        }
+    }
+
     pub fn builtin_practical_rules() -> Vec<RouteRule> {
-        vec![
-            RouteRule {
-                id: "rr-bl-google".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "google.com,googleapis.com,gstatic.com,ggpht.com,gmail.com,googleusercontent.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "Google 搜索 / Gmail / Drive".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-youtube".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "youtube.com,youtu.be,ytimg.com,googlevideo.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "YouTube 视频与流媒体".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-openai".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "OpenAI / ChatGPT".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-anthropic".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "anthropic.com,claude.ai,claude.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "Claude / Anthropic".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-github".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "github.com,githubusercontent.com,githubassets.com,ghcr.io".into(),
-                target_outbound: "Proxy".into(),
-                note: "GitHub 代码与 Release".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-telegram".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "telegram.org,t.me,telegra.ph,tdesktop.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "Telegram 即时通讯".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-netflix".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "netflix.com,nflxvideo.net,nflximg.net,nflxext.com".into(),
-                target_outbound: "Proxy".into(),
-                note: "Netflix 流媒体".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-twitter".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "x.com,twitter.com,twimg.com,t.co".into(),
-                target_outbound: "Proxy".into(),
-                note: "X / Twitter".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-port-ssh".into(),
-                kind: RuleKind::Port,
-                pattern: "22".into(),
-                target_outbound: "DIRECT".into(),
-                note: "SSH 默认直连（避免 TUN 干扰）".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-gi-private".into(),
-                kind: RuleKind::GeoIp,
-                pattern: "private".into(),
-                target_outbound: "DIRECT".into(),
-                note: "局域网 / Docker / Tailscale 直连".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-bl-cn".into(),
-                kind: RuleKind::DomainSuffix,
-                pattern: "cn,baidu.com,qq.com,weixin.qq.com,taobao.com,tmall.com,jd.com,alipay.com,bilibili.com,zhihu.com,163.com,douyin.com,bytedance.com,xiaohongshu.com,mi.com,aliyun.com,weibo.com,apple.com,icloud.com".into(),
-                target_outbound: "DIRECT".into(),
-                note: "国内站点与常用服务直连".into(),
-                enabled: true,
-                source_id: None,
-            },
-        ]
+        Self::rules_for_preset(RulePresetProfile::FineGrained)
     }
 
     /// Clean default configuration for real end users (zero fake demo nodes, practical built-in rules).
@@ -2203,18 +2401,32 @@ impl AppConfig {
             ui: UiConfig::default(),
             dns,
             route_rules: Self::builtin_practical_rules(),
-            policy_groups: vec![PolicyGroup {
-                id: "grp-proxy".into(),
-                tag: "Proxy".into(),
-                kind: PolicyGroupKind::Select,
-                members: vec!["DIRECT".into()],
-                selected: "DIRECT".into(),
-                test_url: default_test_url(),
-                include_filter: None,
-                exclude_filter: None,
-                interval_secs: default_group_interval_secs(),
-                tolerance_ms: default_group_tolerance_ms(),
-            }],
+            policy_groups: vec![
+                PolicyGroup {
+                    id: "grp-proxy".into(),
+                    tag: "Proxy".into(),
+                    kind: PolicyGroupKind::Select,
+                    members: vec!["Auto".into(), "DIRECT".into()],
+                    selected: "Auto".into(),
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+                PolicyGroup {
+                    id: "grp-auto".into(),
+                    tag: "Auto".into(),
+                    kind: PolicyGroupKind::UrlTest,
+                    members: vec!["DIRECT".into()],
+                    selected: "DIRECT".into(),
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+            ],
             subscriptions: Vec::new(),
             rewrite_enabled: true,
             breakpoint_rules: Vec::new(),
@@ -2227,6 +2439,8 @@ impl AppConfig {
             cron_scripts: Vec::new(),
             override_enabled: false,
             override_script: String::new(),
+            rule_preset: RulePresetProfile::FineGrained,
+            ruleset_last_synced: None,
         }
     }
 
@@ -2268,19 +2482,102 @@ impl AppConfig {
             let _ = clean.save_to_file(path);
             return Ok(clean);
         }
-        if config.policy_groups.is_empty() {
-            config.policy_groups = vec![PolicyGroup {
-                id: "grp-proxy".into(),
-                tag: "Proxy".into(),
-                kind: PolicyGroupKind::Select,
-                members: vec!["DIRECT".into()],
-                selected: "DIRECT".into(),
-                test_url: default_test_url(),
-                include_filter: None,
-                exclude_filter: None,
-                interval_secs: default_group_interval_secs(),
-                tolerance_ms: default_group_tolerance_ms(),
-            }];
+
+        // Unconditionally purge legacy demo nodes (`*.example.net`) and demo policy groups
+        // even when real subscriptions have already been imported (fixes `invalid public_key` crashes!).
+        let mut purged_tags = std::collections::HashSet::new();
+        config.nodes.retain(|n| {
+            let is_legacy_demo = !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                && (n.server.ends_with(".example.net")
+                    || matches!(n.id.as_str(), "node-jp-hy2" | "node-sg-vless" | "node-us-trojan"));
+            if is_legacy_demo {
+                purged_tags.insert(n.tag.clone());
+                false
+            } else {
+                true
+            }
+        });
+        config.policy_groups.retain(|g| {
+            let is_legacy_grp = matches!(g.tag.as_str(), "Game-Lines" | "Auto-Fastest")
+                || (g.id == "grp-game" && g.tag == "Game-Lines");
+            if is_legacy_grp {
+                purged_tags.insert(g.tag.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // Auto-infer line-type & ISP badges on nodes that don't have them yet.
+        for n in &mut config.nodes {
+            if !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                && (n.ip_type.is_none() || n.isp_org.is_none())
+            {
+                let (it, isp) = infer_node_line_tags(&n.tag, &n.server);
+                if n.ip_type.is_none() {
+                    n.ip_type = it;
+                }
+                if n.isp_org.is_none() {
+                    n.isp_org = isp;
+                }
+            }
+        }
+        // Fix any dangling references to purged demo nodes/groups.
+        if !purged_tags.is_empty() {
+            if purged_tags.contains(&config.default_outbound) {
+                config.default_outbound = "Proxy".into();
+            }
+            for rr in &mut config.route_rules {
+                if purged_tags.contains(&rr.target_outbound) {
+                    rr.target_outbound = "Proxy".into();
+                }
+            }
+            for ar in &mut config.app_rules {
+                if purged_tags.contains(&ar.target_outbound) {
+                    ar.target_outbound = "Proxy".into();
+                }
+            }
+            for g in &mut config.policy_groups {
+                g.members.retain(|m| !purged_tags.contains(m));
+                if purged_tags.contains(&g.selected) {
+                    g.selected = g.members.first().cloned().unwrap_or_else(|| "DIRECT".into());
+                }
+            }
+        }
+
+        // Ensure the 2 core groups (`Proxy` and `Auto`) exist cleanly.
+        if !config.policy_groups.iter().any(|g| g.tag == "Proxy") {
+            config.policy_groups.insert(
+                0,
+                PolicyGroup {
+                    id: "grp-proxy".into(),
+                    tag: "Proxy".into(),
+                    kind: PolicyGroupKind::Select,
+                    members: vec!["Auto".into(), "DIRECT".into()],
+                    selected: "Auto".into(),
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+            );
+        }
+        if !config.policy_groups.iter().any(|g| g.tag == "Auto") {
+            config.policy_groups.insert(
+                1,
+                PolicyGroup {
+                    id: "grp-auto".into(),
+                    tag: "Auto".into(),
+                    kind: PolicyGroupKind::UrlTest,
+                    members: vec!["DIRECT".into()],
+                    selected: "DIRECT".into(),
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+            );
         }
         if config.dns.local_dns.is_empty() {
             config.dns = DnsConfig::default();
@@ -2648,6 +2945,36 @@ fn route_rule_hits(
                             || q_lower.ends_with("ytimg.com")
                             || q_lower.ends_with("googlevideo.com")
                     }
+                    "tiktok" => {
+                        q_lower.contains("tiktok.com")
+                            || q_lower.contains("tiktokv.com")
+                            || q_lower.contains("tiktokcdn.com")
+                            || q_lower.contains("byteoversea.com")
+                            || q_lower.contains("ibytedtos.com")
+                            || q_lower.contains("musical.ly")
+                    }
+                    "google-gemini" => {
+                        q_lower.contains("gemini.google.com")
+                            || q_lower.contains("bard.google.com")
+                            || q_lower.contains("generativelanguage.googleapis.com")
+                            || q_lower.contains("aistudio.google.com")
+                    }
+                    "disney" => {
+                        q_lower.contains("disneyplus.com")
+                            || q_lower.contains("disney-plus.net")
+                            || q_lower.contains("bamgrid.com")
+                            || q_lower.contains("dssott.com")
+                    }
+                    "spotify" => {
+                        q_lower.contains("spotify.com")
+                            || q_lower.contains("scdn.co")
+                            || q_lower.contains("spoti.fi")
+                    }
+                    "steam" => {
+                        q_lower.contains("steampowered.com")
+                            || q_lower.contains("steamcommunity.com")
+                            || q_lower.contains("steamstatic.com")
+                    }
                     "openai" => {
                         q_lower.contains("openai.com")
                             || q_lower.contains("chatgpt.com")
@@ -2798,5 +3125,42 @@ mod tests {
         assert_eq!(parse_locale_tag("ja_JP.UTF-8"), Some(ResolvedLocale::JaJp));
         assert_eq!(parse_locale_tag("C"), None);
         assert_eq!(parse_locale_tag("POSIX"), None);
+    }
+
+    #[test]
+    fn region_line_tags_dummy_filter_ansi_and_legacy_purge() {
+        assert_eq!(infer_node_region("🇸🇬 新加坡高速01|BGP").code, "SG");
+        assert_eq!(infer_node_region("🇭🇰 香港HKT家宽").auto_tag, "🇭🇰 香港 · 自动最快");
+        assert_eq!(infer_node_region("日本专线02|IEPL").code, "JP");
+        assert_eq!(infer_node_region("美国洛杉矶01").code, "US");
+        assert_eq!(infer_node_line_tags("HKT家宽 01", "hk.test"), (Some("家宽".into()), Some("HKT".into())));
+        assert_eq!(infer_node_line_tags("日本专线01|IEPL", "jp.test").0, Some("专线".into()));
+        assert_eq!(infer_node_line_tags("SG-AWS-01", "sg.amazonaws.com"), (Some("IDC".into()), Some("AWS".into())));
+        assert!(is_info_dummy_node("剩余流量：858.22 GB"));
+        assert!(is_info_dummy_node("套餐到期：2027-08-06"));
+        assert!(!is_info_dummy_node("🇸🇬 新加坡高速01"));
+        assert_eq!(strip_ansi_codes("\x1b[31mFATAL\x1b[0m[0000] boom"), "FATAL[0000] boom");
+
+        // Legacy demo node mixed with a real subscription node MUST be purged on load.
+        let mut mixed = AppConfig::sample_default();
+        let mut real_node = ProxyNode::direct();
+        real_node.id = "real-1".into();
+        real_node.tag = "SG-Real-01".into();
+        real_node.protocol = ProxyProtocol::Trojan;
+        real_node.server = "sg.real-airport.com".into();
+        real_node.port = 443;
+        real_node.password_or_uuid = "secret".into();
+        mixed.nodes.push(real_node);
+        let dir = std::env::temp_dir().join(format!("netprism-purge-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        mixed.save_to_file(&p).unwrap();
+        let loaded = AppConfig::load_from_file(&p).unwrap();
+        assert!(loaded.nodes.iter().any(|n| n.tag == "SG-Real-01"));
+        assert!(!loaded.nodes.iter().any(|n| n.server.ends_with(".example.net")));
+        assert!(!loaded.policy_groups.iter().any(|g| g.tag == "Game-Lines" || g.tag == "Auto-Fastest"));
+        assert!(loaded.policy_groups.iter().any(|g| g.tag == "Proxy"));
+        assert!(loaded.policy_groups.iter().any(|g| g.tag == "Auto"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

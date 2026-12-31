@@ -408,6 +408,7 @@ pub fn sys_blue_hover() -> Rgba {
     }
 }
 
+#[allow(dead_code)]
 pub fn protocol_badge_colors(proto: ProxyProtocol) -> (Rgba, Rgba) {
     match proto {
         ProxyProtocol::Shadowsocks => (sys_green(), tint_green()),

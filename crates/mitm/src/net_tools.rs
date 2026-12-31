@@ -1591,6 +1591,132 @@ pub fn send_wake_on_lan(mac: &str, broadcast_ip: &str, port: u16) -> Result<Stri
     Ok(format!("已向 {} 发送 Wake-on-LAN 唤醒魔术包 (MAC {})", target, mac.trim()))
 }
 
+// =========================================================================
+// 7. Exit IP / ASN / Residential vs IDC Intelligence Probe
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIpIntel {
+    pub ip: String,
+    pub country_code: String,
+    pub ip_type: String,
+    pub isp_org: String,
+    pub hosting: bool,
+    pub mobile: bool,
+    pub proxy: bool,
+}
+
+fn shorten_isp_name(isp: &str, org: &str) -> String {
+    let raw = if !isp.trim().is_empty() { isp } else { org };
+    let u = raw.to_ascii_uppercase();
+    for (pat, short) in [
+        ("AMAZON", "AWS"),
+        ("GOOGLE", "GCP"),
+        ("MICROSOFT", "Azure"),
+        ("CLOUDFLARE", "Cloudflare"),
+        ("ORACLE", "Oracle"),
+        ("DIGITALOCEAN", "DO"),
+        ("VULTR", "Vultr"),
+        ("HETZNER", "Hetzner"),
+        ("LINODE", "Linode"),
+        ("AKAMAI", "Akamai"),
+        ("DMIT", "DMIT"),
+        ("BANDWAGON", "BWG"),
+        ("IT7", "BWG"),
+        ("OVH", "OVH"),
+        ("ALIBABA", "Aliyun"),
+        ("TENCENT", "Tencent"),
+        ("HONG KONG TELECOM", "HKT"),
+        ("HKT", "HKT"),
+        ("HKBN", "HKBN"),
+        ("CHUNGHWA", "Hinet"),
+        ("HINET", "Hinet"),
+        ("SOFTBANK", "SoftBank"),
+        ("NTT", "NTT"),
+        ("KDDI", "KDDI"),
+        ("AT&T", "AT&T"),
+        ("COMCAST", "Comcast"),
+        ("VERIZON", "Verizon"),
+        ("STARHUB", "StarHub"),
+        ("SINGTEL", "Singtel"),
+        ("MISAKA", "Misaka"),
+    ] {
+        if u.contains(pat) {
+            return short.to_string();
+        }
+    }
+    let words: Vec<&str> = raw.split_whitespace().take(2).collect();
+    if words.is_empty() {
+        "ISP".into()
+    } else {
+        words.join(" ").trim_matches(',').to_string()
+    }
+}
+
+/// Probes the live exit IP through `proxy_addr` (HTTP CONNECT / plain HTTP proxy) or directly,
+/// returning residential vs IDC classification and shortened ISP/cloud vendor label.
+pub async fn probe_exit_ip_intel(proxy_addr: Option<SocketAddr>) -> Result<NodeIpIntel> {
+    let req_host = "ip-api.com";
+    let mut stream = match proxy_addr {
+        Some(p) => tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(p))
+            .await
+            .context("连接代理超时")??,
+        None => tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((req_host, 80u16)))
+            .await
+            .context("连接 IP 检测服务超时")??,
+    };
+    let uri = if proxy_addr.is_some() {
+        "http://ip-api.com/json/?fields=status,countryCode,isp,org,as,hosting,proxy,mobile,query"
+    } else {
+        "/json/?fields=status,countryCode,isp,org,as,hosting,proxy,mobile,query"
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: ip-api.com\r\nUser-Agent: NetPrism/2.0\r\nConnection: close\r\n\r\n",
+        uri
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut buf)).await;
+    let raw = String::from_utf8_lossy(&buf);
+    let Some((hdr, body_raw)) = raw.split_once("\r\n\r\n") else {
+        bail!("IP 情报接口返回格式无效");
+    };
+    let body = decode_chunked_body_if_needed(hdr, body_raw);
+    let v: serde_json::Value = serde_json::from_str(&body).context("解析 IP 情报 JSON 失败")?;
+    if v.get("status").and_then(|x| x.as_str()) != Some("success") {
+        bail!("IP 情报查询未成功");
+    }
+    let hosting = v.get("hosting").and_then(|x| x.as_bool()).unwrap_or(false);
+    let mobile = v.get("mobile").and_then(|x| x.as_bool()).unwrap_or(false);
+    let proxy = v.get("proxy").and_then(|x| x.as_bool()).unwrap_or(false);
+    let isp = v.get("isp").and_then(|x| x.as_str()).unwrap_or("");
+    let org = v.get("org").and_then(|x| x.as_str()).unwrap_or("");
+    let ip_type = if hosting {
+        "IDC"
+    } else if mobile {
+        "移动家宽"
+    } else if !proxy {
+        "家宽"
+    } else {
+        "机房/代理"
+    }
+    .to_string();
+
+    Ok(NodeIpIntel {
+        ip: v.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        country_code: v
+            .get("countryCode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ip_type,
+        isp_org: shorten_isp_name(isp, org),
+        hosting,
+        mobile,
+        proxy,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
