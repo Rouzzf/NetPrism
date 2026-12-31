@@ -29,11 +29,11 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .flex()
                 .flex_row()
                 .gap_3()
-                .child(metric("活跃连接", format!("{}", app.active_connections.len()), theme::sys_blue()))
-                .child(metric("上行速率", format_rate(app.up_speed_bps), theme::sys_green()))
-                .child(metric("下行速率", format_rate(app.down_speed_bps), theme::sys_teal()))
+                .child(metric(crate::i18n::t("活跃连接"), format!("{}", app.active_connections.len()), theme::sys_blue()))
+                .child(metric(crate::i18n::t("上行速率"), format_rate(app.up_speed_bps), theme::sys_green()))
+                .child(metric(crate::i18n::t("下行速率"), format_rate(app.down_speed_bps), theme::sys_teal()))
                 .child(metric(
-                    "累计流量",
+                    crate::i18n::t("累计流量"),
                     format!(
                         "↑{} ↓{}",
                         format_bytes(app.total_up_bytes),
@@ -44,7 +44,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         )
         // Compact live throughput waveform
         .child(inset_group(
-            "实时速率曲线",
+            crate::i18n::t("实时速率曲线"),
             None,
             div()
                 .p_3()
@@ -70,7 +70,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .gap_1()
                         .child(act_seg_btn(
                             "act-tab-active",
-                            format!("活跃连接 ({})", app.active_connections.len()),
+                            crate::i18n::t1("活跃连接 ({0})", &(app.active_connections.len())),
                             sub_tab == ActivitySubTab::Active,
                             cx.listener(|this, _, _, cx| {
                                 this.activity_sub_tab = ActivitySubTab::Active;
@@ -79,7 +79,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ))
                         .child(act_seg_btn(
                             "act-tab-history",
-                            format!("历史连接 ({})", app.closed_connections.len()),
+                            crate::i18n::t1("历史连接 ({0})", &(app.closed_connections.len())),
                             sub_tab == ActivitySubTab::History,
                             cx.listener(|this, _, _, cx| {
                                 this.activity_sub_tab = ActivitySubTab::History;
@@ -88,7 +88,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ))
                         .child(act_seg_btn(
                             "act-tab-analytics",
-                            "流量排行".into(),
+                            crate::i18n::t("流量排行").into(),
                             sub_tab == ActivitySubTab::Analytics,
                             cx.listener(|this, _, _, cx| {
                                 this.activity_sub_tab = ActivitySubTab::Analytics;
@@ -99,7 +99,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .child(if sub_tab == ActivitySubTab::Analytics {
                     button_subtle(
                         "btn-act-reset-stats",
-                        "重置统计",
+                        crate::i18n::t("重置统计"),
                         cx.listener(|this, _, _, cx| {
                             this.reset_traffic_analytics();
                             cx.notify();
@@ -109,7 +109,7 @@ pub fn render_activity(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 } else {
                     button_subtle(
                         "btn-act-kill-all",
-                        "全部断开",
+                        crate::i18n::t("全部断开"),
                         cx.listener(|this, _, _, cx| {
                             this.kill_all_connections();
                             cx.notify();
@@ -210,7 +210,7 @@ fn render_active_pane(
                         .gap_1()
                         .children(
                             [
-                                ("act-p-all", "全部", ActivityProtoFilter::All),
+                                ("act-p-all", crate::i18n::t("全部"), ActivityProtoFilter::All),
                                 ("act-p-tcp", "TCP", ActivityProtoFilter::Tcp),
                                 ("act-p-udp", "UDP", ActivityProtoFilter::Udp),
                             ]
@@ -241,8 +241,8 @@ fn render_active_pane(
         )
         // Surge-style active connections table with right-click context menu
         .child(inset_group(
-            format!("活动连接 ({})", conns.len()),
-            Some(format!("右键任意连接可快捷加规则 / 断开 · Clash API {}", app.clash_controller_addr()).into()),
+            crate::i18n::t1("活动连接 ({0})", &(conns.len())),
+            Some(crate::i18n::t1("右键任意连接可快捷加规则 / 断开 · Clash API {0}", &(app.clash_controller_addr())).into()),
             div()
                 .flex()
                 .flex_col()
@@ -270,9 +270,9 @@ fn render_active_pane(
                                     cx.notify();
                                 }))
                                 .child(if sort_col == ActivitySortCol::ProcessAsc {
-                                    "进程 / 应用 ↑"
+                                    crate::i18n::t("进程 / 应用 ↑")
                                 } else {
-                                    "进程 / 应用"
+                                    crate::i18n::t("进程 / 应用")
                                 }),
                         )
                         .child(
@@ -285,14 +285,14 @@ fn render_active_pane(
                                     cx.notify();
                                 }))
                                 .child(if sort_col == ActivitySortCol::HostAsc {
-                                    "目标 Host:Port ↑"
+                                    crate::i18n::t("目标 Host:Port ↑")
                                 } else {
-                                    "目标 Host:Port"
+                                    crate::i18n::t("目标 Host:Port")
                                 }),
                         )
-                        .child(div().w(px(54.0)).flex_shrink_0().child("协议"))
-                        .child(div().w(px(130.0)).flex_shrink_0().child("命中规则"))
-                        .child(div().w(px(155.0)).flex_shrink_0().child("出站链路"))
+                        .child(div().w(px(54.0)).flex_shrink_0().child(crate::i18n::t("协议")))
+                        .child(div().w(px(130.0)).flex_shrink_0().child(crate::i18n::t("命中规则")))
+                        .child(div().w(px(155.0)).flex_shrink_0().child(crate::i18n::t("出站链路")))
                         .child(
                             div()
                                 .id("act-sort-bytes")
@@ -308,13 +308,13 @@ fn render_active_pane(
                                     cx.notify();
                                 }))
                                 .child(match sort_col {
-                                    ActivitySortCol::BytesDesc => "流量 ↓",
-                                    ActivitySortCol::UpDesc => "上行 ↓",
-                                    ActivitySortCol::DownDesc => "下行 ↓",
-                                    _ => "流量",
+                                    ActivitySortCol::BytesDesc => crate::i18n::t("流量 ↓"),
+                                    ActivitySortCol::UpDesc => crate::i18n::t("上行 ↓"),
+                                    ActivitySortCol::DownDesc => crate::i18n::t("下行 ↓"),
+                                    _ => crate::i18n::t("流量"),
                                 }),
                         )
-                        .child(div().w(px(48.0)).flex_shrink_0().child("操作")),
+                        .child(div().w(px(48.0)).flex_shrink_0().child(crate::i18n::t("操作"))),
                 )
                 .child(if conns.is_empty() {
                     div()
@@ -328,9 +328,9 @@ fn render_active_pane(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
                                 .child(if app.config.proxy_enabled {
-                                    "当前暂无活跃连接"
+                                    crate::i18n::t("当前暂无活跃连接")
                                 } else {
-                                    "代理核心尚未启动"
+                                    crate::i18n::t("代理核心尚未启动")
                                 }),
                         )
                         .child(
@@ -338,9 +338,9 @@ fn render_active_pane(
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
                                 .child(if app.singbox_path.is_some() {
-                                    "打开概览总开关启动 sing-box 后，此处将每秒实时显示全机 TCP/UDP 连接、来源进程、命中规则与出站链路。"
+                                    crate::i18n::t("打开概览总开关启动 sing-box 后，此处将每秒实时显示全机 TCP/UDP 连接、来源进程、命中规则与出站链路。")
                                 } else {
-                                    "本机尚未安装 sing-box 内核（执行 brew install sing-box 后开启总开关，即可实时监控全机连接）。"
+                                    crate::i18n::t("本机尚未安装 sing-box 内核（执行 brew install sing-box 后开启总开关，即可实时监控全机连接）。")
                                 }),
                         )
                         .into_any_element()
@@ -447,7 +447,7 @@ fn render_active_pane(
                                 )
                                 .child(div().w(px(48.0)).flex_shrink_0().child(button_danger_ghost(
                                     SharedString::from(format!("kill-{}", c.id)),
-                                    "断开",
+                                    crate::i18n::t("断开"),
                                     cx.listener(move |this, _, _, cx| {
                                         this.kill_connection(&kill_id);
                                         cx.notify();
@@ -483,14 +483,14 @@ fn render_history_pane(
         .gap_3()
         .child(app.activity_filter_input.clone())
         .child(inset_group(
-            format!("已关闭的历史连接 ({})", items.len()),
-            Some("最多保留最近 400 条 · 右键可快捷添加分流规则".into()),
+            crate::i18n::t1("已关闭的历史连接 ({0})", &(items.len())),
+            Some(crate::i18n::t("最多保留最近 400 条 · 右键可快捷添加分流规则").into()),
             if items.is_empty() {
                 div()
                     .p_6()
                     .text_xs()
                     .text_color(theme::text_tertiary())
-                    .child("暂无历史连接记录，代理运行并有连接结束时自动归档至此。")
+                    .child(crate::i18n::t("暂无历史连接记录，代理运行并有连接结束时自动归档至此。"))
                     .into_any_element()
             } else {
                 div()
@@ -591,18 +591,18 @@ fn render_analytics_pane(app: &NetPrismApp) -> impl IntoElement {
                 .flex_row()
                 .gap_4()
                 .child(div().flex_1().child(render_rank_card(
-                    "Top 应用 / 进程流量",
+                    crate::i18n::t("Top 应用 / 进程流量"),
                     &app.traffic_by_process,
                     theme::sys_blue(),
                 )))
                 .child(div().flex_1().child(render_rank_card(
-                    "Top 出站策略 / 节点",
+                    crate::i18n::t("Top 出站策略 / 节点"),
                     &app.traffic_by_outbound,
                     theme::sys_green(),
                 ))),
         )
         .child(render_rank_card(
-            "Top 目标域名流量",
+            crate::i18n::t("Top 目标域名流量"),
             &app.traffic_by_host,
             theme::sys_indigo(),
         ))
@@ -626,13 +626,13 @@ fn render_rank_card(
 
     inset_group(
         title,
-        Some(format!("{} 项统计", map.len()).into()),
+        Some(crate::i18n::t1("{0} 项统计", &(map.len())).into()),
         if rows.is_empty() {
             div()
                 .p_4()
                 .text_xs()
                 .text_color(theme::text_tertiary())
-                .child("暂无统计数据，代理产生流量后自动实时汇总。")
+                .child(crate::i18n::t("暂无统计数据，代理产生流量后自动实时汇总。"))
                 .into_any_element()
         } else {
             div()
@@ -661,7 +661,7 @@ fn render_rank_card(
                                         .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_primary())
-                                        .child(format!("{}  ({} 连接)", name, cnt)),
+                                        .child(crate::i18n::t2("{0}  ({1} 连接)", &(name), &(cnt))),
                                 )
                                 .child(
                                     div()

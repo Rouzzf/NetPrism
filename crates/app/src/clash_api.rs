@@ -374,7 +374,7 @@ async fn query_ip_http(proxy_port: Option<u16>) -> Result<(String, u32)> {
             }
         }
     }
-    anyhow::bail!("查询超时")
+    anyhow::bail!("{}", crate::i18n::t("查询超时"))
 }
 
 /// Checks direct and proxied outbound exit IP + RTT concurrently.
@@ -383,13 +383,13 @@ pub async fn check_exit_ip(proxy_port: Option<u16>) -> ExitIpInfo {
     let proxy_fut = async {
         match proxy_port {
             Some(p) => query_ip_http(Some(p)).await,
-            None => Err(anyhow::anyhow!("代理未运行")),
+            None => Err(anyhow::anyhow!("{}", crate::i18n::t("代理未运行"))),
         }
     };
     let (d_res, p_res) = tokio::join!(direct_fut, proxy_fut);
     let (direct_ip, direct_ms) = match d_res {
         Ok((ip, ms)) => (ip, Some(ms)),
-        Err(_) => ("不可达".into(), None),
+        Err(_) => (crate::i18n::t("不可达").into(), None),
     };
     let (proxy_ip, proxy_ms) = match p_res {
         Ok((ip, ms)) => (ip, Some(ms)),

@@ -8,36 +8,36 @@ use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
 };
-use netprism_core::{AccentColor, ThemePreset, UiFontStyle};
+use netprism_core::{AccentColor, AppLocale, ThemePreset, UiFontStyle};
 
 pub fn sidebar_item_label(key: &str) -> (&'static str, IconKind) {
     match key {
-        "overview" => ("概览", IconKind::Overview),
-        "activity" => ("活动连接", IconKind::Activity),
-        "nodes" => ("策略与节点", IconKind::Policy),
-        "apps" => ("应用与游戏", IconKind::Apps),
-        "rules" => ("规则与测试", IconKind::Rules),
-        "modules" => ("模块", IconKind::Modules),
-        "capture" => ("全流量抓包", IconKind::Capture),
-        "toolkit" => ("网络工具箱", IconKind::Toolkit),
-        "logs" => ("运行日志", IconKind::Logs),
-        "dns" => ("DNS 与系统", IconKind::Dns),
-        "appearance" => ("个性外观", IconKind::Palette),
-        _ => ("功能", IconKind::Sparkles),
+        "overview" => (crate::i18n::t("概览"), IconKind::Overview),
+        "activity" => (crate::i18n::t("活动连接"), IconKind::Activity),
+        "nodes" => (crate::i18n::t("策略与节点"), IconKind::Policy),
+        "apps" => (crate::i18n::t("应用与游戏"), IconKind::Apps),
+        "rules" => (crate::i18n::t("规则与测试"), IconKind::Rules),
+        "modules" => (crate::i18n::t("模块"), IconKind::Modules),
+        "capture" => (crate::i18n::t("全流量抓包"), IconKind::Capture),
+        "toolkit" => (crate::i18n::t("网络工具箱"), IconKind::Toolkit),
+        "logs" => (crate::i18n::t("运行日志"), IconKind::Logs),
+        "dns" => (crate::i18n::t("DNS 与系统"), IconKind::Dns),
+        "appearance" => (crate::i18n::t("个性外观"), IconKind::Palette),
+        _ => (crate::i18n::t("功能"), IconKind::Sparkles),
     }
 }
 
 pub fn tray_tile_label(key: &str) -> &'static str {
     match key {
-        "sys_proxy" => "系统代理",
-        "tun" => "增强模式 (TUN)",
-        "mitm" => "MITM 抓包",
-        "rewrite" => "Rewrite 改写",
-        "fake_ip" => "Fake-IP 加速",
-        "ssh_guard" => "SSH 防死锁",
-        "chaos" => "弱网模拟",
-        "allow_lan" => "局域网共享",
-        _ => "快捷开关",
+        "sys_proxy" => crate::i18n::t("系统代理"),
+        "tun" => crate::i18n::t("增强模式 (TUN)"),
+        "mitm" => crate::i18n::t("MITM 抓包"),
+        "rewrite" => crate::i18n::t("Rewrite 改写"),
+        "fake_ip" => crate::i18n::t("Fake-IP 加速"),
+        "ssh_guard" => crate::i18n::t("SSH 防死锁"),
+        "chaos" => crate::i18n::t("弱网模拟"),
+        "allow_lan" => crate::i18n::t("局域网共享"),
+        _ => crate::i18n::t("快捷开关"),
     }
 }
 
@@ -66,10 +66,64 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
         .flex()
         .flex_col()
         .gap_4()
+        // 0. Language Studio (Auto / 简体中文 / 繁體中文 / English / 日本語)
+        .child(inset_group(
+            crate::i18n::t("Language / 界面语言"),
+            Some(crate::i18n::current_locale().code().into()),
+            div()
+                .p_3p5()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .children(AppLocale::all().into_iter().map(|loc| {
+                    let active = app.config.ui.locale == loc;
+                    div()
+                        .id(SharedString::from(format!("lang-btn-{}", loc.code())))
+                        .px_3()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(if active {
+                            theme::tint_blue()
+                        } else {
+                            theme::bg_input()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            theme::sys_blue()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_locale(loc, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    theme::sys_blue()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .child(crate::i18n::locale_display_label(loc)),
+                        )
+                })),
+        ))
         // 1. 5 Visual Theme Gallery (incl. Comic Pop & Sakura Anime & Cyber Matrix!)
         .child(inset_group(
-            "主题风格画廊 (Theme Studio)",
-            Some("点击立即全局切换（含主窗口与菜单栏托盘 Popover）".into()),
+            crate::i18n::t("主题风格画廊 (Theme Studio)"),
+            Some(crate::i18n::t("点击立即全局切换（含主窗口与菜单栏托盘 Popover）").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -174,25 +228,25 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_primary())
-                                                .child(preset.label()),
+                                                .child(crate::i18n::theme_preset_label(preset)),
                                         )
                                         .children(active.then(|| {
-                                            pill_badge("当前", rgb(0xffffff), theme::sys_blue())
+                                            pill_badge(crate::i18n::t("当前"), rgb(0xffffff), theme::sys_blue())
                                         })),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_tertiary())
-                                        .child(preset.subtitle()),
+                                        .child(crate::i18n::theme_preset_subtitle(preset)),
                                 ),
                         )
                 })),
         ))
         // 1b. Accent Color Studio (independent of base theme!)
         .child(inset_group(
-            "强调色工作室 (Accent Color)",
-            Some("自由组合任意主题与高亮主色，即时同步按钮、导航、波形图与策略选中态".into()),
+            crate::i18n::t("强调色工作室 (Accent Color)"),
+            Some(crate::i18n::t("自由组合任意主题与高亮主色，即时同步按钮、导航、波形图与策略选中态").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -241,14 +295,14 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                     FontWeight::NORMAL
                                 })
                                 .text_color(theme::text_primary())
-                                .child(acc.label()),
+                                .child(crate::i18n::accent_color_label(acc)),
                         )
                 })),
         ))
         // 2. Background Wallpaper & Glass Controls
         .child(inset_group(
-            "背景壁纸与毛玻璃通透度",
-            Some("内置 3 套原创高清二次元 / 漫画 / 赛博壁纸，也支持任意本地图片".into()),
+            crate::i18n::t("背景壁纸与毛玻璃通透度"),
+            Some(crate::i18n::t("内置 3 套原创高清二次元 / 漫画 / 赛博壁纸，也支持任意本地图片").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -263,7 +317,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         .gap_3()
                         .child(wp_card(
                             "wp-none",
-                            "纯净纯色",
+                            crate::i18n::t("纯净纯色"),
                             None,
                             cur_wp == "none",
                             cx.listener(|this, _, _, cx| {
@@ -273,7 +327,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         ))
                         .child(wp_card(
                             "wp-comic",
-                            "漫画波普",
+                            crate::i18n::t("漫画波普"),
                             app.resolve_wallpaper_file("comic-pop"),
                             cur_wp == "comic-pop",
                             cx.listener(|this, _, _, cx| {
@@ -283,7 +337,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         ))
                         .child(wp_card(
                             "wp-sakura",
-                            "樱花物语",
+                            crate::i18n::t("樱花物语"),
                             app.resolve_wallpaper_file("sakura-anime"),
                             cur_wp == "sakura-anime",
                             cx.listener(|this, _, _, cx| {
@@ -293,7 +347,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         ))
                         .child(wp_card(
                             "wp-cyber",
-                            "赛博霓虹",
+                            crate::i18n::t("赛博霓虹"),
                             app.resolve_wallpaper_file("cyber-neon"),
                             cur_wp == "cyber-neon",
                             cx.listener(|this, _, _, cx| {
@@ -336,9 +390,9 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_primary())
                                         .child(if cur_wp == "custom" {
-                                            "更换本地图片"
+                                            crate::i18n::t("更换本地图片")
                                         } else {
-                                            "选择本地图片..."
+                                            crate::i18n::t("选择本地图片...")
                                         }),
                                 ),
                         ),
@@ -361,7 +415,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("壁纸显影:"),
+                                        .child(crate::i18n::t("壁纸显影:")),
                                 )
                                 .children([0.18f32, 0.35, 0.50, 0.68, 0.85].into_iter().map(|v| {
                                     let active = (wp_opacity - v).abs() < 0.06;
@@ -392,10 +446,10 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("卡片磨砂:"),
+                                        .child(crate::i18n::t("卡片磨砂:")),
                                 )
                                 .children(
-                                    [(0.66f32, "高透"), (0.80, "磨砂"), (0.90, "稳重"), (1.0, "实底")]
+                                    [(0.66f32, crate::i18n::t("高透")), (0.80, crate::i18n::t("磨砂")), (0.90, crate::i18n::t("稳重")), (1.0, crate::i18n::t("实底"))]
                                         .into_iter()
                                         .map(|(v, lbl)| {
                                             let active = (glass_opacity - v).abs() < 0.05;
@@ -431,14 +485,14 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
         ))
         // 3. Typography & Sidebar Mode
         .child(inset_group(
-            "字体风格与侧边栏形态",
-            Some("一键切换圆润卡通字体 / 优雅系统字体 / 极客等宽字体".into()),
+            crate::i18n::t("字体风格与侧边栏形态"),
+            Some(crate::i18n::t("一键切换圆润卡通字体 / 优雅系统字体 / 极客等宽字体").into()),
             div()
                 .flex()
                 .flex_col()
                 .child(setting_row(
-                    "界面字体",
-                    Some(format!("当前渲染字体: {}", theme::ui_font()).into()),
+                    crate::i18n::t("界面字体"),
+                    Some(crate::i18n::t1("当前渲染字体: {0}", &(theme::ui_font())).into()),
                     div()
                         .flex()
                         .flex_row()
@@ -449,7 +503,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                             if active {
                                 button_primary(
                                     id,
-                                    fs.label(),
+                                    crate::i18n::font_style_label(fs),
                                     cx.listener(move |this, _, _, cx| {
                                         this.set_font_style(fs);
                                         cx.notify();
@@ -459,7 +513,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                             } else {
                                 button_subtle(
                                     id,
-                                    fs.label(),
+                                    crate::i18n::font_style_label(fs),
                                     cx.listener(move |this, _, _, cx| {
                                         this.set_font_style(fs);
                                         cx.notify();
@@ -471,8 +525,8 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                     true,
                 ))
                 .child(setting_row(
-                    "精简图标侧边栏 (Icon Rail)",
-                    Some("收起后仅保留清爽图标栏，给 Wireshark 抓包与工具箱腾出更大画布".into()),
+                    crate::i18n::t("精简图标侧边栏 (Icon Rail)"),
+                    Some(crate::i18n::t("收起后仅保留清爽图标栏，给 Wireshark 抓包与工具箱腾出更大画布").into()),
                     toggle_switch(
                         "sw-sidebar-collapsed",
                         app.config.ui.sidebar_collapsed,
@@ -486,8 +540,8 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
         ))
         // 4. Custom Sidebar Menu Order & Visibility
         .child(inset_group(
-            "自定义侧边栏菜单（显示 / 隐藏 / 排序）",
-            Some("打造你自己的工作流顺序，「概览」与「个性外观」固定保留防误藏".into()),
+            crate::i18n::t("自定义侧边栏菜单（显示 / 隐藏 / 排序）"),
+            Some(crate::i18n::t("打造你自己的工作流顺序，「概览」与「个性外观」固定保留防误藏").into()),
             div()
                 .flex()
                 .flex_col()
@@ -505,11 +559,11 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("使用 ↑ / ↓ 自由调整顺序，开关控制是否显示在左侧菜单"),
+                                .child(crate::i18n::t("使用 ↑ / ↓ 自由调整顺序，开关控制是否显示在左侧菜单")),
                         )
                         .child(button_subtle(
                             "btn-reset-sidebar",
-                            "恢复默认菜单",
+                            crate::i18n::t("恢复默认菜单"),
                             cx.listener(|this, _, _, cx| {
                                 this.reset_sidebar_menu();
                                 cx.notify();
@@ -558,7 +612,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                         .child(format!("#{}", idx + 1)),
                                 )
                                 .children(locked.then(|| {
-                                    pill_badge("固定", theme::text_tertiary(), theme::bg_pill())
+                                    pill_badge(crate::i18n::t("固定"), theme::text_tertiary(), theme::bg_pill())
                                 })),
                         )
                         .child(
@@ -600,8 +654,8 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
         ))
         // 5. Custom Menu Bar Control Center Popover
         .child(inset_group(
-            "自定义菜单栏托盘 Popover",
-            Some(format!("已选 {}/4 个控制中心磁贴（点击图标即时弹出）", tray_tiles.len()).into()),
+            crate::i18n::t("自定义菜单栏托盘 Popover"),
+            Some(crate::i18n::t1("已选 {0}/4 个控制中心磁贴（点击图标即时弹出）", &(tray_tiles.len())).into()),
             div()
                 .flex()
                 .flex_col()
@@ -654,7 +708,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         ),
                 )
                 .child(setting_row(
-                    "托盘显示实时速率波形图",
+                    crate::i18n::t("托盘显示实时速率波形图"),
                     None,
                     toggle_switch(
                         "sw-tray-chart",
@@ -667,7 +721,7 @@ pub fn render_appearance(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                     true,
                 ))
                 .child(setting_row(
-                    "托盘显示策略组快捷切换",
+                    crate::i18n::t("托盘显示策略组快捷切换"),
                     None,
                     toggle_switch(
                         "sw-tray-policy",
@@ -718,7 +772,7 @@ fn wp_card(
                 .justify_center()
                 .text_xs()
                 .text_color(theme::text_tertiary())
-                .child("无壁纸")
+                .child(crate::i18n::t("无壁纸"))
                 .into_any_element(),
         })
         .child(

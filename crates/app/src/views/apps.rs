@@ -60,7 +60,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                 .child(div().flex_1().child(app.app_search_input.clone()))
                 .child(button_primary(
                     "btn-pick-game-dir",
-                    "+ 选择游戏目录",
+                    crate::i18n::t("+ 选择游戏目录"),
                     cx.listener(|this, _, _, cx| {
                         this.add_app_rule_from_directory_picker();
                         cx.notify();
@@ -68,7 +68,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                 ))
                 .child(button_subtle(
                     "btn-refresh-apps",
-                    "刷新进程",
+                    crate::i18n::t("刷新进程"),
                     cx.listener(|this, _, _, cx| {
                         this.refresh_running_apps();
                         cx.notify();
@@ -77,8 +77,8 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         )
         // 1-click Game & Dev App Suite Presets
         .child(inset_group(
-            "常用游戏与开发套件一键绑定",
-            Some("自动合并启动器 / Helper 多进程到同一策略出口".into()),
+            crate::i18n::t("常用游戏与开发套件一键绑定"),
+            Some(crate::i18n::t("自动合并启动器 / Helper 多进程到同一策略出口").into()),
             div()
                 .p_3()
                 .flex()
@@ -87,12 +87,12 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                 .gap_1p5()
                 .children(
                     [
-                        ("ap-steam", "+ Steam 套件", "Steam", "steam_osx", &["steamwebhelper", "Steam Helper"][..], "Proxy"),
+                        ("ap-steam", crate::i18n::t("+ Steam 套件"), "Steam", "steam_osx", &["steamwebhelper", "Steam Helper"][..], "Proxy"),
                         ("ap-disc", "+ Discord", "Discord", "Discord", &["Discord Helper", "Discord Helper (Renderer)"][..], "Proxy"),
                         ("ap-cursor", "+ Cursor / VSCode", "Cursor", "Cursor", &["Cursor Helper", "Code Helper"][..], "Proxy"),
                         ("ap-docker", "+ Docker / OrbStack", "Docker & OrbStack", "OrbStack", &["OrbStack Helper", "com.docker.backend"][..], "DIRECT"),
                         ("ap-term", "+ Termius SSH", "Termius SSH", "Termius", &["Termius Helper", "ssh"][..], "DIRECT"),
-                        ("ap-brw", "+ Chrome / Arc", "浏览器", "Google Chrome", &["Google Chrome Helper", "Arc"][..], "Proxy"),
+                        ("ap-brw", "+ Chrome / Arc", crate::i18n::t("浏览器"), "Google Chrome", &["Google Chrome Helper", "Arc"][..], "Proxy"),
                     ]
                     .into_iter()
                     .map(|(id, lbl, name, main_p, extras, out)| {
@@ -109,14 +109,14 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         ))
         // Configured App / Game Rules
         .child(inset_group(
-            format!("已绑定应用 / 游戏分流 ({})", rules.len()),
-            Some("支持多进程游戏合并（启动器 / 主程序 / 辅助进程共用同一节点）· 点击「+ 子进程」附加".into()),
+            crate::i18n::t1("已绑定应用 / 游戏分流 ({0})", &(rules.len())),
+            Some(crate::i18n::t("支持多进程游戏合并（启动器 / 主程序 / 辅助进程共用同一节点）· 点击「+ 子进程」附加").into()),
             if rules.is_empty() {
                 div()
                     .p_4()
                     .text_xs()
                     .text_color(theme::text_tertiary())
-                    .child("暂无匹配规则，可点击上方「+ 选择游戏目录」或从下方运行中应用列表一键添加。")
+                    .child(crate::i18n::t("暂无匹配规则，可点击上方「+ 选择游戏目录」或从下方运行中应用列表一键添加。"))
                     .into_any_element()
             } else {
                 div()
@@ -235,11 +235,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                     ))
                                                     .children((live_conn_cnt > 0 || app_session_bytes > 0).then(|| {
                                                         pill_badge(
-                                                            format!(
-                                                                "{} 连接 · {}",
-                                                                live_conn_cnt,
-                                                                format_bytes(app_session_bytes)
-                                                            ),
+                                                            crate::i18n::t2("{0} 连接 · {1}", &(live_conn_cnt), &(format_bytes(app_session_bytes))),
                                                             theme::sys_green(),
                                                             theme::tint_green(),
                                                         )
@@ -291,7 +287,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                     .gap_1p5()
                                     .child(button_subtle(
                                         SharedString::from(format!("app-add-sub-{}", rule.id)),
-                                        "+ 子进程",
+                                        crate::i18n::t("+ 子进程"),
                                         cx.listener(move |this, _, window, cx| {
                                             this.open_modal(
                                                 ActiveModal::AttachExtraMatcher(id_attach.clone()),
@@ -337,7 +333,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                 this.toggle_rule_mitm(&id_mitm);
                                                 cx.notify();
                                             }))
-                                            .child(if mitm_on { "抓包 ON" } else { "抓包 OFF" }),
+                                            .child(if mitm_on { crate::i18n::t("抓包 ON") } else { crate::i18n::t("抓包 OFF") }),
                                     )
                                     .child(toggle_switch(
                                         SharedString::from(format!("app-sw-{}", rule.id)),
@@ -349,7 +345,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                     ))
                                     .child(button_danger_ghost(
                                         SharedString::from(format!("app-del-{}", rule.id)),
-                                        "移除",
+                                        crate::i18n::t("移除"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.delete_app_rule(&id_del);
                                             cx.notify();
@@ -362,8 +358,8 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         ))
         // Live running apps list with real extracted macOS icons
         .child(inset_group(
-            format!("本机运行中的应用 ({})", running.len()),
-            Some("macOS 自动按 .app 包聚合并提取原生图标 · Windows 按安装目录聚合".into()),
+            crate::i18n::t1("本机运行中的应用 ({0})", &(running.len())),
+            Some(crate::i18n::t("macOS 自动按 .app 包聚合并提取原生图标 · Windows 按安装目录聚合").into()),
             div()
                 .flex()
                 .flex_col()
@@ -449,7 +445,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                         )
                         .child(button_subtle(
                             SharedString::from(format!("bind-app-{}-{}", item.pid, i)),
-                            "+ 添加分流",
+                            crate::i18n::t("+ 添加分流"),
                             cx.listener(move |this, _, _, cx| {
                                 this.bind_running_app_by_path(&app_clone);
                                 cx.notify();

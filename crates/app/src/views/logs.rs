@@ -65,7 +65,7 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .child(source_chip("log-src-all", "全部来源", None, &src_filter, cx))
+                        .child(source_chip("log-src-all", crate::i18n::t("全部来源"), None, &src_filter, cx))
                         .child(source_chip(
                             "log-src-sb",
                             "sing-box",
@@ -88,7 +88,7 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                             cx,
                         ))
                         .child(div().w(px(8.0)))
-                        .child(level_chip("log-lvl-all", "全部级别", None, lvl_filter, cx))
+                        .child(level_chip("log-lvl-all", crate::i18n::t("全部级别"), None, lvl_filter, cx))
                         .child(level_chip(
                             "log-lvl-info",
                             "INFO",
@@ -118,19 +118,19 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                         .gap_1p5()
                         .child(button_subtle(
                             "btn-logs-copy",
-                            "复制全部",
+                            crate::i18n::t("复制全部"),
                             cx.listener(move |this, _, _, cx| {
-                                this.copy_text(copy_dump.clone(), "日志", cx);
+                                this.copy_text(copy_dump.clone(), crate::i18n::t("日志"), cx);
                                 cx.notify();
                             }),
                         ))
                         .child(button_subtle(
                             "btn-logs-clear",
-                            "清空日志",
+                            crate::i18n::t("清空日志"),
                             cx.listener(|this, _, _, cx| {
                                 this.log_hub.clear();
                                 this.last_log_len = 0;
-                                this.status_banner = "已清空运行日志".into();
+                                this.status_banner = crate::i18n::t("已清空运行日志").into();
                                 cx.notify();
                             }),
                         )),
@@ -138,14 +138,14 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         )
         .child(app.log_search_input.clone())
         .child(inset_group(
-            format!("实时运行日志 ({})", filtered.len()),
-            Some("汇总 sing-box 核心 stdout/stderr、MITM 引擎与系统事件（最多保留 1000 条）".into()),
+            crate::i18n::t1("实时运行日志 ({0})", &(filtered.len())),
+            Some(crate::i18n::t("汇总 sing-box 核心 stdout/stderr、MITM 引擎与系统事件（最多保留 1000 条）").into()),
             if filtered.is_empty() {
                 div()
                     .p_5()
                     .text_xs()
                     .text_color(theme::text_tertiary())
-                    .child("暂无匹配的日志记录。")
+                    .child(crate::i18n::t("暂无匹配的日志记录。"))
                     .into_any_element()
             } else {
                 div()

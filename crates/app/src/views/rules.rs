@@ -46,8 +46,8 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .gap_4()
         // Surge-style Rule Tester
         .child(inset_group(
-            "规则实时测试器 (Surge Rule Tester)",
-            Some("输入域名、IPv4 或进程名，立即验证命中的模块/规则与完整策略链".into()),
+            crate::i18n::t("规则实时测试器 (Surge Rule Tester)"),
+            Some(crate::i18n::t("输入域名、IPv4 或进程名，立即验证命中的模块/规则与完整策略链").into()),
             div()
                 .p_3()
                 .flex()
@@ -62,7 +62,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .child(div().flex_1().child(app.rule_test_input.clone()))
                         .child(button_primary(
                             "btn-rule-test",
-                            "测试匹配",
+                            crate::i18n::t("测试匹配"),
                             cx.listener(|this, _, _, cx| {
                                 this.run_rule_test(cx);
                                 cx.notify();
@@ -91,9 +91,9 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .child(pill_badge(
                                     match res.rule_index {
                                         Some(idx) => {
-                                            format!("命中 #{} · {}", idx, res.matched_kind)
+                                            crate::i18n::t2("命中 #{0} · {1}", &(idx), &(res.matched_kind))
                                         }
-                                        None => format!("命中 {}", res.matched_kind),
+                                        None => crate::i18n::t1("命中 {0}", &(res.matched_kind)),
                                     },
                                     theme::sys_teal(),
                                     theme::tint_teal(),
@@ -106,10 +106,10 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .child(res.matched_pattern),
                                 )
                                 .child(if res.mitm_intercepted {
-                                    pill_badge("MITM 解密", theme::sys_amber(), theme::tint_amber())
+                                    pill_badge(crate::i18n::t("MITM 解密"), theme::sys_amber(), theme::tint_amber())
                                         .into_any_element()
                                 } else {
-                                    pill_badge("直通无抓包", theme::sys_green(), theme::tint_green())
+                                    pill_badge(crate::i18n::t("直通无抓包"), theme::sys_green(), theme::tint_green())
                                         .into_any_element()
                                 }),
                         )
@@ -119,7 +119,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::sys_blue())
-                                .child(format!("出站链路: {}", res.resolved_chain.join(" → "))),
+                                .child(crate::i18n::t1("出站链路: {0}", &(res.resolved_chain.join(" → ")))),
                         )
                         .into_any_element(),
                     None => div().into_any_element(),
@@ -127,8 +127,8 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         ))
         // Built-in practical rule presets (1-click add YouTube / Google / OpenAI / GitHub / etc.)
         .child(inset_group(
-            "常用规则一键添加（Built-in Presets）",
-            Some("点击即加入上方列表并自动去重，基于 sing-box 官方 GeoSite / Port 规则库".into()),
+            crate::i18n::t("常用规则一键添加（Built-in Presets）"),
+            Some(crate::i18n::t("点击即加入上方列表并自动去重，基于 sing-box 官方 GeoSite / Port 规则库").into()),
             div()
                 .p_3()
                 .flex()
@@ -145,17 +145,17 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .gap_1p5()
                         .children(
                             [
-                                ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", "YouTube 视频与流媒体"),
-                                ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", "Google 搜索 / Gmail / Drive"),
+                                ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", crate::i18n::t("YouTube 视频与流媒体")),
+                                ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", crate::i18n::t("Google 搜索 / Gmail / Drive")),
                                 ("p-oai", "+ OpenAI", RuleKind::GeoSite, "openai", "Proxy", "OpenAI / ChatGPT"),
                                 ("p-ant", "+ Claude", RuleKind::GeoSite, "anthropic", "Proxy", "Claude / Anthropic"),
-                                ("p-gh", "+ GitHub", RuleKind::GeoSite, "github", "Proxy", "GitHub 代码与 Release"),
-                                ("p-tg", "+ Telegram", RuleKind::GeoSite, "telegram", "Proxy", "Telegram 即时通讯"),
-                                ("p-nf", "+ Netflix", RuleKind::GeoSite, "netflix", "Proxy", "Netflix 流媒体"),
+                                ("p-gh", "+ GitHub", RuleKind::GeoSite, "github", "Proxy", crate::i18n::t("GitHub 代码与 Release")),
+                                ("p-tg", "+ Telegram", RuleKind::GeoSite, "telegram", "Proxy", crate::i18n::t("Telegram 即时通讯")),
+                                ("p-nf", "+ Netflix", RuleKind::GeoSite, "netflix", "Proxy", crate::i18n::t("Netflix 流媒体")),
                                 ("p-x", "+ X/Twitter", RuleKind::GeoSite, "twitter", "Proxy", "X / Twitter"),
-                                ("p-apple", "+ Apple 直连", RuleKind::GeoSite, "apple", "DIRECT", "Apple 服务直连"),
-                                ("p-ads", "+ 广告拦截", RuleKind::GeoSite, "category-ads-all", "BLOCK", "广告与跟踪拦截"),
-                                ("p-ssh", "+ SSH :22", RuleKind::Port, "22", "DIRECT", "SSH 默认直连"),
+                                ("p-apple", crate::i18n::t("+ Apple 直连"), RuleKind::GeoSite, "apple", "DIRECT", crate::i18n::t("Apple 服务直连")),
+                                ("p-ads", crate::i18n::t("+ 广告拦截"), RuleKind::GeoSite, "category-ads-all", "BLOCK", crate::i18n::t("广告与跟踪拦截")),
+                                ("p-ssh", "+ SSH :22", RuleKind::Port, "22", "DIRECT", crate::i18n::t("SSH 默认直连")),
                             ]
                             .into_iter()
                             .map(|(id, label, kind, pat, out, note)| {
@@ -172,7 +172,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 )
                 .child(button_primary(
                     "btn-import-all-builtins",
-                    "一键补齐全部内置规则",
+                    crate::i18n::t("一键补齐全部内置规则"),
                     cx.listener(|this, _, _, cx| {
                         this.import_all_builtin_rules();
                         cx.notify();
@@ -194,9 +194,9 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .gap_1()
                         .children(
                             [
-                                ("rsf-all", "全部", RuleSourceFilter::All),
-                                ("rsf-cust", "自定义", RuleSourceFilter::Custom),
-                                ("rsf-sub", "订阅", RuleSourceFilter::Subscription),
+                                ("rsf-all", crate::i18n::t("全部"), RuleSourceFilter::All),
+                                ("rsf-cust", crate::i18n::t("自定义"), RuleSourceFilter::Custom),
+                                ("rsf-sub", crate::i18n::t("订阅"), RuleSourceFilter::Subscription),
                             ]
                             .into_iter()
                             .map(|(id, lbl, f)| {
@@ -224,7 +224,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 )
                 .child(button_subtle(
                     "btn-dedup-rules",
-                    "清理重复",
+                    crate::i18n::t("清理重复"),
                     cx.listener(|this, _, _, cx| {
                         this.deduplicate_route_rules();
                         cx.notify();
@@ -232,7 +232,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 ))
                 .child(button_primary(
                     "btn-open-add-rule-modal",
-                    "+ 新增规则",
+                    crate::i18n::t("+ 新增规则"),
                     cx.listener(|this, _, window, cx| {
                         this.open_modal(ActiveModal::EditRouteRule(None), window, cx);
                         cx.notify();
@@ -241,14 +241,14 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         )
         // Ordered rules list
         .child(inset_group(
-            format!("分流规则列表 ({})", filtered.len()),
-            Some("优先级：应用 > 模块 > 规则 > FINAL · 点击出口切换策略 · ↑/↓ 调整顺序".into()),
+            crate::i18n::t1("分流规则列表 ({0})", &(filtered.len())),
+            Some(crate::i18n::t("优先级：应用 > 模块 > 规则 > FINAL · 点击出口切换策略 · ↑/↓ 调整顺序").into()),
             if filtered.is_empty() {
                 div()
                     .p_4()
                     .text_xs()
                     .text_color(theme::text_tertiary())
-                    .child("暂无匹配规则。")
+                    .child(crate::i18n::t("暂无匹配规则。"))
                     .into_any_element()
             } else {
                 div()
@@ -322,7 +322,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     )
                                     .children((hits > 0).then(|| {
                                         pill_badge(
-                                            format!("{} 命中", hits),
+                                            crate::i18n::t1("{0} 命中", &(hits)),
                                             theme::sys_green(),
                                             theme::tint_green(),
                                         )
@@ -361,7 +361,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 this.pin_route_rule_top(&id_pin);
                                                 cx.notify();
                                             }))
-                                            .child("顶"),
+                                            .child(crate::i18n::t("顶")),
                                     )
                                     .child(
                                         div()
@@ -397,7 +397,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     )
                                     .child(button_subtle(
                                         SharedString::from(format!("rr-edit-{}", rr.id)),
-                                        "编辑",
+                                        crate::i18n::t("编辑"),
                                         cx.listener(move |this, _, window, cx| {
                                             this.open_modal(
                                                 ActiveModal::EditRouteRule(Some(id_edit.clone())),
@@ -417,7 +417,7 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     ))
                                     .child(button_danger_ghost(
                                         SharedString::from(format!("rr-del-{}", rr.id)),
-                                        "删除",
+                                        crate::i18n::t("删除"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.delete_route_rule(&id_del);
                                             cx.notify();

@@ -1186,8 +1186,205 @@ impl AccentColor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLocale {
+    #[default]
+    Auto,
+    ZhCn,
+    ZhTw,
+    EnUs,
+    JaJp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolvedLocale {
+    ZhCn,
+    ZhTw,
+    EnUs,
+    JaJp,
+}
+
+impl ResolvedLocale {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ResolvedLocale::ZhCn => 0,
+            ResolvedLocale::ZhTw => 1,
+            ResolvedLocale::EnUs => 2,
+            ResolvedLocale::JaJp => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ResolvedLocale::ZhTw,
+            2 => ResolvedLocale::EnUs,
+            3 => ResolvedLocale::JaJp,
+            _ => ResolvedLocale::ZhCn,
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            ResolvedLocale::ZhCn => "简",
+            ResolvedLocale::ZhTw => "繁",
+            ResolvedLocale::EnUs => "EN",
+            ResolvedLocale::JaJp => "日",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ResolvedLocale::ZhCn => "zh-CN",
+            ResolvedLocale::ZhTw => "zh-TW",
+            ResolvedLocale::EnUs => "en-US",
+            ResolvedLocale::JaJp => "ja-JP",
+        }
+    }
+}
+
+/// Parses a POSIX/BCP-47 locale string such as `zh_CN.UTF-8`, `zh-Hant-HK`, `en_US`, `ja_JP.UTF-8`.
+pub fn parse_locale_tag(raw: &str) -> Option<ResolvedLocale> {
+    let norm = raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .replace('_', "-")
+        .to_ascii_lowercase();
+    if norm.is_empty() || norm == "c" || norm == "posix" {
+        return None;
+    }
+    if norm.starts_with("zh") {
+        if norm.contains("hant")
+            || norm.contains("-tw")
+            || norm.contains("-hk")
+            || norm.contains("-mo")
+        {
+            Some(ResolvedLocale::ZhTw)
+        } else {
+            Some(ResolvedLocale::ZhCn)
+        }
+    } else if norm.starts_with("ja") {
+        Some(ResolvedLocale::JaJp)
+    } else if norm.starts_with("en") {
+        Some(ResolvedLocale::EnUs)
+    } else {
+        None
+    }
+}
+
+pub fn detect_system_locale() -> ResolvedLocale {
+    static DETECTED: std::sync::OnceLock<ResolvedLocale> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                if let Some(loc) = parse_locale_tag(&val) {
+                    return loc;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(loc) = parse_locale_tag(&s) {
+                        return loc;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            return match lang_id {
+                0x0404 | 0x0C04 | 0x1004 | 0x1404 => ResolvedLocale::ZhTw,
+                0x0804 => ResolvedLocale::ZhCn,
+                0x0411 => ResolvedLocale::JaJp,
+                _ => ResolvedLocale::EnUs,
+            };
+        }
+        #[allow(unreachable_code)]
+        ResolvedLocale::ZhCn
+    })
+}
+
+impl AppLocale {
+    pub fn all() -> [AppLocale; 5] {
+        [
+            AppLocale::Auto,
+            AppLocale::ZhCn,
+            AppLocale::ZhTw,
+            AppLocale::EnUs,
+            AppLocale::JaJp,
+        ]
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            AppLocale::Auto => "auto",
+            AppLocale::ZhCn => "zh-CN",
+            AppLocale::ZhTw => "zh-TW",
+            AppLocale::EnUs => "en-US",
+            AppLocale::JaJp => "ja-JP",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            AppLocale::Auto => "Auto",
+            AppLocale::ZhCn => "简",
+            AppLocale::ZhTw => "繁",
+            AppLocale::EnUs => "EN",
+            AppLocale::JaJp => "日",
+        }
+    }
+
+    pub fn native_label(&self) -> &'static str {
+        match self {
+            AppLocale::Auto => "跟随系统 (Auto)",
+            AppLocale::ZhCn => "简体中文",
+            AppLocale::ZhTw => "繁體中文",
+            AppLocale::EnUs => "English",
+            AppLocale::JaJp => "日本語",
+        }
+    }
+
+    pub fn resolve(&self) -> ResolvedLocale {
+        match self {
+            AppLocale::Auto => detect_system_locale(),
+            AppLocale::ZhCn => ResolvedLocale::ZhCn,
+            AppLocale::ZhTw => ResolvedLocale::ZhTw,
+            AppLocale::EnUs => ResolvedLocale::EnUs,
+            AppLocale::JaJp => ResolvedLocale::JaJp,
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self.resolve() {
+            ResolvedLocale::ZhCn => AppLocale::ZhTw,
+            ResolvedLocale::ZhTw => AppLocale::EnUs,
+            ResolvedLocale::EnUs => AppLocale::JaJp,
+            ResolvedLocale::JaJp => AppLocale::ZhCn,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiConfig {
+    #[serde(default)]
+    pub locale: AppLocale,
     #[serde(default)]
     pub theme_preset: ThemePreset,
     #[serde(default)]
@@ -1229,6 +1426,7 @@ fn default_card_glass_opacity() -> f32 {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            locale: AppLocale::Auto,
             theme_preset: ThemePreset::SurgeCarbon,
             accent_color: AccentColor::ThemeDefault,
             wallpaper_preset: default_wallpaper_preset(),
@@ -2577,5 +2775,28 @@ mod tests {
         assert_eq!(store_rec.profiles.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locale_serde_default_and_tag_parsing() {
+        // Legacy JSON without `locale` field must default cleanly to Auto.
+        let legacy = r#"{"theme_preset":"surge_carbon"}"#;
+        let ui: UiConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(ui.locale, AppLocale::Auto);
+
+        for loc in AppLocale::all() {
+            let json = serde_json::to_string(&loc).unwrap();
+            let back: AppLocale = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, loc);
+        }
+
+        assert_eq!(parse_locale_tag("zh_CN.UTF-8"), Some(ResolvedLocale::ZhCn));
+        assert_eq!(parse_locale_tag("zh-Hans-CN"), Some(ResolvedLocale::ZhCn));
+        assert_eq!(parse_locale_tag("zh_TW.UTF-8"), Some(ResolvedLocale::ZhTw));
+        assert_eq!(parse_locale_tag("zh-Hant-HK"), Some(ResolvedLocale::ZhTw));
+        assert_eq!(parse_locale_tag("en_US.UTF-8"), Some(ResolvedLocale::EnUs));
+        assert_eq!(parse_locale_tag("ja_JP.UTF-8"), Some(ResolvedLocale::JaJp));
+        assert_eq!(parse_locale_tag("C"), None);
+        assert_eq!(parse_locale_tag("POSIX"), None);
     }
 }

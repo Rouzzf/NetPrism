@@ -40,7 +40,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .gap_1()
                         .child(seg_tab(
                             "tk-radar",
-                            "端口与路由",
+                            crate::i18n::t("端口与路由"),
                             sub == ToolkitSubTab::Radar,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::Radar;
@@ -52,7 +52,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-dnstls",
-                            "DNS 与 TLS",
+                            crate::i18n::t("DNS 与 TLS"),
                             sub == ToolkitSubTab::DnsTls,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
@@ -61,7 +61,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-scan",
-                            "探测与路径",
+                            crate::i18n::t("探测与路径"),
                             sub == ToolkitSubTab::ScanPath,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
@@ -70,7 +70,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-sock",
-                            "Socket 与转发",
+                            crate::i18n::t("Socket 与转发"),
                             sub == ToolkitSubTab::SocketFwd,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
@@ -79,7 +79,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-dec",
-                            "编解码与 Diff",
+                            crate::i18n::t("编解码与 Diff"),
                             sub == ToolkitSubTab::DecoderDiff,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
@@ -88,7 +88,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-mtr",
-                            "MTR 与抖动",
+                            crate::i18n::t("MTR 与抖动"),
                             sub == ToolkitSubTab::MtrPing,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::MtrPing;
@@ -97,7 +97,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-bench",
-                            "瀑布与压测",
+                            crate::i18n::t("瀑布与压测"),
                             sub == ToolkitSubTab::HttpBench,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::HttpBench;
@@ -115,7 +115,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-localsrv",
-                            "Webhook 与文件服",
+                            crate::i18n::t("Webhook 与文件服"),
                             sub == ToolkitSubTab::LocalSrv,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::LocalSrv;
@@ -124,7 +124,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-cidrrdap",
-                            "CIDR 与 RDAP",
+                            crate::i18n::t("CIDR 与 RDAP"),
                             sub == ToolkitSubTab::CidrRdap,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::CidrRdap;
@@ -133,7 +133,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(seg_tab(
                             "tk-lanwol",
-                            "局域网与唤醒",
+                            crate::i18n::t("局域网与唤醒"),
                             sub == ToolkitSubTab::LanWol,
                             cx.listener(|this, _, _, cx| {
                                 this.toolkit_sub_tab = ToolkitSubTab::LanWol;
@@ -144,8 +144,7 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                 .child(
                     div()
                         .flex_shrink_0()
-                        .child(pill_badge(
-                            "极客网络瑞士军刀 · 11 大原生工具",
+                        .child(pill_badge(crate::i18n::t("极客网络瑞士军刀 · 11 大原生工具"),
                             theme::sys_blue(),
                             theme::tint_blue(),
                         )),
@@ -181,8 +180,8 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         .gap_4()
         // Conflict & Health Shield
         .child(inset_group(
-            "TUN / VPN 冲突自检护盾",
-            Some("一键排查活跃 utun 网卡冲突、端口占用、Helper 与 CA 信任状态".into()),
+            crate::i18n::t("TUN / VPN 冲突自检护盾"),
+            Some(crate::i18n::t("一键排查活跃 utun 网卡冲突、端口占用、Helper 与 CA 信任状态").into()),
             div()
                 .flex()
                 .flex_col()
@@ -199,9 +198,9 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 .text_xs()
                                 .text_color(theme::text_secondary())
                                 .child(if checks.is_empty() {
-                                    "点击右侧按钮立即执行本机网络环境体检"
+                                    crate::i18n::t("点击右侧按钮立即执行本机网络环境体检")
                                 } else {
-                                    "已扫描虚拟网卡、核心端口、Helper 与证书状态"
+                                    crate::i18n::t("已扫描虚拟网卡、核心端口、Helper 与证书状态")
                                 }),
                         )
                         .child(
@@ -211,7 +210,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 .gap_2()
                                 .child(button_subtle(
                                     "btn-copy-term-env-radar",
-                                    "复制终端代理变量",
+                                    crate::i18n::t("复制终端代理变量"),
                                     cx.listener(|this, _, _, cx| {
                                         this.copy_terminal_proxy_env(cx);
                                         cx.notify();
@@ -219,7 +218,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 ))
                                 .child(button_primary(
                                     "btn-refresh-radar",
-                                    if app.radar_loading { "扫描中..." } else { "刷新雷达" },
+                                    if app.radar_loading { crate::i18n::t("扫描中...") } else { crate::i18n::t("刷新雷达") },
                                     cx.listener(|this, _, _, cx| {
                                         this.refresh_network_radar();
                                         cx.notify();
@@ -242,14 +241,14 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         ))
         // Listening Ports Table
         .child(inset_group(
-            format!("本机监听端口与进程 (lsof / ss) · {}", ports.len()),
-            Some("一眼看清每个监听端口的归属进程与 PID，支持一键终止冲突进程".into()),
+            crate::i18n::t1("本机监听端口与进程 (lsof / ss) · {0}", &(ports.len())),
+            Some(crate::i18n::t("一眼看清每个监听端口的归属进程与 PID，支持一键终止冲突进程").into()),
             if ports.is_empty() {
                 div()
                     .p_4()
                     .text_xs()
                     .text_color(theme::text_tertiary())
-                    .child("暂无扫描结果，请点击上方「刷新雷达」。")
+                    .child(crate::i18n::t("暂无扫描结果，请点击上方「刷新雷达」。"))
                     .into_any_element()
             } else {
                 div()
@@ -309,7 +308,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                             )
                             .child(button_danger_ghost(
                                 SharedString::from(format!("kill-pid-{}-{}", lp.pid, lp.port)),
-                                "结束进程",
+                                crate::i18n::t("结束进程"),
                                 cx.listener(move |this, _, _, cx| {
                                     this.kill_listening_pid(pid);
                                     cx.notify();
@@ -321,8 +320,8 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
         ))
         // Interfaces + Routing Table
         .child(inset_group(
-            format!("网络接口与内核路由表 ({})", ifaces.len()),
-            Some("查看物理网卡、utun 虚拟网卡 IP 及 IPv4 默认路由".into()),
+            crate::i18n::t1("网络接口与内核路由表 ({0})", &(ifaces.len())),
+            Some(crate::i18n::t("查看物理网卡、utun 虚拟网卡 IP 及 IPv4 默认路由").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -351,7 +350,7 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("点击「刷新雷达」读取内核路由表。")
+                        .child(crate::i18n::t("点击「刷新雷达」读取内核路由表。"))
                         .into_any_element()
                 } else {
                     div()
@@ -384,8 +383,8 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         .flex_col()
         .gap_4()
         .child(inset_group(
-            "多源并行 DNS 实验室 (dig / 防污染对比)",
-            Some("同时对比 OS 解析器、本地 DNS、Cloudflare (1.1.1.1) 与 Google (8.8.8.8)".into()),
+            crate::i18n::t("多源并行 DNS 实验室 (dig / 防污染对比)"),
+            Some(crate::i18n::t("同时对比 OS 解析器、本地 DNS、Cloudflare (1.1.1.1) 与 Google (8.8.8.8)").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -400,7 +399,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .child(div().flex_1().child(app.dns_lab_domain_input.clone()))
                         .child(button_primary(
                             "btn-run-dns-lab",
-                            if app.dns_lab_running { "查询中..." } else { "并行对比查询" },
+                            if app.dns_lab_running { crate::i18n::t("查询中...") } else { crate::i18n::t("并行对比查询") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_dns_lab_now(cx);
                                 cx.notify();
@@ -429,7 +428,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     None => div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("输入域名并选择记录类型后点击「并行对比查询」。")
+                        .child(crate::i18n::t("输入域名并选择记录类型后点击「并行对比查询」。"))
                         .into_any_element(),
                     Some(rep) => div()
                         .flex()
@@ -495,7 +494,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                         .child(if let Some(err) = &r.error {
                                             err.clone()
                                         } else if r.answers.is_empty() {
-                                            "(无记录)".into()
+                                            crate::i18n::t("(无记录)").into()
                                         } else {
                                             r.answers.join("\n")
                                         }),
@@ -506,8 +505,8 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         ))
         // TLS / SSL Deep Inspector
         .child(inset_group(
-            "TLS / SSL 证书与握手深度体检 (testssl)",
-            Some("实时提取 TLS 版本、密码套件、ALPN、证书链、SAN 域名与有效期".into()),
+            crate::i18n::t("TLS / SSL 证书与握手深度体检 (testssl)"),
+            Some(crate::i18n::t("实时提取 TLS 版本、密码套件、ALPN、证书链、SAN 域名与有效期").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -522,7 +521,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .child(div().flex_1().child(app.tls_host_input.clone()))
                         .child(button_primary(
                             "btn-run-tls-inspect",
-                            if app.tls_running { "检测中..." } else { "检查 TLS" },
+                            if app.tls_running { crate::i18n::t("检测中...") } else { crate::i18n::t("检查 TLS") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_tls_inspect_now(cx);
                                 cx.notify();
@@ -533,7 +532,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     None => div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("输入如 github.com:443 后点击「检查 TLS」。")
+                        .child(crate::i18n::t("输入如 github.com:443 后点击「检查 TLS」。"))
                         .into_any_element(),
                     Some(Err(e)) => div()
                         .p_3()
@@ -541,7 +540,7 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .bg(theme::tint_red())
                         .text_xs()
                         .text_color(theme::sys_red())
-                        .child(format!("TLS 检测失败: {}", e))
+                        .child(crate::i18n::t1("TLS 检测失败: {0}", &(e)))
                         .into_any_element(),
                     Some(Ok(info)) => div()
                         .p_3()
@@ -569,24 +568,24 @@ fn render_dns_tls_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     theme::tint_blue(),
                                 ))
                                 .child(pill_badge(
-                                    format!("握手 {} ms", info.handshake_ms),
+                                    crate::i18n::t1("握手 {0} ms", &(info.handshake_ms)),
                                     theme::text_secondary(),
                                     theme::bg_pill(),
                                 ))
                                 .child(pill_badge(
-                                    if info.is_trusted { "系统受信任" } else { "未受信任" },
+                                    if info.is_trusted { crate::i18n::t("系统受信任") } else { crate::i18n::t("未受信任") },
                                     if info.is_trusted { theme::sys_green() } else { theme::sys_amber() },
                                     if info.is_trusted { theme::tint_green() } else { theme::tint_amber() },
                                 )),
                         )
-                        .child(kv_info("密码套件", &info.cipher_suite))
+                        .child(kv_info(crate::i18n::t("密码套件"), &info.cipher_suite))
                         .child(kv_info("Subject CN", &info.subject_cn))
-                        .child(kv_info("签发机构", &info.issuer))
-                        .child(kv_info("证书链长度", &format!("{} 张", info.chain_len)))
-                        .child(kv_info("生效时间", &info.not_before))
-                        .child(kv_info("过期时间", &info.not_after))
+                        .child(kv_info(crate::i18n::t("签发机构"), &info.issuer))
+                        .child(kv_info(crate::i18n::t("证书链长度"), &crate::i18n::t1("{0} 张", &(info.chain_len))))
+                        .child(kv_info(crate::i18n::t("生效时间"), &info.not_before))
+                        .child(kv_info(crate::i18n::t("过期时间"), &info.not_after))
                         .child(kv_info(
-                            "SAN 域名",
+                            crate::i18n::t("SAN 域名"),
                             &if info.san_dns.is_empty() {
                                 "-".into()
                             } else {
@@ -614,8 +613,8 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
         .flex_col()
         .gap_4()
         .child(inset_group(
-            "并发端口与服务指纹探测 (Nmap-Style Audit)",
-            Some("仅用于本机或您授权测试的服务自查，自动读取 SSH/HTTP/DB 服务 Banner".into()),
+            crate::i18n::t("并发端口与服务指纹探测 (Nmap-Style Audit)"),
+            Some(crate::i18n::t("仅用于本机或您授权测试的服务自查，自动读取 SSH/HTTP/DB 服务 Banner").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -630,7 +629,7 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         .child(div().flex_1().child(app.scan_ports_input.clone()))
                         .child(button_primary(
                             "btn-run-scan",
-                            if app.scan_running { "探测中..." } else { "开始探测" },
+                            if app.scan_running { crate::i18n::t("探测中...") } else { crate::i18n::t("开始探测") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_port_scan_now(cx);
                                 cx.notify();
@@ -643,15 +642,15 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         .flex_row()
                         .flex_wrap()
                         .gap_1p5()
-                        .child(preset_ports_btn("pp-dev", "开发常用", "22,80,443,3000,5000,7890,8000,8080,8443,9090,18888", cx))
-                        .child(preset_ports_btn("pp-db", "数据库与缓存", "1433,3306,5432,6379,9200,27017", cx))
-                        .child(preset_ports_btn("pp-ops", "远程运维", "21,22,23,25,53,445,3389,5900,6443", cx)),
+                        .child(preset_ports_btn("pp-dev", crate::i18n::t("开发常用"), "22,80,443,3000,5000,7890,8000,8080,8443,9090,18888", cx))
+                        .child(preset_ports_btn("pp-db", crate::i18n::t("数据库与缓存"), "1433,3306,5432,6379,9200,27017", cx))
+                        .child(preset_ports_btn("pp-ops", crate::i18n::t("远程运维"), "21,22,23,25,53,445,3389,5900,6443", cx)),
                 )
                 .child(if app.scan_results.is_empty() {
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("暂无开放端口结果。")
+                        .child(crate::i18n::t("暂无开放端口结果。"))
                         .into_any_element()
                 } else {
                     div()
@@ -697,7 +696,7 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                                                 .text_xs()
                                                 .text_color(theme::text_secondary())
                                                 .child(if r.banner.is_empty() {
-                                                    "(无 Banner 回显)".into()
+                                                    crate::i18n::t("(无 Banner 回显)").into()
                                                 } else {
                                                     r.banner.clone()
                                                 }),
@@ -713,8 +712,8 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                 }),
         ))
         .child(inset_group(
-            "逐跳路由追踪 (Traceroute)",
-            Some("查看数据包经过的每一跳路由器与延迟".into()),
+            crate::i18n::t("逐跳路由追踪 (Traceroute)"),
+            Some(crate::i18n::t("查看数据包经过的每一跳路由器与延迟").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -728,7 +727,7 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         .child(div().flex_1().child(app.trace_host_input.clone()))
                         .child(button_primary(
                             "btn-run-trace",
-                            if app.trace_running { "追踪中..." } else { "开始追踪" },
+                            if app.trace_running { crate::i18n::t("追踪中...") } else { crate::i18n::t("开始追踪") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_traceroute_now(cx);
                                 cx.notify();
@@ -746,7 +745,7 @@ fn render_scan_path_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> im
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(if app.trace_output.is_empty() {
-                            "输入目标 IP 或域名后点击「开始追踪」。".into()
+                            crate::i18n::t("输入目标 IP 或域名后点击「开始追踪」。").into()
                         } else {
                             app.trace_output.clone()
                         }),
@@ -767,8 +766,8 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
         .flex_col()
         .gap_4()
         .child(inset_group(
-            "Raw Socket 调试终端 (Netcat / Socat)",
-            Some("向任意 TCP / UDP / TLS 端口发送 Text 或 Hex 原始报文并查看回包".into()),
+            crate::i18n::t("Raw Socket 调试终端 (Netcat / Socat)"),
+            Some(crate::i18n::t("向任意 TCP / UDP / TLS 端口发送 Text 或 Hex 原始报文并查看回包").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -796,7 +795,7 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         .child(div().w(px(90.0)).child(app.sock_port_input.clone()))
                         .child(button_subtle(
                             "btn-sock-hex-toggle",
-                            if app.sock_hex_mode { "Hex 模式" } else { "Text 模式" },
+                            if app.sock_hex_mode { crate::i18n::t("Hex 模式") } else { crate::i18n::t("Text 模式") },
                             cx.listener(|this, _, _, cx| {
                                 this.sock_hex_mode = !this.sock_hex_mode;
                                 cx.notify();
@@ -804,7 +803,7 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         ))
                         .child(button_primary(
                             "btn-sock-send",
-                            if app.sock_running { "通信中..." } else { "发送" },
+                            if app.sock_running { crate::i18n::t("通信中...") } else { crate::i18n::t("发送") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_raw_socket_now(cx);
                                 cx.notify();
@@ -826,15 +825,15 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         .text_xs()
                         .text_color(theme::text_primary())
                         .child(if app.sock_output.is_empty() {
-                            "回包内容 (Text + Hex) 将在此显示。".into()
+                            crate::i18n::t("回包内容 (Text + Hex) 将在此显示。").into()
                         } else {
                             app.sock_output.clone()
                         }),
                 ),
         ))
         .child(inset_group(
-            format!("本地 TCP 端口转发器 (免 ssh -L) · {}", forwards.len()),
-            Some("将本地端口映射到远端地址，可选择经 NetPrism 当前代理端口转发".into()),
+            crate::i18n::t1("本地 TCP 端口转发器 (免 ssh -L) · {0}", &(forwards.len())),
+            Some(crate::i18n::t("将本地端口映射到远端地址，可选择经 NetPrism 当前代理端口转发").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -858,7 +857,7 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("经代理"),
+                                        .child(crate::i18n::t("经代理")),
                                 )
                                 .child(toggle_switch(
                                     "sw-fwd-proxy",
@@ -871,7 +870,7 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                         )
                         .child(button_primary(
                             "btn-fwd-add",
-                            "启动转发",
+                            crate::i18n::t("启动转发"),
                             cx.listener(|this, _, _, cx| {
                                 this.add_port_forward(cx);
                                 cx.notify();
@@ -909,19 +908,19 @@ fn render_socket_fwd_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> i
                                         )),
                                 )
                                 .child(pill_badge(
-                                    if f.via_proxy { "经代理" } else { "直连" },
+                                    if f.via_proxy { crate::i18n::t("经代理") } else { crate::i18n::t("直连") },
                                     if f.via_proxy { theme::sys_blue() } else { theme::sys_green() },
                                     if f.via_proxy { theme::tint_blue() } else { theme::tint_green() },
                                 ))
                                 .child(pill_badge(
-                                    format!("{} 连接 · {}", f.active_conns, format_bytes(f.total_bytes)),
+                                    crate::i18n::t2("{0} 连接 · {1}", &(f.active_conns), &(format_bytes(f.total_bytes))),
                                     theme::text_secondary(),
                                     theme::bg_pill(),
                                 )),
                         )
                         .child(button_danger_ghost(
                             SharedString::from(format!("stop-{}", f.id)),
-                            "停止",
+                            crate::i18n::t("停止"),
                             cx.listener(move |this, _, _, cx| {
                                 this.stop_port_forward(&fid);
                                 cx.notify();
@@ -943,8 +942,8 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
         .flex_col()
         .gap_4()
         .child(inset_group(
-            "极客编解码与哈希 (Decoder)",
-            Some("纯本地毫秒级转换：Base64 / URL / Hex / JWT / JSON / SHA-256 / MD5".into()),
+            crate::i18n::t("极客编解码与哈希 (Decoder)"),
+            Some(crate::i18n::t("纯本地毫秒级转换：Base64 / URL / Hex / JWT / JSON / SHA-256 / MD5").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -959,14 +958,14 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                         .gap_1p5()
                         .children(
                             [
-                                ("b64_decode", "Base64 解码"),
-                                ("b64_encode", "Base64 编码"),
-                                ("url_decode", "URL 解码"),
-                                ("url_encode", "URL 编码"),
-                                ("jwt_decode", "JWT 解析"),
-                                ("hex_decode", "Hex 解码"),
-                                ("hex_encode", "Hex 编码"),
-                                ("json_pretty", "JSON 美化"),
+                                ("b64_decode", crate::i18n::t("Base64 解码")),
+                                ("b64_encode", crate::i18n::t("Base64 编码")),
+                                ("url_decode", crate::i18n::t("URL 解码")),
+                                ("url_encode", crate::i18n::t("URL 编码")),
+                                ("jwt_decode", crate::i18n::t("JWT 解析")),
+                                ("hex_decode", crate::i18n::t("Hex 解码")),
+                                ("hex_encode", crate::i18n::t("Hex 编码")),
+                                ("json_pretty", crate::i18n::t("JSON 美化")),
                                 ("sha256", "SHA-256"),
                                 ("md5", "MD5"),
                             ]
@@ -1004,18 +1003,18 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                                 .text_xs()
                                 .text_color(theme::text_primary())
                                 .child(if app.decoder_output.is_empty() {
-                                    "转换结果将在此显示。".into()
+                                    crate::i18n::t("转换结果将在此显示。").into()
                                 } else {
                                     app.decoder_output.clone()
                                 }),
                         )
                         .child(button_subtle(
                             "btn-dec-copy",
-                            "复制",
+                            crate::i18n::t("复制"),
                             cx.listener(|this, _, _, cx| {
                                 let out = this.decoder_output.clone();
                                 if !out.is_empty() {
-                                    this.copy_text(out, "转换结果", cx);
+                                    this.copy_text(out, crate::i18n::t("转换结果"), cx);
                                 }
                                 cx.notify();
                             }),
@@ -1023,8 +1022,8 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                 ),
         ))
         .child(inset_group(
-            "文本逐行 Diff 对比器 (Comparer)",
-            Some("高亮展示两段响应体或配置之间的新增 / 删除行".into()),
+            crate::i18n::t("文本逐行 Diff 对比器 (Comparer)"),
+            Some(crate::i18n::t("高亮展示两段响应体或配置之间的新增 / 删除行").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -1039,7 +1038,7 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                         .child(div().flex_1().child(app.diff_right_input.clone()))
                         .child(button_primary(
                             "btn-run-diff",
-                            "对比差异",
+                            crate::i18n::t("对比差异"),
                             cx.listener(|this, _, _, cx| {
                                 this.run_line_diff(cx);
                                 cx.notify();
@@ -1050,7 +1049,7 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("输入左右文本并点击「对比差异」。")
+                        .child(crate::i18n::t("输入左右文本并点击「对比差异」。"))
                         .into_any_element()
                 } else {
                     div()

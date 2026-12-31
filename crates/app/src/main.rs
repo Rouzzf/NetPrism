@@ -1,6 +1,7 @@
 mod charts;
 mod clash_api;
 mod components;
+mod i18n;
 mod icons;
 mod menubar;
 mod popover;
@@ -75,17 +76,17 @@ impl Render for NetPrismApp {
         let active_conns = self.active_connections.len();
         let profile_name = self.profile_store.active_name().to_string();
         let page_title = match active {
-            ActiveTab::Overview => "概览",
-            ActiveTab::Activity => "活动连接",
-            ActiveTab::Nodes => "策略与节点",
-            ActiveTab::Apps => "应用与游戏",
-            ActiveTab::Rules => "规则与测试",
-            ActiveTab::Modules => "模块",
-            ActiveTab::Capture => "全流量抓包",
-            ActiveTab::Toolkit => "网络工具箱",
-            ActiveTab::Logs => "运行日志",
-            ActiveTab::DnsSettings => "DNS 与系统",
-            ActiveTab::Appearance => "个性外观与菜单",
+            ActiveTab::Overview => i18n::t("概览"),
+            ActiveTab::Activity => i18n::t("活动连接"),
+            ActiveTab::Nodes => i18n::t("策略与节点"),
+            ActiveTab::Apps => i18n::t("应用与游戏"),
+            ActiveTab::Rules => i18n::t("规则与测试"),
+            ActiveTab::Modules => i18n::t("模块"),
+            ActiveTab::Capture => i18n::t("全流量抓包"),
+            ActiveTab::Toolkit => i18n::t("网络工具箱"),
+            ActiveTab::Logs => i18n::t("运行日志"),
+            ActiveTab::DnsSettings => i18n::t("DNS 与系统"),
+            ActiveTab::Appearance => i18n::t("个性外观与菜单"),
         };
         let collapsed = self.config.ui.sidebar_collapsed;
         let wp_path = self.active_wallpaper_path();
@@ -122,7 +123,7 @@ impl Render for NetPrismApp {
                 ActiveTab::Modules => (Some(format!("{}", mods_count)), false),
                 ActiveTab::Capture => (
                     Some(if bp_count > 0 {
-                        format!("{} 断点", bp_count)
+                        crate::i18n::t1("{0} 断点", &(bp_count))
                     } else {
                         format!("{}", capture_count)
                     }),
@@ -524,7 +525,7 @@ impl Render for NetPrismApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_primary())
-                                                    .child(if proxy_on { "代理运行中" } else { "已停止" }),
+                                                    .child(if proxy_on { crate::i18n::t("代理运行中") } else { crate::i18n::t("已停止") }),
                                             ),
                                     )
                                     .child(
@@ -607,7 +608,7 @@ impl Render for NetPrismApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
-                                            .child(self.status_banner.clone()),
+                                            .child(i18n::tr(&self.status_banner)),
                                     ),
                             )
                             // Right: Only 3 sleek Apple controls (⌘K Search, Mode Pill, Theme)
@@ -648,7 +649,7 @@ impl Render for NetPrismApp {
                                                         div()
                                                             .text_xs()
                                                             .text_color(theme::text_tertiary())
-                                                            .child("搜索或命令..."),
+                                                            .child(i18n::t("搜索或命令...")),
                                                     ),
                                             )
                                             .child(
@@ -682,7 +683,29 @@ impl Render for NetPrismApp {
                                                 this.set_mode(mode.next());
                                                 cx.notify();
                                             }))
-                                            .child(mode.label()),
+                                            .child(i18n::proxy_mode_label(mode)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("topbar-locale-cycle")
+                                            .h(px(28.0))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(theme::bg_group())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_locale(cx);
+                                            }))
+                                            .child(i18n::current_locale().short_badge()),
                                     )
                                     .child(
                                         div()
@@ -709,7 +732,7 @@ impl Render for NetPrismApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::text_primary())
-                                                    .child(self.config.ui.theme_preset.label()),
+                                                    .child(i18n::theme_preset_label(self.config.ui.theme_preset)),
                                             ),
                                     )
                                     .child(
@@ -811,7 +834,7 @@ impl Render for NetPrismApp {
                                         format_rate(self.up_speed_bps),
                                         format_rate(self.down_speed_bps)
                                     ))
-                                    .child(format!("连接 {}", active_conns))
+                                    .child(crate::i18n::t1("连接 {0}", &(active_conns)))
                                     .child(format!("MITM :{}", self.config.mitm.listen_port))
                                     .child(format!("Mixed :{}", self.config.mixed_port)),
                             )
@@ -896,38 +919,43 @@ struct CmdPaletteItem {
 
 fn build_command_palette_items(app: &NetPrismApp, q: &str) -> Vec<CmdPaletteItem> {
     let mut items = vec![
-        CmdPaletteItem { key: "act-proxy".into(), title: "切换代理总开关 (TUN / 系统代理)".into(), desc: "启动或停止 sing-box 核心  ⌘P".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-proxy") },
-        CmdPaletteItem { key: "act-tun".into(), title: "切换增强模式 (TUN 虚拟网卡)".into(), desc: "全应用零死锁接管".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-tun") },
-        CmdPaletteItem { key: "act-mitm".into(), title: "切换全协议 MITM 抓包引擎".into(), desc: "HTTP/HTTPS/WS/SOCKS5/DNS  ⌘M".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-mitm") },
-        CmdPaletteItem { key: "act-lat".into(), title: "一键节点测速 (URL-Test / TCP)".into(), desc: "并发测试全部节点延迟  ⌘T".into(), group: "快捷操作", action: PaletteAction::Builtin("run-latency") },
-        CmdPaletteItem { key: "act-exitip".into(), title: "检测直连与代理出口 IP".into(), desc: "验证当前分流与节点出口".into(), group: "快捷操作", action: PaletteAction::Builtin("check-exit-ip") },
-        CmdPaletteItem { key: "act-sub".into(), title: "刷新全部订阅源".into(), desc: "队列更新并保留用户自定义规则".into(), group: "快捷操作", action: PaletteAction::Builtin("refresh-subs") },
-        CmdPaletteItem { key: "act-env".into(), title: "复制终端代理环境变量 (HTTP_PROXY / ALL_PROXY)".into(), desc: "含完整内网 NO_PROXY 白名单".into(), group: "快捷操作", action: PaletteAction::Builtin("copy-env") },
-        CmdPaletteItem { key: "act-theme".into(), title: "切换下一套视觉主题".into(), desc: "碳灰 / 白瓷 / 漫画波普 / 樱花 / 赛博".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-theme") },
-        CmdPaletteItem { key: "act-rail".into(), title: "折叠 / 展开侧边栏 (Icon Rail)".into(), desc: "快捷键  ⌘\\".into(), group: "快捷操作", action: PaletteAction::Builtin("toggle-sidebar") },
-        CmdPaletteItem { key: "go-radar".into(), title: "端口与路由雷达 (lsof / 冲突自检)".into(), desc: "查看监听端口、一键 Kill 占用进程".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-radar") },
-        CmdPaletteItem { key: "go-dns-lab".into(), title: "多源并行 DNS 实验室 (dig 防污染)".into(), desc: "对比 OS / 本地 / 1.1.1.1 / 8.8.8.8".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-dns-lab") },
-        CmdPaletteItem { key: "go-scan".into(), title: "并发端口与服务 Banner 探测 (Nmap)".into(), desc: "读取 SSH/HTTP/DB 服务指纹".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-scan") },
-        CmdPaletteItem { key: "go-sock".into(), title: "Raw Socket 终端 & 端口转发 (nc / ssh -L)".into(), desc: "TCP/UDP/TLS 原始包收发".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-sock") },
-        CmdPaletteItem { key: "go-dec".into(), title: "极客编解码与 Diff 对比器 (Decoder)".into(), desc: "Base64 / URL / JWT / SHA-256 / MD5".into(), group: "瑞士军刀", action: PaletteAction::Builtin("go-dec") },
-        CmdPaletteItem { key: "go-ws".into(), title: "Wireshark 实时虚拟网卡抓包".into(), desc: "分层协议剖析 + .pcap 导出".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-wireshark") },
-        CmdPaletteItem { key: "go-rep".into(), title: "Repeater HTTP 请求重放编辑器".into(), desc: "修改重发并高亮对比 Diff".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-repeater") },
-        CmdPaletteItem { key: "go-chaos".into(), title: "弱网与混沌模拟 (延迟 / 限速 / 丢包)".into(), desc: "前端/App 弱网联调测试".into(), group: "抓包逆向", action: PaletteAction::Builtin("go-chaos") },
-        CmdPaletteItem { key: "go-analytics".into(), title: "流量排行与历史连接统计".into(), desc: "Top 应用 / Top 域名 / Top 节点".into(), group: "监控分析", action: PaletteAction::Builtin("go-analytics") },
-        CmdPaletteItem { key: "go-dns-sys".into(), title: "零坑 TUN 与防死锁保护设置 (Termius/SSH)".into(), desc: "免 Sniff 端口、路由排除、MTU".into(), group: "系统设置", action: PaletteAction::Builtin("go-dns-sys") },
-        CmdPaletteItem { key: "go-appearance".into(), title: "个性外观、强调色与壁纸定制".into(), desc: "5 套主题 + 7 种强调色 + 背景壁纸".into(), group: "个性定制", action: PaletteAction::Builtin("go-appearance") },
+        CmdPaletteItem { key: "act-proxy".into(), title: crate::i18n::t("切换代理总开关 (TUN / 系统代理)").into(), desc: crate::i18n::t("启动或停止 sing-box 核心  ⌘P").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("toggle-proxy") },
+        CmdPaletteItem { key: "act-tun".into(), title: crate::i18n::t("切换增强模式 (TUN 虚拟网卡)").into(), desc: crate::i18n::t("全应用零死锁接管").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("toggle-tun") },
+        CmdPaletteItem { key: "act-mitm".into(), title: crate::i18n::t("切换全协议 MITM 抓包引擎").into(), desc: "HTTP/HTTPS/WS/SOCKS5/DNS  ⌘M".into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("toggle-mitm") },
+        CmdPaletteItem { key: "act-lat".into(), title: crate::i18n::t("一键节点测速 (URL-Test / TCP)").into(), desc: crate::i18n::t("并发测试全部节点延迟  ⌘T").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("run-latency") },
+        CmdPaletteItem { key: "act-exitip".into(), title: crate::i18n::t("检测直连与代理出口 IP").into(), desc: crate::i18n::t("验证当前分流与节点出口").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("check-exit-ip") },
+        CmdPaletteItem { key: "act-sub".into(), title: crate::i18n::t("刷新全部订阅源").into(), desc: crate::i18n::t("队列更新并保留用户自定义规则").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("refresh-subs") },
+        CmdPaletteItem { key: "act-env".into(), title: crate::i18n::t("复制终端代理环境变量 (HTTP_PROXY / ALL_PROXY)").into(), desc: crate::i18n::t("含完整内网 NO_PROXY 白名单").into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("copy-env") },
+        CmdPaletteItem { key: "act-theme".into(), title: i18n::t("切换下一套视觉主题").into(), desc: i18n::t("碳灰 / 白瓷 / 漫画波普 / 樱花 / 赛博").into(), group: i18n::t("快捷操作"), action: PaletteAction::Builtin("toggle-theme") },
+        CmdPaletteItem { key: "lang-auto".into(), title: "Language: Auto (Follow System)".into(), desc: i18n::t("跟随系统 (Auto)").into(), group: "Language", action: PaletteAction::Builtin("lang-auto") },
+        CmdPaletteItem { key: "lang-zh-cn".into(), title: "Language: 简体中文 (zh-CN)".into(), desc: "Simplified Chinese".into(), group: "Language", action: PaletteAction::Builtin("lang-zh-cn") },
+        CmdPaletteItem { key: "lang-zh-tw".into(), title: "Language: 繁體中文 (zh-TW)".into(), desc: "Traditional Chinese".into(), group: "Language", action: PaletteAction::Builtin("lang-zh-tw") },
+        CmdPaletteItem { key: "lang-en-us".into(), title: "Language: English (en-US)".into(), desc: "English".into(), group: "Language", action: PaletteAction::Builtin("lang-en-us") },
+        CmdPaletteItem { key: "lang-ja-jp".into(), title: "Language: 日本語 (ja-JP)".into(), desc: "Japanese".into(), group: "Language", action: PaletteAction::Builtin("lang-ja-jp") },
+        CmdPaletteItem { key: "act-rail".into(), title: crate::i18n::t("折叠 / 展开侧边栏 (Icon Rail)").into(), desc: "快捷键  ⌘\\".into(), group: crate::i18n::t("快捷操作"), action: PaletteAction::Builtin("toggle-sidebar") },
+        CmdPaletteItem { key: "go-radar".into(), title: crate::i18n::t("端口与路由雷达 (lsof / 冲突自检)").into(), desc: crate::i18n::t("查看监听端口、一键 Kill 占用进程").into(), group: crate::i18n::t("瑞士军刀"), action: PaletteAction::Builtin("go-radar") },
+        CmdPaletteItem { key: "go-dns-lab".into(), title: crate::i18n::t("多源并行 DNS 实验室 (dig 防污染)").into(), desc: crate::i18n::t("对比 OS / 本地 / 1.1.1.1 / 8.8.8.8").into(), group: crate::i18n::t("瑞士军刀"), action: PaletteAction::Builtin("go-dns-lab") },
+        CmdPaletteItem { key: "go-scan".into(), title: crate::i18n::t("并发端口与服务 Banner 探测 (Nmap)").into(), desc: crate::i18n::t("读取 SSH/HTTP/DB 服务指纹").into(), group: crate::i18n::t("瑞士军刀"), action: PaletteAction::Builtin("go-scan") },
+        CmdPaletteItem { key: "go-sock".into(), title: crate::i18n::t("Raw Socket 终端 & 端口转发 (nc / ssh -L)").into(), desc: crate::i18n::t("TCP/UDP/TLS 原始包收发").into(), group: crate::i18n::t("瑞士军刀"), action: PaletteAction::Builtin("go-sock") },
+        CmdPaletteItem { key: "go-dec".into(), title: crate::i18n::t("极客编解码与 Diff 对比器 (Decoder)").into(), desc: "Base64 / URL / JWT / SHA-256 / MD5".into(), group: crate::i18n::t("瑞士军刀"), action: PaletteAction::Builtin("go-dec") },
+        CmdPaletteItem { key: "go-ws".into(), title: crate::i18n::t("Wireshark 实时虚拟网卡抓包").into(), desc: crate::i18n::t("分层协议剖析 + .pcap 导出").into(), group: crate::i18n::t("抓包逆向"), action: PaletteAction::Builtin("go-wireshark") },
+        CmdPaletteItem { key: "go-rep".into(), title: crate::i18n::t("Repeater HTTP 请求重放编辑器").into(), desc: crate::i18n::t("修改重发并高亮对比 Diff").into(), group: crate::i18n::t("抓包逆向"), action: PaletteAction::Builtin("go-repeater") },
+        CmdPaletteItem { key: "go-chaos".into(), title: crate::i18n::t("弱网与混沌模拟 (延迟 / 限速 / 丢包)").into(), desc: crate::i18n::t("前端/App 弱网联调测试").into(), group: crate::i18n::t("抓包逆向"), action: PaletteAction::Builtin("go-chaos") },
+        CmdPaletteItem { key: "go-analytics".into(), title: crate::i18n::t("流量排行与历史连接统计").into(), desc: crate::i18n::t("Top 应用 / Top 域名 / Top 节点").into(), group: crate::i18n::t("监控分析"), action: PaletteAction::Builtin("go-analytics") },
+        CmdPaletteItem { key: "go-dns-sys".into(), title: crate::i18n::t("零坑 TUN 与防死锁保护设置 (Termius/SSH)").into(), desc: crate::i18n::t("免 Sniff 端口、路由排除、MTU").into(), group: crate::i18n::t("系统设置"), action: PaletteAction::Builtin("go-dns-sys") },
+        CmdPaletteItem { key: "go-appearance".into(), title: crate::i18n::t("个性外观、强调色与壁纸定制").into(), desc: crate::i18n::t("5 套主题 + 7 种强调色 + 背景壁纸").into(), group: crate::i18n::t("个性定制"), action: PaletteAction::Builtin("go-appearance") },
     ];
 
     for p in &app.profile_store.profiles {
         items.push(CmdPaletteItem {
             key: format!("prof-{}", p.id),
-            title: format!("切换配置 Profile: {}", p.name),
+            title: crate::i18n::t1("切换配置 Profile: {0}", &(p.name)),
             desc: if p.id == app.profile_store.active_id {
-                "当前使用中".into()
+                crate::i18n::t("当前使用中").into()
             } else {
                 p.file_name.clone()
             },
-            group: "配置文件",
+            group: crate::i18n::t("配置文件"),
             action: PaletteAction::SwitchProfile(p.id.clone()),
         });
     }
@@ -935,9 +963,9 @@ fn build_command_palette_items(app: &NetPrismApp, q: &str) -> Vec<CmdPaletteItem
     for g in &app.config.policy_groups {
         items.push(CmdPaletteItem {
             key: format!("grp-{}", g.id),
-            title: format!("策略组: {}", g.tag),
-            desc: format!("{} · 当前选中 {}", g.kind.label(), g.selected),
-            group: "策略组",
+            title: crate::i18n::t1("策略组: {0}", &(g.tag)),
+            desc: crate::i18n::t2("{0} · 当前选中 {1}", &(crate::i18n::policy_group_kind_label(g.kind)), &(g.selected)),
+            group: crate::i18n::t("策略组"),
             action: PaletteAction::OpenGroup,
         });
     }
@@ -951,12 +979,12 @@ fn build_command_palette_items(app: &NetPrismApp, q: &str) -> Vec<CmdPaletteItem
         let lat = n
             .latency_ms
             .map(|ms| format!("{} ms", ms))
-            .unwrap_or_else(|| "未测速".into());
+            .unwrap_or_else(|| crate::i18n::t("未测速").into());
         items.push(CmdPaletteItem {
             key: format!("node-{}", n.id),
-            title: format!("切换节点: {}", n.tag),
+            title: crate::i18n::t1("切换节点: {0}", &(n.tag)),
             desc: format!("{} · {}:{} · {}", n.protocol.short_label(), n.server, n.port, lat),
-            group: "代理节点",
+            group: crate::i18n::t("代理节点"),
             action: PaletteAction::SwitchNode(n.tag.clone()),
         });
     }
@@ -1008,6 +1036,11 @@ fn execute_command_palette_item(
             "refresh-subs" => this.refresh_all_subscriptions(),
             "copy-env" => this.copy_terminal_proxy_env(cx),
             "toggle-theme" => this.toggle_theme(),
+            "lang-auto" => this.set_locale(netprism_core::AppLocale::Auto, cx),
+            "lang-zh-cn" => this.set_locale(netprism_core::AppLocale::ZhCn, cx),
+            "lang-zh-tw" => this.set_locale(netprism_core::AppLocale::ZhTw, cx),
+            "lang-en-us" => this.set_locale(netprism_core::AppLocale::EnUs, cx),
+            "lang-ja-jp" => this.set_locale(netprism_core::AppLocale::JaJp, cx),
             "toggle-sidebar" => this.toggle_sidebar_collapsed(),
             "go-radar" => {
                 this.active_tab = ActiveTab::Toolkit;
@@ -1243,18 +1276,18 @@ fn render_modal_sheet(
         ActiveModal::EditRouteRule(editing_id) => {
             let is_edit = editing_id.is_some();
             let kind_hint = match app.new_rule_kind {
-                RuleKind::GeoSite => "示例：youtube、google、openai、github、telegram、netflix、category-ads-all、cn",
-                RuleKind::GeoIp => "示例：cn、private、us、jp",
-                RuleKind::DomainSuffix => "示例：google.com、youtube.com、openai.com",
-                RuleKind::Domain => "示例：api.openai.com",
-                RuleKind::DomainKeyword => "示例：steamcontent、googlevideo",
-                RuleKind::IpCidr => "示例：192.168.0.0/16、10.0.0.0/8",
-                RuleKind::Port => "示例：22 或 22, 2222 或 6443",
-                RuleKind::ProcessName => "示例：curl,wget 或 Steam 或 Termius",
-                RuleKind::RuleSet => "示例：https://example.com/rules/custom.srs 或规则集 Tag",
+                RuleKind::GeoSite => crate::i18n::t("示例：youtube、google、openai、github、telegram、netflix、category-ads-all、cn"),
+                RuleKind::GeoIp => crate::i18n::t("示例：cn、private、us、jp"),
+                RuleKind::DomainSuffix => crate::i18n::t("示例：google.com、youtube.com、openai.com"),
+                RuleKind::Domain => crate::i18n::t("示例：api.openai.com"),
+                RuleKind::DomainKeyword => crate::i18n::t("示例：steamcontent、googlevideo"),
+                RuleKind::IpCidr => crate::i18n::t("示例：192.168.0.0/16、10.0.0.0/8"),
+                RuleKind::Port => crate::i18n::t("示例：22 或 22, 2222 或 6443"),
+                RuleKind::ProcessName => crate::i18n::t("示例：curl,wget 或 Steam 或 Termius"),
+                RuleKind::RuleSet => crate::i18n::t("示例：https://example.com/rules/custom.srs 或规则集 Tag"),
             };
             (
-                if is_edit { "编辑分流规则" } else { "新增分流规则" },
+                if is_edit { crate::i18n::t("编辑分流规则") } else { crate::i18n::t("新增分流规则") },
                 div()
                     .flex()
                     .flex_col()
@@ -1269,7 +1302,7 @@ fn render_modal_sheet(
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
-                                    .child("1. 选择规则类型"),
+                                    .child(crate::i18n::t("1. 选择规则类型")),
                             )
                             .child(
                                 div()
@@ -1330,7 +1363,7 @@ fn render_modal_sheet(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("常用模板:"),
+                                    .child(crate::i18n::t("常用模板:")),
                             )
                             .children(
                                 [
@@ -1339,7 +1372,7 @@ fn render_modal_sheet(
                                     ("mt-oai", "OpenAI", RuleKind::GeoSite, "openai", "Proxy"),
                                     ("mt-gh", "GitHub", RuleKind::GeoSite, "github", "Proxy"),
                                     ("mt-tg", "Telegram", RuleKind::GeoSite, "telegram", "Proxy"),
-                                    ("mt-ads", "广告拦截", RuleKind::GeoSite, "category-ads-all", "BLOCK"),
+                                    ("mt-ads", crate::i18n::t("广告拦截"), RuleKind::GeoSite, "category-ads-all", "BLOCK"),
                                     ("mt-ssh", "SSH :22", RuleKind::Port, "22", "DIRECT"),
                                 ]
                                 .into_iter()
@@ -1370,7 +1403,7 @@ fn render_modal_sheet(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("目标出站:"),
+                                    .child(crate::i18n::t("目标出站:")),
                             )
                             .children(["Proxy", "DIRECT", "BLOCK"].into_iter().map(|t| {
                                 let is_sel = app.new_rule_target == t;
@@ -1409,7 +1442,7 @@ fn render_modal_sheet(
                             }))
                             .child(outbound_selector_pill(
                                 "modal-new-rule-target",
-                                format!("更多: {}", app.new_rule_target),
+                                crate::i18n::t1("更多: {0}", &(app.new_rule_target)),
                                 theme::sys_blue(),
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
@@ -1420,7 +1453,7 @@ fn render_modal_sheet(
                     )
                     .child(app.rule_note_input.clone())
                     .into_any_element(),
-                if is_edit { "保存规则" } else { "添加规则" },
+                if is_edit { crate::i18n::t("保存规则") } else { crate::i18n::t("添加规则") },
                 ActiveModal::EditRouteRule(editing_id),
             )
         }
@@ -1428,9 +1461,9 @@ fn render_modal_sheet(
             let is_edit = editing_id.is_some();
             (
                 if is_edit {
-                    "编辑改包规则 (Rewrite / Map / Script)"
+                    crate::i18n::t("编辑改包规则 (Rewrite / Map / Script)")
                 } else {
-                    "新增改包规则 (Rewrite / Map / Script)"
+                    crate::i18n::t("新增改包规则 (Rewrite / Map / Script)")
                 },
                 div()
                     .flex()
@@ -1447,14 +1480,14 @@ fn render_modal_sheet(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("模板:"),
+                                    .child(crate::i18n::t("模板:")),
                             )
                             .child(button_subtle(
                                 "rwt-mock",
                                 "JSON Mock",
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("Mock JSON 响应", cx));
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value(crate::i18n::t("Mock JSON 响应"), cx));
                                     this.rw_path_input.update(cx, |tf, cx| tf.set_value("/api/config", cx));
                                     this.rw_body_input.update(cx, |tf, cx| tf.set_value(r#"{"ok":true,"mock":true}"#, cx));
                                     cx.notify();
@@ -1462,10 +1495,10 @@ fn render_modal_sheet(
                             ))
                             .child(button_subtle(
                                 "rwt-del-hdr",
-                                "删响应头",
+                                crate::i18n::t("删响应头"),
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("移除安全限制头", cx));
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value(crate::i18n::t("移除安全限制头"), cx));
                                     this.rw_del_hdr_input.update(cx, |tf, cx| tf.set_value("X-Powered-By, Content-Security-Policy", cx));
                                     cx.notify();
                                 }),
@@ -1475,7 +1508,7 @@ fn render_modal_sheet(
                                 "Surge JS",
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value("JS 修改 JSON 字段", cx));
+                                    this.rw_name_input.update(cx, |tf, cx| tf.set_value(crate::i18n::t("JS 修改 JSON 字段"), cx));
                                     this.rw_script_input.update(cx, |tf, cx| {
                                         tf.set_value(
                                             r#"let o = JSON.parse($response.body); o.vip = true; $done({body: JSON.stringify(o)});"#,
@@ -1504,7 +1537,7 @@ fn render_modal_sheet(
                             .child(div().flex_1().child(app.rw_map_local_file_input.clone()))
                             .child(button_subtle(
                                 "rw-pick-local-file",
-                                "选文件",
+                                crate::i18n::t("选文件"),
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.pick_map_local_file(cx);
@@ -1543,10 +1576,10 @@ fn render_modal_sheet(
                         div()
                             .text_xs()
                             .text_color(theme::text_tertiary())
-                            .child("支持多条规则叠加生效；支持完整 Surge JS ($request/$response/$done) 或精简 DSL (resp.json_set)"),
+                            .child(crate::i18n::t("支持多条规则叠加生效；支持完整 Surge JS ($request/$response/$done) 或精简 DSL (resp.json_set)")),
                     )
                     .into_any_element(),
-                if is_edit { "保存修改" } else { "添加改包规则" },
+                if is_edit { crate::i18n::t("保存修改") } else { crate::i18n::t("添加改包规则") },
                 ActiveModal::EditRewriteRule(editing_id),
             )
         }
@@ -1567,7 +1600,7 @@ fn render_modal_sheet(
                 ProxyProtocol::Ssh,
             ];
             (
-                if is_edit { "编辑代理节点" } else { "手动添加代理节点" },
+                if is_edit { crate::i18n::t("编辑代理节点") } else { crate::i18n::t("手动添加代理节点") },
                 div()
                     .flex()
                     .flex_col()
@@ -1691,7 +1724,7 @@ fn render_modal_sheet(
                             .gap_2()
                             .child(button_subtle(
                                 "np-parse-clip",
-                                "从剪贴板解析 URI",
+                                crate::i18n::t("从剪贴板解析 URI"),
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.parse_node_from_clipboard(cx);
@@ -1700,7 +1733,7 @@ fn render_modal_sheet(
                             ))
                             .child(button_subtle(
                                 "np-toggle-tls",
-                                if app.node_edit_tls { "✓ 启用 TLS" } else { "关闭 TLS" },
+                                if app.node_edit_tls { crate::i18n::t("✓ 启用 TLS") } else { crate::i18n::t("关闭 TLS") },
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.node_edit_tls = !this.node_edit_tls;
@@ -1710,9 +1743,9 @@ fn render_modal_sheet(
                             .child(button_subtle(
                                 "np-toggle-insecure",
                                 if app.node_edit_skip_cert {
-                                    "✓ 跳过证书校验"
+                                    crate::i18n::t("✓ 跳过证书校验")
                                 } else {
-                                    "校验 TLS 证书"
+                                    crate::i18n::t("校验 TLS 证书")
                                 },
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1722,7 +1755,7 @@ fn render_modal_sheet(
                             )),
                     )
                     .into_any_element(),
-                if is_edit { "保存节点" } else { "添加节点" },
+                if is_edit { crate::i18n::t("保存节点") } else { crate::i18n::t("添加节点") },
                 ActiveModal::EditProxyNode(editing_id),
             )
         }
@@ -1747,9 +1780,9 @@ fn render_modal_sheet(
             let preview_count = preview_grp.resolve_members(&app.config.nodes).len();
             (
                 if is_edit {
-                    "编辑策略组 (Policy Group)"
+                    crate::i18n::t("编辑策略组 (Policy Group)")
                 } else {
-                    "新建策略组 (Policy Group)"
+                    crate::i18n::t("新建策略组 (Policy Group)")
                 },
                 div()
                     .flex()
@@ -1762,9 +1795,9 @@ fn render_modal_sheet(
                             .gap_2()
                             .children(
                                 [
-                                    (PolicyGroupKind::Select, "手动选择 (select)"),
-                                    (PolicyGroupKind::UrlTest, "自动测速 (url-test)"),
-                                    (PolicyGroupKind::Fallback, "故障转移 (fallback)"),
+                                    (PolicyGroupKind::Select, crate::i18n::t("手动选择 (select)")),
+                                    (PolicyGroupKind::UrlTest, crate::i18n::t("自动测速 (url-test)")),
+                                    (PolicyGroupKind::Fallback, crate::i18n::t("故障转移 (fallback)")),
                                 ]
                                 .into_iter()
                                 .map(|(k, lbl)| {
@@ -1813,18 +1846,15 @@ fn render_modal_sheet(
                         div()
                             .text_xs()
                             .text_color(theme::sys_teal())
-                            .child(format!(
-                                "正则实时预览：当前筛选命中 {} 个节点（成员留空且无筛选时自动纳入全部节点）",
-                                preview_count
-                            )),
+                            .child(crate::i18n::t1("正则实时预览：当前筛选命中 {0} 个节点（成员留空且无筛选时自动纳入全部节点）", &(preview_count))),
                     )
                     .into_any_element(),
-                if is_edit { "保存策略组" } else { "创建策略组" },
+                if is_edit { crate::i18n::t("保存策略组") } else { crate::i18n::t("创建策略组") },
                 ActiveModal::EditPolicyGroup(editing_id),
             )
         }
         ActiveModal::AddBreakpointRule => (
-            "新增断点拦截规则",
+            crate::i18n::t("新增断点拦截规则"),
             div()
                 .flex()
                 .flex_col()
@@ -1841,14 +1871,14 @@ fn render_modal_sheet(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child("拦截阶段:"),
+                                .child(crate::i18n::t("拦截阶段:")),
                         )
                         .child(button_subtle(
                             "modal-bp-phase",
                             if app.new_bp_response {
-                                "RESPONSE (响应阶段)"
+                                crate::i18n::t("RESPONSE (响应阶段)")
                             } else {
-                                "REQUEST (请求阶段 · 可改写转发)"
+                                crate::i18n::t("REQUEST (请求阶段 · 可改写转发)")
                             },
                             cx.listener(|this, _, _, cx| {
                                 this.new_bp_response = !this.new_bp_response;
@@ -1857,11 +1887,11 @@ fn render_modal_sheet(
                         )),
                 )
                 .into_any_element(),
-            "添加断点",
+            crate::i18n::t("添加断点"),
             ActiveModal::AddBreakpointRule,
         ),
         ActiveModal::AddModule => (
-            "创建自定义模块 (Surge Module)",
+            crate::i18n::t("创建自定义模块 (Surge Module)"),
             div()
                 .flex()
                 .flex_col()
@@ -1869,11 +1899,11 @@ fn render_modal_sheet(
                 .child(app.mod_name_input.clone())
                 .child(app.mod_domain_input.clone())
                 .into_any_element(),
-            "创建模块",
+            crate::i18n::t("创建模块"),
             ActiveModal::AddModule,
         ),
         ActiveModal::ImportSgModule => (
-            "导入 Surge .sgmodule 模块 (支持本地文本或 https:// URL)",
+            crate::i18n::t("导入 Surge .sgmodule 模块 (支持本地文本或 https:// URL)"),
             div()
                 .flex()
                 .flex_col()
@@ -1882,21 +1912,21 @@ fn render_modal_sheet(
                     div()
                         .text_xs()
                         .text_color(theme::text_secondary())
-                        .child("粘贴 .sgmodule 内容或远程订阅 URL，将自动下载并解析 script-path=https://... 中的 JS 脚本"),
+                        .child(crate::i18n::t("粘贴 .sgmodule 内容或远程订阅 URL，将自动下载并解析 script-path=https://... 中的 JS 脚本")),
                 )
                 .child(app.sgmodule_input.clone())
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("留空直接点「导入模块」将载入内置演示 .sgmodule 模块。"),
+                        .child(crate::i18n::t("留空直接点「导入模块」将载入内置演示 .sgmodule 模块。")),
                 )
                 .into_any_element(),
-            "导入模块",
+            crate::i18n::t("导入模块"),
             ActiveModal::ImportSgModule,
         ),
         ActiveModal::AddCronScript => (
-            "新建定时脚本 (Surge Cron Script)",
+            crate::i18n::t("新建定时脚本 (Surge Cron Script)"),
             div()
                 .flex()
                 .flex_col()
@@ -1907,10 +1937,10 @@ fn render_modal_sheet(
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child("支持 $persistentStore.read/write、$notification.post 与 console.log，默认每 300s 执行一次"),
+                        .child(crate::i18n::t("支持 $persistentStore.read/write、$notification.post 与 console.log，默认每 300s 执行一次")),
                 )
                 .into_any_element(),
-            "创建定时脚本",
+            crate::i18n::t("创建定时脚本"),
             ActiveModal::AddCronScript,
         ),
         ActiveModal::AttachExtraMatcher(rule_id) => {
@@ -1920,9 +1950,9 @@ fn render_modal_sheet(
                 .iter()
                 .find(|r| r.id == rule_id)
                 .map(|r| r.display_name.clone())
-                .unwrap_or_else(|| "应用规则".into());
+                .unwrap_or_else(|| crate::i18n::t("应用规则").into());
             (
-                "附加子进程 / 目录",
+                crate::i18n::t("附加子进程 / 目录"),
                 div()
                     .flex()
                     .flex_col()
@@ -1931,11 +1961,11 @@ fn render_modal_sheet(
                         div()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(format!("归入分组: {}（与主程序共用同一代理节点）", rname)),
+                            .child(crate::i18n::t1("归入分组: {0}（与主程序共用同一代理节点）", &(rname))),
                     )
                     .child(app.app_extra_matcher_input.clone())
                     .into_any_element(),
-                "附加到分组",
+                crate::i18n::t("附加到分组"),
                 ActiveModal::AttachExtraMatcher(rule_id),
             )
         }
@@ -1982,7 +2012,7 @@ fn render_modal_sheet(
                         )
                         .child(button_subtle(
                             "btn-modal-close",
-                            "取消",
+                            crate::i18n::t("取消"),
                             cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
                                 cx.notify();
@@ -2008,7 +2038,7 @@ fn render_modal_sheet(
                         .gap_2()
                         .child(button_subtle(
                             "btn-modal-cancel",
-                            "取消",
+                            crate::i18n::t("取消"),
                             cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
                                 cx.notify();
@@ -2081,7 +2111,7 @@ fn render_profile_dropdown(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_secondary())
-                .child("配置 Profile 切换"),
+                .child(crate::i18n::t("配置 Profile 切换")),
         )
         .child(
             div()
@@ -2150,7 +2180,7 @@ fn render_profile_dropdown(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                         .child(if app.profile_store.profiles.len() > 1 {
                             button_danger_ghost(
                                 SharedString::from(format!("prof-del-{}", p.id)),
-                                "删",
+                                crate::i18n::t("删"),
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.delete_profile(&pid_del, cx);
@@ -2174,7 +2204,7 @@ fn render_profile_dropdown(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                 .child(div().flex_1().child(app.new_profile_input.clone()))
                 .child(button_primary(
                     "btn-prof-create",
-                    "新建",
+                    crate::i18n::t("新建"),
                     cx.listener(|this, _, _, cx| {
                         this.create_new_profile(cx);
                         cx.notify();
@@ -2239,7 +2269,7 @@ fn render_policy_picker_modal(
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child("选择策略组 / 出站节点"),
+                                .child(crate::i18n::t("选择策略组 / 出站节点")),
                         ),
                 )
                 .child(app.picker_search_input.clone())
@@ -2299,7 +2329,7 @@ fn render_policy_picker_modal(
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_tertiary())
-                                        .child(if is_grp { "策略组" } else { "节点" }),
+                                        .child(if is_grp { crate::i18n::t("策略组") } else { crate::i18n::t("节点") }),
                                 )
                         })),
                 ),
@@ -2333,7 +2363,7 @@ fn render_context_menu(
                 let mut flow_items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> = vec![
                     (
                         "cm-to-rep",
-                        "送入 Repeater 改包重发".into(),
+                        crate::i18n::t("送入 Repeater 改包重发").into(),
                         Box::new(move |app, cx| {
                             app.context_menu = None;
                             app.send_capture_to_repeater(&ex_rep, cx);
@@ -2341,7 +2371,7 @@ fn render_context_menu(
                     ),
                     (
                         "cm-diff-a",
-                        "设为 Diff 基准 (A)".into(),
+                        crate::i18n::t("设为 Diff 基准 (A)").into(),
                         Box::new(move |app, _| {
                             app.set_diff_base_capture(ex_diff_a.clone());
                         }),
@@ -2350,7 +2380,7 @@ fn render_context_menu(
                 if has_diff_base {
                     flow_items.push((
                         "cm-diff-b",
-                        "与基准对比 Diff (B)".into(),
+                        crate::i18n::t("与基准对比 Diff (B)").into(),
                         Box::new(move |app, cx| {
                             app.compare_capture_with_base(&ex_diff_b, cx);
                         }),
@@ -2359,24 +2389,24 @@ fn render_context_menu(
                 flow_items.extend::<Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)>>(vec![
                     (
                         "cm-copy-fetch",
-                        "复制 JS Fetch 代码".into(),
+                        crate::i18n::t("复制 JS Fetch 代码").into(),
                         Box::new(move |app, cx| {
                             app.copy_fetch_for_exchange(&ex_fetch, cx);
                         }),
                     ),
                     (
                         "cm-copy-py",
-                        "复制 Python requests 代码".into(),
+                        crate::i18n::t("复制 Python requests 代码").into(),
                         Box::new(move |app, cx| {
                             app.copy_python_for_exchange(&ex_py, cx);
                         }),
                     ),
                     (
                         "cm-to-rw",
-                        "以此请求创建改包规则".into(),
+                        crate::i18n::t("以此请求创建改包规则").into(),
                         Box::new(move |app, cx| {
                             app.rw_name_input.update(cx, |tf, cx| {
-                                tf.set_value(format!("改写 {}", ex_rw.path), cx)
+                                tf.set_value(crate::i18n::t1("改写 {0}", &(ex_rw.path)), cx)
                             });
                             app.rw_host_input
                                 .update(cx, |tf, cx| tf.set_value(ex_rw.host.clone(), cx));
@@ -2403,37 +2433,37 @@ fn render_context_menu(
                     ),
                     (
                         "cm-add-proxy",
-                        format!("域名 {} → Proxy", host),
+                        crate::i18n::t1("域名 {0} → Proxy", &(host)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host, "Proxy")),
                     ),
                     (
                         "cm-add-direct",
-                        format!("域名 {} → DIRECT", host_d),
+                        crate::i18n::t1("域名 {0} → DIRECT", &(host_d)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host_d, "DIRECT")),
                     ),
                     (
                         "cm-add-block",
-                        format!("域名 {} → BLOCK", host_b),
+                        crate::i18n::t1("域名 {0} → BLOCK", &(host_b)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host_b, "BLOCK")),
                     ),
                     (
                         "cm-add-bp",
-                        "为此路径添加断点拦截".into(),
+                        crate::i18n::t("为此路径添加断点拦截").into(),
                         Box::new(move |app, _| app.quick_add_breakpoint(&host_bp, &path_bp)),
                     ),
                     (
                         "cm-replay",
-                        "重放此请求 (Replay)".into(),
+                        crate::i18n::t("重放此请求 (Replay)").into(),
                         Box::new(|app, _| app.replay_selected_capture()),
                     ),
                     (
                         "cm-copy-url",
-                        "复制完整 URL".into(),
+                        crate::i18n::t("复制完整 URL").into(),
                         Box::new(move |app, cx| app.copy_text(url.clone(), "URL", cx)),
                     ),
                     (
                         "cm-copy-curl",
-                        "复制 cURL 命令".into(),
+                        crate::i18n::t("复制 cURL 命令").into(),
                         Box::new(move |app, cx| app.copy_text(curl.clone(), "cURL", cx)),
                     ),
                 ]);
@@ -2472,7 +2502,7 @@ fn render_context_menu(
                 vec![
                     (
                         "cm-pkt-follow",
-                        "Follow Stream (追踪五元组会话)".into(),
+                        crate::i18n::t("Follow Stream (追踪五元组会话)").into(),
                         Box::new(move |app, _| {
                             app.follow_stream_packet_id = Some(pid);
                             app.context_menu = None;
@@ -2480,21 +2510,21 @@ fn render_context_menu(
                     ),
                     (
                         "cm-pkt-f-app",
-                        format!("仅看此应用 (app == {})", app_name),
+                        crate::i18n::t1("仅看此应用 (app == {0})", &(app_name)),
                         Box::new(move |app, cx| {
                             app.filter_packets_by(format!("app == {}", app_name), cx);
                         }),
                     ),
                     (
                         "cm-pkt-f-host",
-                        format!("仅看此目标 (host contains {})", dst_host_f),
+                        crate::i18n::t1("仅看此目标 (host contains {0})", &(dst_host_f)),
                         Box::new(move |app, cx| {
                             app.filter_packets_by(format!("host contains {}", dst_host_f), cx);
                         }),
                     ),
                     (
                         "cm-pkt-f-not",
-                        format!("排除此协议 ({})", proto_neg),
+                        crate::i18n::t1("排除此协议 ({0})", &(proto_neg)),
                         Box::new(move |app, cx| {
                             app.filter_packets_by(proto_neg.clone(), cx);
                         }),
@@ -2516,13 +2546,13 @@ fn render_context_menu(
                     ),
                     (
                         "cm-pkt-copy",
-                        "复制数据包摘要".into(),
-                        Box::new(move |app, cx| app.copy_text(summary.clone(), "数据包摘要", cx)),
+                        crate::i18n::t("复制数据包摘要").into(),
+                        Box::new(move |app, cx| app.copy_text(summary.clone(), crate::i18n::t("数据包摘要"), cx)),
                     ),
                     (
                         "cm-pkt-hex",
-                        "复制原始字节 Hex".into(),
-                        Box::new(move |app, cx| app.copy_text(hex_copy.clone(), "Hex 字节流", cx)),
+                        crate::i18n::t("复制原始字节 Hex").into(),
+                        Box::new(move |app, cx| app.copy_text(hex_copy.clone(), crate::i18n::t("Hex 字节流"), cx)),
                     ),
                 ]
             }
@@ -2535,17 +2565,17 @@ fn render_context_menu(
                 let mut conn_items: Vec<(&'static str, String, Box<dyn Fn(&mut NetPrismApp, &mut Context<NetPrismApp>)>)> = vec![
                     (
                         "cm-c-proxy",
-                        format!("域名 {} → Proxy", host),
+                        crate::i18n::t1("域名 {0} → Proxy", &(host)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host, "Proxy")),
                     ),
                     (
                         "cm-c-direct",
-                        format!("域名 {} → DIRECT", host_d),
+                        crate::i18n::t1("域名 {0} → DIRECT", &(host_d)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host_d, "DIRECT")),
                     ),
                     (
                         "cm-c-block",
-                        format!("域名 {} → BLOCK", host_b),
+                        crate::i18n::t1("域名 {0} → BLOCK", &(host_b)),
                         Box::new(move |app, _| app.quick_add_domain_rule(&host_b, "BLOCK")),
                     ),
                 ];
@@ -2555,23 +2585,23 @@ fn render_context_menu(
                     let pb = proc_name.clone();
                     conn_items.push((
                         "cm-cp-proxy",
-                        format!("进程 {} → Proxy", proc_name),
+                        crate::i18n::t1("进程 {0} → Proxy", &(proc_name)),
                         Box::new(move |app, _| app.quick_add_process_rule(&pp, "Proxy")),
                     ));
                     conn_items.push((
                         "cm-cp-direct",
-                        format!("进程 {} → DIRECT", proc_name),
+                        crate::i18n::t1("进程 {0} → DIRECT", &(proc_name)),
                         Box::new(move |app, _| app.quick_add_process_rule(&pd, "DIRECT")),
                     ));
                     conn_items.push((
                         "cm-cp-block",
-                        format!("进程 {} → BLOCK", proc_name),
+                        crate::i18n::t1("进程 {0} → BLOCK", &(proc_name)),
                         Box::new(move |app, _| app.quick_add_process_rule(&pb, "BLOCK")),
                     ));
                 }
                 conn_items.push((
                     "cm-c-kill",
-                    "立即断开此连接".into(),
+                    crate::i18n::t("立即断开此连接").into(),
                     Box::new(move |app, _| app.kill_connection(&cid)),
                 ));
                 conn_items
@@ -2742,12 +2772,17 @@ fn main() {
             cx.on_action(|_: &QuitApp, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "NetPrism".into(),
-                items: vec![MenuItem::action("退出 NetPrism", QuitApp)],
+                items: vec![MenuItem::action(i18n::t("退出 NetPrism"), QuitApp)],
                 disabled: false,
             }]);
 
             let app_entity = cx.new(|cx| NetPrismApp::new(cx));
             cx.set_global(SharedAppState(app_entity.clone()));
+            cx.set_menus(vec![Menu {
+                name: "NetPrism".into(),
+                items: vec![MenuItem::action(i18n::t("退出 NetPrism"), QuitApp)],
+                disabled: false,
+            }]);
 
             open_main_window(cx, app_entity);
         });

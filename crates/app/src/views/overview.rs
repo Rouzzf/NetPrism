@@ -41,7 +41,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         .singbox_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "未检测到 sing-box 内核".into());
+        .unwrap_or_else(|| crate::i18n::t("未检测到 sing-box 内核").into());
 
     let preview_text: String = app
         .compiled_json
@@ -105,15 +105,15 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_primary())
                                                 .child(if proxy_on {
-                                                    "代理核心运行中"
+                                                    crate::i18n::t("代理核心运行中")
                                                 } else {
-                                                    "NetPrism 已就绪"
+                                                    crate::i18n::t("NetPrism 已就绪")
                                                 }),
                                         ),
                                 )
                                 .child(outbound_selector_pill(
                                     "hero-default-out",
-                                    format!("默认出站: {}", app.config.default_outbound),
+                                    crate::i18n::t1("默认出站: {0}", &(app.config.default_outbound)),
                                     theme::text_primary(),
                                     cx.listener(|this, _, window, cx| {
                                         this.open_picker(
@@ -132,15 +132,15 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .flex_row()
                                 .items_end()
                                 .gap_6()
-                                .child(speed_stat("下行速率", format_rate(app.down_speed_bps), theme::sys_blue()))
-                                .child(speed_stat("上行速率", format_rate(app.up_speed_bps), theme::sys_green()))
+                                .child(speed_stat(crate::i18n::t("下行速率"), format_rate(app.down_speed_bps), theme::sys_blue()))
+                                .child(speed_stat(crate::i18n::t("上行速率"), format_rate(app.up_speed_bps), theme::sys_green()))
                                 .child(speed_stat(
-                                    "活动连接",
+                                    crate::i18n::t("活动连接"),
                                     active_conns.to_string(),
                                     theme::text_primary(),
                                 ))
                                 .child(speed_stat(
-                                    "本次累计",
+                                    crate::i18n::t("本次累计"),
                                     format!(
                                         "↓{}",
                                         format_bytes(app.total_down_bytes)
@@ -161,9 +161,9 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .flex()
                                 .flex_row()
                                 .gap_1()
-                                .child(ov_mode_seg("ov-m-direct", "直接连接", ProxyMode::Direct, mode, cx))
-                                .child(ov_mode_seg("ov-m-rule", "规则模式", ProxyMode::Rule, mode, cx))
-                                .child(ov_mode_seg("ov-m-global", "全局代理", ProxyMode::Global, mode, cx)),
+                                .child(ov_mode_seg("ov-m-direct", crate::i18n::t("直接连接"), ProxyMode::Direct, mode, cx))
+                                .child(ov_mode_seg("ov-m-rule", crate::i18n::t("规则模式"), ProxyMode::Rule, mode, cx))
+                                .child(ov_mode_seg("ov-m-global", crate::i18n::t("全局代理"), ProxyMode::Global, mode, cx)),
                         ),
                 )
                 // Right: 2×2 Surge 5 Control Center Grid
@@ -183,8 +183,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(control_center_tile(
                                     "ov-tile-sys",
                                     IconKind::Dns,
-                                    "系统代理",
-                                    format!("混合端口 :{}", app.config.mixed_port),
+                                    crate::i18n::t("系统代理"),
+                                    crate::i18n::t1("混合端口 :{0}", &(app.config.mixed_port)),
                                     sys_proxy_on,
                                     theme::sys_blue(),
                                     theme::tint_blue(),
@@ -196,8 +196,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(control_center_tile(
                                     "ov-tile-tun",
                                     IconKind::Zap,
-                                    "增强模式 (TUN)",
-                                    "零死锁虚拟网卡接管",
+                                    crate::i18n::t("增强模式 (TUN)"),
+                                    crate::i18n::t("零死锁虚拟网卡接管"),
                                     tun_on,
                                     theme::sys_green(),
                                     theme::tint_green(),
@@ -216,11 +216,11 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(control_center_tile(
                                     "ov-tile-mitm",
                                     IconKind::Capture,
-                                    "MITM 抓包",
+                                    crate::i18n::t("MITM 抓包"),
                                     format!(
                                         ":{} · CA {}",
                                         app.config.mitm.listen_port,
-                                        if app.ca_trusted { "已信任" } else { "待信任" }
+                                        if app.ca_trusted { crate::i18n::t("已信任") } else { crate::i18n::t("待信任") }
                                     ),
                                     mitm_on,
                                     theme::sys_amber(),
@@ -233,11 +233,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(control_center_tile(
                                     "ov-tile-rw",
                                     IconKind::Modules,
-                                    "Rewrite 改写",
-                                    format!(
-                                        "{} 条规则生效",
-                                        app.config.rewrite_rules.iter().filter(|r| r.enabled).count()
-                                    ),
+                                    crate::i18n::t("Rewrite 改写"),
+                                    crate::i18n::t1("{0} 条规则生效", &(app.config.rewrite_rules.iter().filter(|r| r.enabled).count())),
                                     rewrite_on,
                                     theme::sys_indigo(),
                                     theme::tint_indigo(),
@@ -251,8 +248,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         )
         // Row 2: Inline Policy Group Quick Switcher (Surge 5 signature!)
         .child(inset_group(
-            "策略组快速切换",
-            Some(format!("{} 个策略组 · {} 个节点", groups.len(), app.config.nodes.len()).into()),
+            crate::i18n::t("策略组快速切换"),
+            Some(crate::i18n::t2("{0} 个策略组 · {1} 个节点", &(groups.len()), &(app.config.nodes.len())).into()),
             div()
                 .p_3p5()
                 .flex()
@@ -350,7 +347,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                             this.active_tab = ActiveTab::Nodes;
                                             cx.notify();
                                         }))
-                                        .child(format!("+{} 更多", overflow))
+                                        .child(crate::i18n::t1("+{0} 更多", &(overflow)))
                                 })),
                         )
                 }))
@@ -367,7 +364,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("切换节点通过 Clash API 零断流生效；支持 Surge / Clash YAML / URI 订阅导入"),
+                                .child(crate::i18n::t("切换节点通过 Clash API 零断流生效；支持 Surge / Clash YAML / URI 订阅导入")),
                         )
                         .child(
                             div()
@@ -376,7 +373,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .gap_2()
                                 .child(button_subtle(
                                     "ov-btn-latency",
-                                    if app.testing_latency { "测速中..." } else { "一键测速" },
+                                    if app.testing_latency { crate::i18n::t("测速中...") } else { crate::i18n::t("一键测速") },
                                     cx.listener(|this, _, _, cx| {
                                         this.run_latency_test();
                                         cx.notify();
@@ -384,7 +381,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 ))
                                 .child(button_subtle(
                                     "ov-btn-go-nodes",
-                                    "节点与订阅",
+                                    crate::i18n::t("节点与订阅"),
                                     cx.listener(|this, _, _, cx| {
                                         this.active_tab = ActiveTab::Nodes;
                                         cx.notify();
@@ -401,8 +398,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .gap_3()
                 .child(compact_toggle_card(
                     "ov-c-ssh",
-                    "SSH / Termius 防死锁",
-                    "服务端先发包协议免 Sniff",
+                    crate::i18n::t("SSH / Termius 防死锁"),
+                    crate::i18n::t("服务端先发包协议免 Sniff"),
                     bypass_sniff_on,
                     theme::sys_green(),
                     cx.listener(|this, _, _, cx| {
@@ -412,7 +409,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 ))
                 .child(compact_toggle_card(
                     "ov-c-fakeip",
-                    "Fake-IP 极速解析",
+                    crate::i18n::t("Fake-IP 极速解析"),
                     app.config.dns.fake_ip_inet4_range.clone(),
                     fake_ip_on,
                     theme::sys_blue(),
@@ -444,13 +441,13 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::text_primary())
-                                        .child("sing-box 核心"),
+                                        .child(crate::i18n::t("sing-box 核心")),
                                 )
                                 .child(pill_badge(
                                     if app.daemon_installed {
-                                        "Helper 就绪"
+                                        crate::i18n::t("Helper 就绪")
                                     } else {
-                                        "标准模式"
+                                        crate::i18n::t("标准模式")
                                     },
                                     if app.daemon_installed {
                                         theme::sys_green()
@@ -473,9 +470,9 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(button_subtle(
                                     "ov-btn-self-check",
                                     if app.self_check_running {
-                                        "自检中..."
+                                        crate::i18n::t("自检中...")
                                     } else {
-                                        "全链路自检"
+                                        crate::i18n::t("全链路自检")
                                     },
                                     cx.listener(|this, _, _, cx| {
                                         this.run_proxy_self_check();
@@ -484,7 +481,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 ))
                                 .child(button_subtle(
                                     "ov-btn-term-env",
-                                    "终端代理命令",
+                                    crate::i18n::t("终端代理命令"),
                                     cx.listener(|this, _, _, cx| {
                                         this.copy_terminal_proxy_env(cx);
                                         cx.notify();
@@ -493,9 +490,9 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(button_subtle(
                                     "btn-toggle-json",
                                     if app.show_config_preview {
-                                        "收起 JSON"
+                                        crate::i18n::t("收起 JSON")
                                     } else {
-                                        "查看 JSON"
+                                        crate::i18n::t("查看 JSON")
                                     },
                                     cx.listener(|this, _, _, cx| {
                                         this.show_config_preview = !this.show_config_preview;
@@ -551,12 +548,12 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     div()
                         .w(relative(0.5))
                         .child(inset_group(
-                            "出口 IP 与分流验证",
+                            crate::i18n::t("出口 IP 与分流验证"),
                             Some(
                                 app.exit_ip_info
                                     .as_ref()
-                                    .map(|i| format!("上次检测 {}", i.checked_at))
-                                    .unwrap_or_else(|| "并发比对直连与代理真实出口 IP".into())
+                                    .map(|i| crate::i18n::t1("上次检测 {0}", &(i.checked_at)))
+                                    .unwrap_or_else(|| crate::i18n::t("并发比对直连与代理真实出口 IP").into())
                                     .into(),
                             ),
                             div()
@@ -582,7 +579,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme::text_tertiary())
-                                                        .child("直连出口 IP"),
+                                                        .child(crate::i18n::t("直连出口 IP")),
                                                 )
                                                 .child(
                                                     div()
@@ -595,7 +592,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                                 Some(ms) => format!("{} ({}ms)", info.direct_ip, ms),
                                                                 None => info.direct_ip.clone(),
                                                             },
-                                                            None => "未检测".into(),
+                                                            None => crate::i18n::t("未检测").into(),
                                                         }),
                                                 ),
                                         )
@@ -608,7 +605,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme::text_tertiary())
-                                                        .child("代理出口 IP"),
+                                                        .child(crate::i18n::t("代理出口 IP")),
                                                 )
                                                 .child(
                                                     div()
@@ -621,14 +618,14 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                                 Some(ms) => format!("{} ({}ms)", info.proxy_ip, ms),
                                                                 None => info.proxy_ip.clone(),
                                                             },
-                                                            None => "未检测".into(),
+                                                            None => crate::i18n::t("未检测").into(),
                                                         }),
                                                 ),
                                         ),
                                 )
                                 .child(button_subtle(
                                     "ov-btn-check-ip",
-                                    if app.checking_exit_ip { "检测中..." } else { "检测" },
+                                    if app.checking_exit_ip { crate::i18n::t("检测中...") } else { crate::i18n::t("检测") },
                                     cx.listener(|this, _, _, cx| {
                                         this.run_exit_ip_check();
                                         cx.notify();
@@ -648,9 +645,9 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     div()
                         .w(relative(0.5))
                         .child(inset_group(
-                            "Top 应用实时流量",
+                            crate::i18n::t("Top 应用实时流量"),
                             Some(
-                                "点击查看完整排行".into(),
+                                crate::i18n::t("点击查看完整排行").into(),
                             ),
                             div()
                                 .id("ov-top-apps-card")
@@ -669,7 +666,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_tertiary())
-                                        .child("代理产生流量后自动实时统计各应用与节点占比")
+                                        .child(crate::i18n::t("代理产生流量后自动实时统计各应用与节点占比"))
                                         .into_any_element()
                                 } else {
                                     div()
@@ -722,7 +719,7 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         // Optional expanded sing-box JSON preview
         .children(app.show_config_preview.then(|| {
             inset_group(
-                "已编译 sing-box 1.14 配置预览",
+                crate::i18n::t("已编译 sing-box 1.14 配置预览"),
                 Some(singbox_status.into()),
                 div()
                     .p_3p5()

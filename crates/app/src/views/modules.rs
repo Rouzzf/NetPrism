@@ -19,8 +19,8 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
         .gap_4()
         // Profile JS Override Studio (Clash Verge-compatible JS transform pipeline)
         .child(inset_group(
-            "配置覆写脚本 (Profile JS Override)",
-            Some("每次编译 sing-box JSON 时自动执行 transform(config) / main(config)（内嵌 boa_engine ES2023）".into()),
+            crate::i18n::t("配置覆写脚本 (Profile JS Override)"),
+            Some(crate::i18n::t("每次编译 sing-box JSON 时自动执行 transform(config) / main(config)（内嵌 boa_engine ES2023）").into()),
             div()
                 .p_3p5()
                 .flex()
@@ -42,7 +42,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 .gap_1p5()
                                 .child(button_subtle(
                                     "ovr-tpl-quic",
-                                    "模板: 屏蔽 QUIC",
+                                    crate::i18n::t("模板: 屏蔽 QUIC"),
                                     cx.listener(|this, _, _, cx| {
                                         this.apply_override_template("quic", cx);
                                         cx.notify();
@@ -50,7 +50,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 ))
                                 .child(button_subtle(
                                     "ovr-tpl-dns",
-                                    "模板: 内网 DNS 直连",
+                                    crate::i18n::t("模板: 内网 DNS 直连"),
                                     cx.listener(|this, _, _, cx| {
                                         this.apply_override_template("dns", cx);
                                         cx.notify();
@@ -58,7 +58,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 ))
                                 .child(button_subtle(
                                     "ovr-tpl-dbg",
-                                    "模板: Debug 日志",
+                                    crate::i18n::t("模板: Debug 日志"),
                                     cx.listener(|this, _, _, cx| {
                                         this.apply_override_template("debug", cx);
                                         cx.notify();
@@ -73,7 +73,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 .gap_2()
                                 .child(if let Some(ref err) = app.override_last_error {
                                     pill_badge(
-                                        format!("错误: {}", err.chars().take(28).collect::<String>()),
+                                        crate::i18n::t1("错误: {0}", &(err.chars().take(28).collect::<String>())),
                                         theme::sys_red(),
                                         theme::tint_red(),
                                     )
@@ -81,15 +81,13 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 } else if app.config.override_enabled
                                     && !app.config.override_script.trim().is_empty()
                                 {
-                                    pill_badge(
-                                        "✓ 覆写已生效",
+                                    pill_badge(crate::i18n::t("✓ 覆写已生效"),
                                         theme::sys_green(),
                                         theme::tint_green(),
                                     )
                                     .into_any_element()
                                 } else {
-                                    pill_badge(
-                                        "未启用",
+                                    pill_badge(crate::i18n::t("未启用"),
                                         theme::text_tertiary(),
                                         theme::bg_pill(),
                                     )
@@ -114,7 +112,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .child(div().flex_1().child(app.override_script_input.clone()))
                         .child(button_primary(
                             "btn-save-override",
-                            "应用并编译",
+                            crate::i18n::t("应用并编译"),
                             cx.listener(|this, _, _, cx| {
                                 this.save_override_script(cx);
                                 cx.notify();
@@ -150,13 +148,13 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child("可插拔规则模块 (Surge Modules)"),
+                                .child(crate::i18n::t("可插拔规则模块 (Surge Modules)")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("启用后自动注入路由规则与改写规则，并参与 sing-box 编译"),
+                                .child(crate::i18n::t("启用后自动注入路由规则与改写规则，并参与 sing-box 编译")),
                         ),
                 )
                 .child(
@@ -167,7 +165,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .gap_2()
                         .child(button_subtle(
                             "btn-open-import-sgm-modal",
-                            "导入 .sgmodule",
+                            crate::i18n::t("导入 .sgmodule"),
                             cx.listener(|this, _, window, cx| {
                                 this.open_modal(ActiveModal::ImportSgModule, window, cx);
                                 cx.notify();
@@ -175,7 +173,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         ))
                         .child(button_primary(
                             "btn-open-add-mod-modal",
-                            "+ 创建模块",
+                            crate::i18n::t("+ 创建模块"),
                             cx.listener(|this, _, window, cx| {
                                 this.open_modal(ActiveModal::AddModule, window, cx);
                                 cx.notify();
@@ -184,8 +182,8 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                 ),
         )
         .child(inset_group(
-            format!("已安装模块 ({} / {} 启用)", enabled_count, modules.len()),
-            Some("内置广告拦截、游戏 CDN 直连、AI 专线与调试头".into()),
+            crate::i18n::t2("已安装模块 ({0} / {1} 启用)", &(enabled_count), &(modules.len())),
+            Some(crate::i18n::t("内置广告拦截、游戏 CDN 直连、AI 专线与调试头").into()),
             div()
                 .flex()
                 .flex_col()
@@ -252,7 +250,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                                 )
                                                 .child(if rule_cnt > 0 {
                                                     pill_badge(
-                                                        format!("{} 条规则", rule_cnt),
+                                                        crate::i18n::t1("{0} 条规则", &(rule_cnt)),
                                                         theme::sys_blue(),
                                                         theme::tint_blue(),
                                                     )
@@ -262,7 +260,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                                 })
                                                 .child(if rw_cnt > 0 {
                                                     pill_badge(
-                                                        format!("{} 条改写", rw_cnt),
+                                                        crate::i18n::t1("{0} 条改写", &(rw_cnt)),
                                                         theme::sys_amber(),
                                                         theme::tint_amber(),
                                                     )
@@ -317,7 +315,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 .child(if !is_builtin {
                                     button_danger_ghost(
                                         SharedString::from(format!("mod-del-{}", m.id)),
-                                        "删除",
+                                        crate::i18n::t("删除"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.delete_module(&id_del);
                                             cx.notify();
@@ -347,18 +345,18 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child("定时脚本 (Surge Cron Scripts)"),
+                                .child(crate::i18n::t("定时脚本 (Surge Cron Scripts)")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("内嵌 boa_engine ES2023 运行时 · 与 MITM 共享 $persistentStore 持久化存储"),
+                                .child(crate::i18n::t("内嵌 boa_engine ES2023 运行时 · 与 MITM 共享 $persistentStore 持久化存储")),
                         ),
                 )
                 .child(button_primary(
                     "btn-open-add-cron-modal",
-                    "+ 新建定时脚本",
+                    crate::i18n::t("+ 新建定时脚本"),
                     cx.listener(|this, _, window, cx| {
                         this.open_modal(ActiveModal::AddCronScript, window, cx);
                         cx.notify();
@@ -366,7 +364,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                 )),
         )
         .child(inset_group(
-            format!("定时脚本列表 ({})", app.config.cron_scripts.len()),
+            crate::i18n::t1("定时脚本列表 ({0})", &(app.config.cron_scripts.len())),
             None,
             div().flex().flex_col().children(
                 app.config
@@ -419,7 +417,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                             ))
                                             .child(if !c.last_run.is_empty() {
                                                 pill_badge(
-                                                    format!("上次 {}", c.last_run),
+                                                    crate::i18n::t1("上次 {0}", &(c.last_run)),
                                                     theme::sys_green(),
                                                     theme::tint_green(),
                                                 )
@@ -448,7 +446,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                     .gap_1p5()
                                     .child(button_subtle(
                                         SharedString::from(format!("cron-run-{}", c.id)),
-                                        "立即运行",
+                                        crate::i18n::t("立即运行"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.run_cron_script_now(&cid_run);
                                             cx.notify();
@@ -464,7 +462,7 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                                     ))
                                     .child(button_danger_ghost(
                                         SharedString::from(format!("cron-del-{}", c.id)),
-                                        "删",
+                                        crate::i18n::t("删"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.delete_cron_script(&cid_del);
                                             cx.notify();

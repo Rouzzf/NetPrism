@@ -154,7 +154,7 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-sys",
                 IconKind::Dns,
-                "系统代理",
+                crate::i18n::t("系统代理"),
                 format!("127.0.0.1:{}", app_ref.config.mixed_port),
                 on,
                 theme::sys_blue(),
@@ -176,8 +176,8 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-tun",
                 IconKind::Zap,
-                "增强模式 TUN",
-                "全应用零死锁接管",
+                crate::i18n::t("增强模式 TUN"),
+                crate::i18n::t("全应用零死锁接管"),
                 on,
                 theme::sys_green(),
                 theme::tint_green(),
@@ -195,8 +195,8 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-mitm",
                 IconKind::Capture,
-                "MITM 抓包",
-                if on { "监听抓包中" } else { "HTTP/S/DNS" },
+                crate::i18n::t("MITM 抓包"),
+                if on { crate::i18n::t("监听抓包中") } else { "HTTP/S/DNS" },
                 on,
                 theme::sys_amber(),
                 theme::tint_amber(),
@@ -214,8 +214,8 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-rw",
                 IconKind::Modules,
-                "Rewrite 改写",
-                format!("{} 条规则", app_ref.config.rewrite_rules.len()),
+                crate::i18n::t("Rewrite 改写"),
+                crate::i18n::t1("{0} 条规则", &(app_ref.config.rewrite_rules.len())),
                 on,
                 theme::sys_indigo(),
                 theme::tint_indigo(),
@@ -233,7 +233,7 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-fakeip",
                 IconKind::Activity,
-                "Fake-IP 加速",
+                crate::i18n::t("Fake-IP 加速"),
                 app_ref.config.dns.fake_ip_inet4_range.clone(),
                 on,
                 theme::sys_teal(),
@@ -252,8 +252,8 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-ssh",
                 IconKind::Shield,
-                "SSH 防死锁",
-                "Termius/DB 免嗅探",
+                crate::i18n::t("SSH 防死锁"),
+                crate::i18n::t("Termius/DB 免嗅探"),
                 on,
                 theme::sys_green(),
                 theme::tint_green(),
@@ -271,7 +271,7 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-chaos",
                 IconKind::Sparkles,
-                "弱网模拟",
+                crate::i18n::t("弱网模拟"),
                 format!("+{}ms / {}%", app_ref.config.chaos.delay_ms, app_ref.config.chaos.drop_percent),
                 on,
                 theme::sys_red(),
@@ -290,7 +290,7 @@ fn render_custom_tray_tile(
             control_center_tile(
                 "pop-tile-lan",
                 IconKind::Dns,
-                "局域网共享",
+                crate::i18n::t("局域网共享"),
                 app_ref.lan_ip.clone().unwrap_or_else(|| "0.0.0.0".into()),
                 on,
                 theme::sys_blue(),
@@ -451,9 +451,9 @@ impl Render for TrayPopoverView {
                                                                 theme::text_tertiary()
                                                             })
                                                             .child(if proxy_on {
-                                                                format!("运行中 · {} 活动连接", active_conns)
+                                                                crate::i18n::t1("运行中 · {0} 活动连接", &(active_conns))
                                                             } else {
-                                                                "已停止 · 点击开关启动".into()
+                                                                crate::i18n::t("已停止 · 点击开关启动").into()
                                                             }),
                                                     ),
                                             ),
@@ -495,7 +495,7 @@ impl Render for TrayPopoverView {
                                             )
                                             .children(exit_ip.clone().map(|ip| {
                                                 pill_badge(
-                                                    format!("出口 {}", ip),
+                                                    crate::i18n::t1("出口 {0}", &(ip)),
                                                     theme::sys_teal(),
                                                     theme::tint_teal(),
                                                 )
@@ -553,9 +553,9 @@ impl Render for TrayPopoverView {
                                     .flex()
                                     .flex_row()
                                     .gap_1()
-                                    .child(pop_mode_btn("pm-direct", "直接连接", ProxyMode::Direct, mode, app_ent.clone()))
-                                    .child(pop_mode_btn("pm-rule", "规则模式", ProxyMode::Rule, mode, app_ent.clone()))
-                                    .child(pop_mode_btn("pm-global", "全局代理", ProxyMode::Global, mode, app_ent.clone())),
+                                    .child(pop_mode_btn("pm-direct", crate::i18n::t("直接连接"), ProxyMode::Direct, mode, app_ent.clone()))
+                                    .child(pop_mode_btn("pm-rule", crate::i18n::t("规则模式"), ProxyMode::Rule, mode, app_ent.clone()))
+                                    .child(pop_mode_btn("pm-global", crate::i18n::t("全局代理"), ProxyMode::Global, mode, app_ent.clone())),
                             )
                             // 5. Optional Inline Policy Switcher (scrollable, all groups & up to 12 members)
                             .children(show_policy.then(|| {
@@ -642,10 +642,10 @@ impl Render for TrayPopoverView {
                             .items_center()
                             .justify_between()
                             .gap_1()
-                            .child(pop_footer_btn("pf-main", "主窗口", app_ent.clone(), Some(ActiveTab::Overview)))
-                            .child(pop_footer_btn("pf-cap", "抓包", app_ent.clone(), Some(ActiveTab::Capture)))
-                            .child(pop_footer_btn("pf-tk", "工具箱", app_ent.clone(), Some(ActiveTab::Toolkit)))
-                            .child(pop_footer_btn("pf-style", "外观", app_ent.clone(), Some(ActiveTab::Appearance)))
+                            .child(pop_footer_btn("pf-main", crate::i18n::t("主窗口"), app_ent.clone(), Some(ActiveTab::Overview)))
+                            .child(pop_footer_btn("pf-cap", crate::i18n::t("抓包"), app_ent.clone(), Some(ActiveTab::Capture)))
+                            .child(pop_footer_btn("pf-tk", crate::i18n::t("工具箱"), app_ent.clone(), Some(ActiveTab::Toolkit)))
+                            .child(pop_footer_btn("pf-style", crate::i18n::t("外观"), app_ent.clone(), Some(ActiveTab::Appearance)))
                             .child(
                                 div()
                                     .id("pf-quit")
@@ -657,7 +657,7 @@ impl Render for TrayPopoverView {
                                     .text_color(theme::sys_red())
                                     .cursor_pointer()
                                     .on_click(|_, _, cx| cx.quit())
-                                    .child("退出"),
+                                    .child(crate::i18n::t("退出")),
                             ),
                     ),
             )

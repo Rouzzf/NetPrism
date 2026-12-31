@@ -461,13 +461,13 @@ mod windows {
             let mitm_on = MITM_ON.load(Ordering::Relaxed);
             let mode = MODE_CODE.load(Ordering::Relaxed);
 
-            let open_w = to_wide("打开 NetPrism 主界面");
-            let proxy_w = to_wide("系统代理");
-            let rule_w = to_wide("规则模式 (Rule)");
-            let global_w = to_wide("全局模式 (Global)");
-            let direct_w = to_wide("直连模式 (Direct)");
-            let mitm_w = to_wide("HTTPS 抓包 (MITM)");
-            let quit_w = to_wide("退出 NetPrism");
+            let open_w = to_wide(crate::i18n::t("打开 NetPrism 主界面"));
+            let proxy_w = to_wide(crate::i18n::t("系统代理"));
+            let rule_w = to_wide(crate::i18n::t("规则模式 (Rule)"));
+            let global_w = to_wide(crate::i18n::t("全局模式 (Global)"));
+            let direct_w = to_wide(crate::i18n::t("直连模式 (Direct)"));
+            let mitm_w = to_wide(crate::i18n::t("HTTPS 抓包 (MITM)"));
+            let quit_w = to_wide(crate::i18n::t("退出 NetPrism"));
 
             AppendMenuW(menu, MF_STRING, CMD_OPEN, open_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -616,7 +616,7 @@ mod windows {
                     nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                     nid.u_callback_message = WM_TRAYICON;
                     nid.h_icon = LoadIconW(null_mut(), IDI_APPLICATION);
-                    copy_tip(&mut nid.sz_tip, "NetPrism · 未开启代理");
+                    copy_tip(&mut nid.sz_tip, crate::i18n::t("NetPrism · 未开启代理"));
                     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
                     hwnd_out.store(hwnd as usize, Ordering::SeqCst);
@@ -673,18 +673,14 @@ mod windows {
             );
 
             let mode_s = match mode {
-                ProxyMode::Rule => "规则",
-                ProxyMode::Global => "全局",
-                ProxyMode::Direct => "直连",
+                ProxyMode::Rule => crate::i18n::t("规则"),
+                ProxyMode::Global => crate::i18n::t("全局"),
+                ProxyMode::Direct => crate::i18n::t("直连"),
             };
             let tip = if !proxy_on {
-                "NetPrism · 待机".to_string()
+                crate::i18n::t("NetPrism · 待机").to_string()
             } else if compact_speed.is_empty() {
-                format!(
-                    "NetPrism · {}代理{}",
-                    mode_s,
-                    if mitm_on { " + MITM" } else { "" }
-                )
+                crate::i18n::t2("NetPrism · {0}代理{1}", &(mode_s), &(if mitm_on { " + MITM" } else { "" }))
             } else {
                 format!(
                     "NetPrism · {}{} · {}",

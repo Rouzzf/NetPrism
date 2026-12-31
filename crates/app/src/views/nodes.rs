@@ -59,12 +59,12 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .gap_4()
         // 1. Subscription Import & URL-Test Toolbar
         .child(inset_group(
-            "订阅导入与测速（对标 Clash Verge / Surge）",
+            crate::i18n::t("订阅导入与测速（对标 Clash Verge / Surge）"),
             Some(
                 if app.fetching_sub {
-                    "正在拉取远程订阅（支持 302 重定向 / gzip / br / HTTP2 / 代理回退）..."
+                    crate::i18n::t("正在拉取远程订阅（支持 302 重定向 / gzip / br / HTTP2 / 代理回退）...")
                 } else {
-                    "支持 Surge [Proxy]/[Proxy Group] · Clash YAML (含策略组) · sing-box JSON · VMess/SS/VLESS/HY2/TUIC"
+                    crate::i18n::t("支持 Surge [Proxy]/[Proxy Group] · Clash YAML (含策略组) · sing-box JSON · VMess/SS/VLESS/HY2/TUIC")
                 }
                 .into(),
             ),
@@ -82,7 +82,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .child(div().flex_1().child(app.sub_url_input.clone()))
                         .child(button_primary(
                             "btn-sub-import",
-                            if app.fetching_sub { "拉取中..." } else { "导入" },
+                            if app.fetching_sub { crate::i18n::t("拉取中...") } else { crate::i18n::t("导入") },
                             cx.listener(|this, _, _, cx| {
                                 this.import_subscription_input(cx);
                                 cx.notify();
@@ -90,7 +90,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-add-manual-node",
-                            "+ 添加节点",
+                            crate::i18n::t("+ 添加节点"),
                             cx.listener(|this, _, window, cx| {
                                 this.open_modal(ActiveModal::EditProxyNode(None), window, cx);
                                 cx.notify();
@@ -98,7 +98,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-add-policy-group",
-                            "+ 策略组",
+                            crate::i18n::t("+ 策略组"),
                             cx.listener(|this, _, window, cx| {
                                 this.open_modal(ActiveModal::EditPolicyGroup(None), window, cx);
                                 cx.notify();
@@ -107,11 +107,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .child(button_subtle(
                             "btn-latency-all",
                             if app.testing_latency {
-                                "测速中..."
+                                crate::i18n::t("测速中...")
                             } else if app.config.proxy_enabled {
-                                "URL-Test 测速"
+                                crate::i18n::t("URL-Test 测速")
                             } else {
-                                "TCP 测速"
+                                crate::i18n::t("TCP 测速")
                             },
                             cx.listener(|this, _, _, cx| {
                                 this.run_latency_test();
@@ -120,7 +120,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-unlock-probe",
-                            if app.unlock_running { "检测中..." } else { "AI / 流媒体解锁" },
+                            if app.unlock_running { crate::i18n::t("检测中...") } else { crate::i18n::t("AI / 流媒体解锁") },
                             cx.listener(|this, _, _, cx| {
                                 this.run_unlock_probe();
                                 cx.notify();
@@ -138,7 +138,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .child(div().flex_1().min_w(px(200.0)).child(app.sub_exclude_input.clone()))
                         .child(button_subtle(
                             "btn-sub-preset-exc",
-                            "预设过滤广告/到期",
+                            crate::i18n::t("预设过滤广告/到期"),
                             cx.listener(|this, _, _, cx| {
                                 let pat = "剩余|流量|过期|到期|官网|套餐|Traffic|Expire";
                                 this.sub_exclude_input
@@ -164,11 +164,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child(format!(
-                                    "解锁检测 ({} · {}):",
-                                    if rep.via_proxy { "代理" } else { "直连" },
-                                    rep.checked_at
-                                )),
+                                .child(crate::i18n::t2("解锁检测 ({0} · {1}):", &(if rep.via_proxy { crate::i18n::t("代理") } else { crate::i18n::t("直连") }), &(rep.checked_at))),
                         )
                         .children(rep.results.into_iter().map(|r| {
                             let (fg, bg) = match r.status {
@@ -200,7 +196,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
-                                .child("测速地址:"),
+                                .child(crate::i18n::t("测速地址:")),
                         )
                         .children(
                             [
@@ -260,8 +256,8 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         } else {
             let show_refresh_all = subs.len() > 1;
             inset_group(
-                format!("已导入订阅源 ({})", subs.len()),
-                Some("自动解析 subscription-userinfo 流量配额、到期时间与机场文件名".into()),
+                crate::i18n::t1("已导入订阅源 ({0})", &(subs.len())),
+                Some(crate::i18n::t("自动解析 subscription-userinfo 流量配额、到期时间与机场文件名").into()),
                 div()
                     .flex()
                     .flex_col()
@@ -279,11 +275,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_tertiary())
-                                    .child("更新订阅时自动同步替换旧节点并保留历史延迟"),
+                                    .child(crate::i18n::t("更新订阅时自动同步替换旧节点并保留历史延迟")),
                             )
                             .child(button_subtle(
                                 "btn-sub-refresh-all",
-                                if app.fetching_sub { "队列更新中..." } else { "全部更新" },
+                                if app.fetching_sub { crate::i18n::t("队列更新中...") } else { crate::i18n::t("全部更新") },
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_all_subscriptions();
                                     cx.notify();
@@ -304,7 +300,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         let rem_pct = ((1.0 - ratio) * 100.0).round() as u32;
                         let expire_label = if s.expire_unix > 0 {
                             chrono::DateTime::from_timestamp(s.expire_unix as i64, 0)
-                                .map(|dt| format!("到期 {}", dt.format("%Y-%m-%d")))
+                                .map(|dt| crate::i18n::t1("到期 {0}", &(dt.format("%Y-%m-%d"))))
                                 .unwrap_or_default()
                         } else {
                             String::new()
@@ -349,7 +345,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                             .child(s.name),
                                                     )
                                                     .child(pill_badge(
-                                                        format!("{} 节点", s.node_count),
+                                                        crate::i18n::t1("{0} 节点", &(s.node_count)),
                                                         theme::sys_blue(),
                                                         theme::tint_blue(),
                                                     ))
@@ -362,7 +358,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     }))
                                                     .children((s.update_interval_hours > 0).then(|| {
                                                         pill_badge(
-                                                            format!("{}h 更新", s.update_interval_hours),
+                                                            crate::i18n::t1("{0}h 更新", &(s.update_interval_hours)),
                                                             theme::text_secondary(),
                                                             theme::bg_pill(),
                                                         )
@@ -374,7 +370,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     .text_xs()
                                                     .truncate()
                                                     .text_color(theme::text_tertiary())
-                                                    .child(format!("{} · 上次 {}", s.url, s.last_updated)),
+                                                    .child(crate::i18n::t2("{0} · 上次 {1}", &(s.url), &(s.last_updated))),
                                             ),
                                     )
                                     .child(
@@ -385,7 +381,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             .gap_1p5()
                                             .child(button_subtle(
                                                 SharedString::from(format!("sub-ref-{}", s.id)),
-                                                "更新",
+                                                crate::i18n::t("更新"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.refresh_subscription(&sub_id_ref);
                                                     cx.notify();
@@ -393,7 +389,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             ))
                                             .child(button_subtle(
                                                 SharedString::from(format!("sub-pxref-{}", s.id)),
-                                                "代理更新",
+                                                crate::i18n::t("代理更新"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.refresh_subscription_via_proxy(&sub_id_px);
                                                     cx.notify();
@@ -401,7 +397,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             ))
                                             .child(button_danger_ghost(
                                                 SharedString::from(format!("sub-del-{}", s.id)),
-                                                "删",
+                                                crate::i18n::t("删"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.delete_subscription(&sub_id_del);
                                                     cx.notify();
@@ -443,12 +439,8 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             .font_family(mono_font())
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
-                                            .child(format!(
-                                                "已用 {} / 总计 {}",
-                                                format_bytes(used),
-                                                format_bytes(s.total_bytes)
-                                            ))
-                                            .child(format!("剩余 {}%", rem_pct)),
+                                            .child(crate::i18n::t2("已用 {0} / 总计 {1}", &(format_bytes(used)), &(format_bytes(s.total_bytes))))
+                                            .child(crate::i18n::t1("剩余 {0}%", &(rem_pct))),
                                     )
                             }))
                     })),
@@ -465,7 +457,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 .border_color(theme::border_hairline())
                 .text_xs()
                 .text_color(theme::text_secondary())
-                .child("当前为纯净配置，尚未添加代理节点。请在上方粘贴订阅链接（https://）或 Surge [Proxy] / Clash YAML / sing-box JSON / 节点 URI 后点击「导入」或按回车。")
+                .child(crate::i18n::t("当前为纯净配置，尚未添加代理节点。请在上方粘贴订阅链接（https://）或 Surge [Proxy] / Clash YAML / sing-box JSON / 节点 URI 后点击「导入」或按回车。"))
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -480,7 +472,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 .child(div().flex_1().child(app.node_search_input.clone()))
                 .child(button_subtle(
                     "btn-node-sort",
-                    format!("排序: {}", sort_mode.label()),
+                    crate::i18n::t1("排序: {0}", &(sort_mode.label())),
                     cx.listener(|this, _, _, cx| {
                         this.node_sort_mode = this.node_sort_mode.next();
                         cx.notify();
@@ -489,7 +481,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 .child(if hide_timeout {
                     button_primary(
                         "btn-node-hide-to",
-                        "✓ 隐藏超时",
+                        crate::i18n::t("✓ 隐藏超时"),
                         cx.listener(|this, _, _, cx| {
                             this.node_hide_timeout = !this.node_hide_timeout;
                             cx.notify();
@@ -499,7 +491,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 } else {
                     button_subtle(
                         "btn-node-hide-to",
-                        "隐藏超时",
+                        crate::i18n::t("隐藏超时"),
                         cx.listener(|this, _, _, cx| {
                             this.node_hide_timeout = !this.node_hide_timeout;
                             cx.notify();
@@ -520,7 +512,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_secondary())
-                        .child(format!("策略组 (Policy Groups · {})", groups.len())),
+                        .child(crate::i18n::t1("策略组 (Policy Groups · {0})", &(groups.len()))),
                 )
                 .children(groups.into_iter().map(|group| {
                     let gid = group.id.clone();
@@ -619,26 +611,22 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 .child(group.tag),
                                         )
                                         .child(pill_badge(
-                                            group.kind.label(),
+                                            crate::i18n::policy_group_kind_label(group.kind),
                                             theme::sys_teal(),
                                             theme::tint_teal(),
                                         ))
                                         .children(has_filter.then(|| {
                                             pill_badge(
-                                                format!("筛选: {}", inc_badge),
+                                                crate::i18n::t1("筛选: {0}", &(inc_badge)),
                                                 theme::sys_indigo(),
                                                 theme::tint_indigo(),
                                             )
                                         }))
                                         .child(pill_badge(
                                             if is_auto_grp {
-                                                format!(
-                                                    "自动选中: {} ({} 项)",
-                                                    live_now.as_deref().unwrap_or(selected.as_str()),
-                                                    members.len()
-                                                )
+                                                crate::i18n::t2("自动选中: {0} ({1} 项)", &(live_now.as_deref().unwrap_or(selected.as_str())), &(members.len()))
                                             } else {
-                                                format!("当前: {} ({} 项)", selected, members.len())
+                                                crate::i18n::t2("当前: {0} ({1} 项)", &(selected), &(members.len()))
                                             },
                                             theme::sys_green(),
                                             theme::tint_green(),
@@ -652,7 +640,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .gap_1p5()
                                         .child(button_subtle(
                                             SharedString::from(format!("grp-test-{}", group.id)),
-                                            "测速",
+                                            crate::i18n::t("测速"),
                                             cx.listener(move |this, _, _, cx| {
                                                 this.run_group_latency_test(&gid_test);
                                                 cx.notify();
@@ -660,7 +648,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         ))
                                         .child(button_subtle(
                                             SharedString::from(format!("grp-best-{}", group.id)),
-                                            "选最快",
+                                            crate::i18n::t("选最快"),
                                             cx.listener(move |this, _, _, cx| {
                                                 this.auto_select_fastest_in_group(&gid_best);
                                                 cx.notify();
@@ -668,7 +656,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         ))
                                         .child(button_subtle(
                                             SharedString::from(format!("grp-edit-{}", group.id)),
-                                            "编辑",
+                                            crate::i18n::t("编辑"),
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_modal(
                                                     ActiveModal::EditPolicyGroup(Some(gid_edit.clone())),
@@ -680,7 +668,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         ))
                                         .child(button_subtle(
                                             SharedString::from(format!("grp-def-{}", group.id)),
-                                            if is_default_grp { "默认出站" } else { "设为默认" },
+                                            if is_default_grp { crate::i18n::t("默认出站") } else { crate::i18n::t("设为默认") },
                                             cx.listener(move |this, _, _, cx| {
                                                 this.set_default_outbound(&tag_set);
                                                 cx.notify();
@@ -689,7 +677,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .children(can_delete_grp.then(|| {
                                             button_danger_ghost(
                                                 SharedString::from(format!("grp-del-{}", group.id)),
-                                                "删组",
+                                                crate::i18n::t("删组"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.delete_policy_group(&gid_del);
                                                     cx.notify();
@@ -788,16 +776,16 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
-                                .child(format!("全部节点 ({})", nodes.len())),
+                                .child(crate::i18n::t1("全部节点 ({0})", &(nodes.len()))),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_tertiary())
                                 .child(if app.config.proxy_enabled {
-                                    "点击卡片设为默认出站 · 延迟为 Clash API 真实 URL-Test"
+                                    crate::i18n::t("点击卡片设为默认出站 · 延迟为 Clash API 真实 URL-Test")
                                 } else {
-                                    "点击卡片设为默认出站 · 开启代理核心后可真实 URL-Test"
+                                    crate::i18n::t("点击卡片设为默认出站 · 开启代理核心后可真实 URL-Test")
                                 }),
                         ),
                 )
@@ -951,7 +939,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                                 "copy-node-{}",
                                                                 node.id
                                                             )),
-                                                            "复制",
+                                                            crate::i18n::t("复制"),
                                                             cx.listener(move |this, _, _, cx| {
                                                                 cx.stop_propagation();
                                                                 this.copy_node_uri(&copy_id, cx);
@@ -963,7 +951,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                                 "edit-node-{}",
                                                                 node.id
                                                             )),
-                                                            "编辑",
+                                                            crate::i18n::t("编辑"),
                                                             cx.listener(move |this, _, window, cx| {
                                                                 cx.stop_propagation();
                                                                 this.open_modal(
@@ -981,7 +969,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                                 "del-node-{}",
                                                                 node.id
                                                             )),
-                                                            "删",
+                                                            crate::i18n::t("删"),
                                                             cx.listener(move |this, _, _, cx| {
                                                                 cx.stop_propagation();
                                                                 this.delete_node(&del_id);
@@ -993,7 +981,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme::text_tertiary())
-                                                        .child("内置")
+                                                        .child(crate::i18n::t("内置"))
                                                         .into_any_element()
                                                 }),
                                         )

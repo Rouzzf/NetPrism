@@ -10,9 +10,9 @@ use crate::theme;
 use anyhow::Result;
 use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Window};
 use netprism_core::{
-    AccentColor, AppConfig, AppMatcher, AppRule, BreakpointRule, CronScript, DnsStrategy,
-    HostEntry, InboundMode, PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode, ProxyNode,
-    ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler,
+    AccentColor, AppConfig, AppLocale, AppMatcher, AppRule, BreakpointRule, CronScript,
+    DnsStrategy, HostEntry, InboundMode, PolicyGroup, PolicyGroupKind, ProfileStore, ProxyMode,
+    ProxyNode, ProxyProtocol, RewriteRule, RouteRule, RuleEvalResult, RuleKind, SingBoxCompiler,
     SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle, apply_subscription_pipeline,
     default_sidebar_items, evaluate_route, export_surge_conf, format_node_uri,
     normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
@@ -184,9 +184,9 @@ pub enum NodeSortMode {
 impl NodeSortMode {
     pub fn label(&self) -> &'static str {
         match self {
-            NodeSortMode::Default => "默认顺序",
-            NodeSortMode::LatencyAsc => "按延迟",
-            NodeSortMode::NameAsc => "按名称",
+            NodeSortMode::Default => crate::i18n::t("默认顺序"),
+            NodeSortMode::LatencyAsc => crate::i18n::t("按延迟"),
+            NodeSortMode::NameAsc => crate::i18n::t("按名称"),
         }
     }
 
@@ -631,10 +631,7 @@ fn recover_stale_proxy_on_startup(
     let _ = std::fs::remove_file(&lock);
     ACTIVE_SYS_PROXY_ON.store(false, Ordering::SeqCst);
     ACTIVE_SYS_PROXY_PORT.store(port, Ordering::SeqCst);
-    Some(format!(
-        "检测到上次异常退出残留的系统代理锁 (:{})，已自动关闭系统代理以防断网",
-        port
-    ))
+    Some(crate::i18n::t1("检测到上次异常退出残留的系统代理锁 (:{0})，已自动关闭系统代理以防断网", &(port)))
 }
 
 /// Installs a global panic hook that restores OS proxy settings, removes `proxy.active.lock`,
@@ -675,6 +672,7 @@ impl NetPrismApp {
         let data_dir = default_data_dir();
         let profile_store = ProfileStore::load_or_init(&data_dir);
         let mut config = profile_store.load_profile(&data_dir, &profile_store.active_id);
+        crate::i18n::set_locale(config.ui.locale);
         let stale_proxy_notice = recover_stale_proxy_on_startup(
             &data_dir,
             config.mixed_port,
@@ -728,14 +726,10 @@ impl NetPrismApp {
         log_hub.push(
             "System",
             LogLevel::Info,
-            format!(
-                "NetPrism 启动 · Profile [{}] · sing-box {}",
-                profile_store.active_name(),
-                singbox_path
+            crate::i18n::t2("NetPrism 启动 · Profile [{0}] · sing-box {1}", &(profile_store.active_name()), &(singbox_path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未检测到".into())
-            ),
+                    .unwrap_or_else(|| crate::i18n::t("未检测到").into()))),
         );
         let rewrite_rules = Arc::new(RwLock::new(Vec::new()));
         let breakpoint_rules = Arc::new(RwLock::new(config.breakpoint_rules.clone()));
@@ -814,7 +808,7 @@ impl NetPrismApp {
         let app_weak = cx.entity().downgrade();
         let sub_url_input = cx.new(|cx| {
             TextField::new(
-                "粘贴 Surge [Proxy] / Clash YAML / 订阅 URL / 节点链接... (支持 Cmd+A / 双击全选)",
+                crate::i18n::t("粘贴 Surge [Proxy] / Clash YAML / 订阅 URL / 节点链接... (支持 Cmd+A / 双击全选)"),
                 "",
                 cx,
             )
@@ -845,7 +839,7 @@ impl NetPrismApp {
             cx.new(|cx| TextField::new("匹配域名后缀，如 corp.internal", "", cx));
         let sgmodule_input = cx.new(|cx| {
             TextField::new(
-                "粘贴完整 Surge .sgmodule 内容 (#!name / [Rule] / [URL Rewrite] / [MITM] / [Script])",
+                crate::i18n::t("粘贴完整 Surge .sgmodule 内容 (#!name / [Rule] / [URL Rewrite] / [MITM] / [Script])"),
                 "",
                 cx,
             )
@@ -863,7 +857,7 @@ impl NetPrismApp {
         let cron_name_input = cx.new(|cx| TextField::new("脚本名称，如 每日状态检查", "", cx));
         let cron_script_input = cx.new(|cx| {
             TextField::new(
-                "JS 代码 (支持 $persistentStore / $notification.post / console.log)",
+                crate::i18n::t("JS 代码 (支持 $persistentStore / $notification.post / console.log)"),
                 r#"const n = Number($persistentStore.read("runs") || "0") + 1; $persistentStore.write(String(n), "runs"); console.log("ok #" + n); $done();"#,
                 cx,
             )
@@ -872,7 +866,7 @@ impl NetPrismApp {
             cx.new(|cx| TextField::new("筛选域名 / 路径 / 状态码...", "", cx));
         let wireshark_filter_input = cx.new(|cx| {
             TextField::new(
-                "显示过滤器: app == Chrome && port == 443 | tcp | udp | dns | tls | quic | ip == 1.1.1.1",
+                crate::i18n::t("显示过滤器: app == Chrome && port == 443 | tcp | udp | dns | tls | quic | ip == 1.1.1.1"),
                 "",
                 cx,
             )
@@ -935,7 +929,7 @@ impl NetPrismApp {
         let w_rep = cx.entity().downgrade();
         let rep_url_input = cx.new(|cx| {
             TextField::new(
-                "完整 URL (https://api.example.com/v1/test)",
+                crate::i18n::t("完整 URL (https://api.example.com/v1/test)"),
                 "https://httpbin.org/get",
                 cx,
             )
@@ -950,14 +944,14 @@ impl NetPrismApp {
         let rep_body_input = cx.new(|cx| TextField::new("请求 Body (JSON / Form / 文本)", "", cx));
         let tun_exclude_input = cx.new(|cx| {
             TextField::new(
-                "CIDR 逗号分隔",
+                crate::i18n::t("CIDR 逗号分隔"),
                 config.tun.route_exclude_address.join(", "),
                 cx,
             )
         });
         let tun_bypass_ports_input = cx.new(|cx| {
             TextField::new(
-                "免 Sniff 端口逗号分隔",
+                crate::i18n::t("免 Sniff 端口逗号分隔"),
                 config
                     .tun
                     .bypass_sniff_ports
@@ -984,7 +978,7 @@ impl NetPrismApp {
         let bp_path_input = cx.new(|cx| TextField::new("断点 Path，如 /mock/bp", "", cx));
         let bp_override_body_input = cx.new(|cx| {
             TextField::new(
-                "伪造响应 JSON (点击「伪造响应 200」时使用)",
+                crate::i18n::t("伪造响应 JSON (点击「伪造响应 200」时使用)"),
                 r#"{"status":"modified_by_breakpoint"}"#,
                 cx,
             )
@@ -1009,7 +1003,7 @@ impl NetPrismApp {
             cx.new(|cx| TextField::new("Body 替换为 (如 \"vip\":true)", "", cx));
         let rw_script_input = cx.new(|cx| {
             TextField::new(
-                "Surge JS 或 DSL，如 let o=JSON.parse($response.body); o.vip=true; $done({body:JSON.stringify(o)});",
+                crate::i18n::t("Surge JS 或 DSL，如 let o=JSON.parse($response.body); o.vip=true; $done({body:JSON.stringify(o)});"),
                 "",
                 cx,
             )
@@ -1028,7 +1022,7 @@ impl NetPrismApp {
         let w_diag = cx.entity().downgrade();
         let diag_host_input = cx.new(|cx| {
             TextField::new(
-                "输入域名或 IP，例如 www.google.com 或 1.1.1.1",
+                crate::i18n::t("输入域名或 IP，例如 www.google.com 或 1.1.1.1"),
                 "www.apple.com",
                 cx,
             )
@@ -1206,7 +1200,7 @@ impl NetPrismApp {
             data_dir,
             singbox_path,
             compiled_json: String::new(),
-            status_banner: stale_proxy_notice.unwrap_or_else(|| "就绪".into()),
+            status_banner: stale_proxy_notice.unwrap_or_else(|| crate::i18n::t("就绪").into()),
             show_config_preview: false,
             selected_capture_id: None,
             selected_app_rule_id,
@@ -1681,7 +1675,7 @@ impl NetPrismApp {
                         app.last_bp_count = bp_list.len();
                         if !bp_list.is_empty() {
                             app.status_banner =
-                                format!("有 {} 个请求命中断点等待处理", bp_list.len());
+                                crate::i18n::t1("有 {0} 个请求命中断点等待处理", &(bp_list.len()));
                         }
                         app.pending_breakpoints = bp_list;
                         changed = true;
@@ -1745,7 +1739,7 @@ impl NetPrismApp {
                     {
                         if !running && app.config.proxy_enabled {
                             let err_msg = err_opt
-                                .unwrap_or_else(|| "sing-box 进程已意外终止".into());
+                                .unwrap_or_else(|| crate::i18n::t("sing-box 进程已意外终止").into());
                             app.config.proxy_enabled = false;
                             app.proxy_started_at = None;
                             app.egress_socks_enabled
@@ -1766,7 +1760,7 @@ impl NetPrismApp {
                                 });
                             }
                             app.log_hub.push("System", LogLevel::Error, err_msg.clone());
-                            app.push_toast(ToastLevel::Error, format!("核心已停止: {}", err_msg));
+                            app.push_toast(ToastLevel::Error, crate::i18n::t1("核心已停止: {0}", &(err_msg)));
                             app.recompile_inner(false);
                             changed = true;
                         }
@@ -1789,7 +1783,7 @@ impl NetPrismApp {
                             } else {
                                 ToastLevel::Warn
                             },
-                            format!("全链路自检完成: {}/{} 项正常", ok_cnt, total),
+                            crate::i18n::t2("全链路自检完成: {0}/{1} 项正常", &(ok_cnt), &(total)),
                         );
                         changed = true;
                     }
@@ -1820,7 +1814,7 @@ impl NetPrismApp {
                     {
                         app.diag_running = false;
                         app.diag_output = report;
-                        app.status_banner = "网络诊断完成".into();
+                        app.status_banner = crate::i18n::t("网络诊断完成").into();
                         changed = true;
                     }
 
@@ -1836,11 +1830,7 @@ impl NetPrismApp {
                         app.net_interfaces = ifaces;
                         app.routing_table = rt;
                         app.conflict_checks = checks;
-                        app.status_banner = format!(
-                            "网络雷达已刷新: {} 个监听端口 · {} 个网卡接口",
-                            app.listening_ports.len(),
-                            app.net_interfaces.len()
-                        );
+                        app.status_banner = crate::i18n::t2("网络雷达已刷新: {0} 个监听端口 · {1} 个网卡接口", &(app.listening_ports.len()), &(app.net_interfaces.len()));
                         changed = true;
                     }
                     if let Some(report) = app
@@ -1851,7 +1841,7 @@ impl NetPrismApp {
                     {
                         app.dns_lab_running = false;
                         app.dns_lab_report = Some(report);
-                        app.status_banner = "多源并行 DNS 对比完成".into();
+                        app.status_banner = crate::i18n::t("多源并行 DNS 对比完成").into();
                         changed = true;
                     }
                     if let Some(res) = app
@@ -1862,7 +1852,7 @@ impl NetPrismApp {
                     {
                         app.tls_running = false;
                         app.tls_result = Some(res);
-                        app.status_banner = "TLS 深度体检完成".into();
+                        app.status_banner = crate::i18n::t("TLS 深度体检完成").into();
                         changed = true;
                     }
                     if let Some(res) = app
@@ -1872,7 +1862,7 @@ impl NetPrismApp {
                         .and_then(|mut s| s.take())
                     {
                         app.scan_running = false;
-                        app.status_banner = format!("端口扫描完成：发现 {} 个开放端口", res.len());
+                        app.status_banner = crate::i18n::t1("端口扫描完成：发现 {0} 个开放端口", &(res.len()));
                         app.scan_results = res;
                         changed = true;
                     }
@@ -1884,7 +1874,7 @@ impl NetPrismApp {
                     {
                         app.trace_running = false;
                         app.trace_output = out;
-                        app.status_banner = "路由追踪完成".into();
+                        app.status_banner = crate::i18n::t("路由追踪完成").into();
                         changed = true;
                     }
                     if let Some(res) = app
@@ -1903,9 +1893,9 @@ impl NetPrismApp {
                                 r.response_text,
                                 r.response_hex
                             ),
-                            Err(e) => format!("Socket 错误: {}", e),
+                            Err(e) => crate::i18n::t1("Socket 错误: {0}", &(e)),
                         };
-                        app.status_banner = "Socket 通信完成".into();
+                        app.status_banner = crate::i18n::t("Socket 通信完成").into();
                         changed = true;
                     }
                     if let Some(res) = app
@@ -1919,12 +1909,9 @@ impl NetPrismApp {
                             if let Some(Ok(ref prev)) = app.rep_response {
                                 app.rep_prev_body = Some(prev.body.clone());
                             }
-                            app.status_banner = format!(
-                                "Repeater 响应: HTTP {} · {} ms · {} B",
-                                ok_r.status, ok_r.duration_ms, ok_r.size_bytes
-                            );
+                            app.status_banner = crate::i18n::t3("Repeater 响应: HTTP {0} · {1} ms · {2} B", &(ok_r.status), &(ok_r.duration_ms), &(ok_r.size_bytes));
                         } else if let Err(ref e) = res {
-                            app.status_banner = format!("Repeater 请求失败: {}", e);
+                            app.status_banner = crate::i18n::t1("Repeater 请求失败: {0}", &(e));
                         }
                         app.rep_response = Some(res);
                         changed = true;
@@ -2022,7 +2009,7 @@ impl NetPrismApp {
                             }
                         }
                         app.testing_latency = false;
-                        app.status_banner = "节点延迟测速已完成".into();
+                        app.status_banner = crate::i18n::t("节点延迟测速已完成").into();
                         app.recompile();
                         changed = true;
                     }
@@ -2046,7 +2033,7 @@ impl NetPrismApp {
                                 }
                             }
                             Err(err) => {
-                                let msg = format!("订阅拉取失败: {}", err);
+                                let msg = crate::i18n::t1("订阅拉取失败: {0}", &(err));
                                 app.log_hub.push("System", LogLevel::Error, msg.clone());
                                 app.sub_last_feedback = Some((msg.clone(), true));
                                 app.status_banner = msg;
@@ -2072,20 +2059,22 @@ impl NetPrismApp {
                                 app.log_hub.push(
                                     "System",
                                     LogLevel::Info,
-                                    format!(
-                                        "远程 .sgmodule 已导入 [{}] (规则 {} / 改写 {} / 定时脚本 {})",
-                                        mname,
-                                        module.rules.len(),
-                                        module.rewrite_rules.len(),
-                                        module.cron_scripts.len()
+                                    crate::i18n::tf(
+                                        "远程 .sgmodule 已导入 [{0}] (规则 {1} / 改写 {2} / 定时脚本 {3})",
+                                        &[
+                                            &mname,
+                                            &module.rules.len().to_string(),
+                                            &module.rewrite_rules.len().to_string(),
+                                            &module.cron_scripts.len().to_string(),
+                                        ],
                                     ),
                                 );
                                 app.config.modules.insert(0, module);
-                                app.status_banner = format!("已导入远程 Surge 模块: {}", mname);
+                                app.status_banner = crate::i18n::t1("已导入远程 Surge 模块: {0}", &(mname));
                                 app.recompile();
                             }
                             Err(err) => {
-                                app.status_banner = format!("远程模块导入失败: {}", err);
+                                app.status_banner = crate::i18n::t1("远程模块导入失败: {0}", &(err));
                             }
                         }
                         changed = true;
@@ -2165,7 +2154,7 @@ impl NetPrismApp {
                             app.log_hub.push(
                                 "System",
                                 LogLevel::Info,
-                                format!("触发 {} 个订阅源定时自动更新", due_subs.len()),
+                                crate::i18n::t1("触发 {0} 个订阅源定时自动更新", &(due_subs.len())),
                             );
                             let mut q: std::collections::VecDeque<String> = due_subs.into_iter().collect();
                             if let Some(first) = q.pop_front() {
@@ -2183,10 +2172,7 @@ impl NetPrismApp {
                         .and_then(|mut s| s.take())
                     {
                         app.checking_exit_ip = false;
-                        app.status_banner = format!(
-                            "出口 IP 检测完成: 直连 {} / 代理 {}",
-                            info.direct_ip, info.proxy_ip
-                        );
+                        app.status_banner = crate::i18n::t2("出口 IP 检测完成: 直连 {0} / 代理 {1}", &(info.direct_ip), &(info.proxy_ip));
                         app.exit_ip_info = Some(info);
                         changed = true;
                     }
@@ -2196,7 +2182,7 @@ impl NetPrismApp {
                         let ok_n = rep.results.iter().filter(|r| r.status == netprism_mitm::UnlockStatus::Unlocked).count();
                         app.push_toast(
                             ToastLevel::Success,
-                            format!("AI / 流媒体解锁检测完成：{}/{} 项解锁", ok_n, rep.results.len()),
+                            crate::i18n::t2("AI / 流媒体解锁检测完成：{0}/{1} 项解锁", &(ok_n), &(rep.results.len())),
                         );
                         app.unlock_report = Some(rep);
                         changed = true;
@@ -2205,7 +2191,12 @@ impl NetPrismApp {
                         app.mtr_running = false;
                         app.push_toast(
                             ToastLevel::Info,
-                            format!("MTR 检测完成：{} (丢包 {:.0}% · {} 跳)", rep.target, rep.loss_pct, rep.hops.len()),
+                            crate::i18n::t3(
+                                "MTR 检测完成：{0} (丢包 {1}% · {2} 跳)",
+                                &rep.target,
+                                &format!("{:.0}", rep.loss_pct),
+                                &rep.hops.len(),
+                            ),
                         );
                         app.mtr_report = Some(rep);
                         changed = true;
@@ -2213,24 +2204,24 @@ impl NetPrismApp {
                     if let Some(res) = app.waterfall_slot.write().ok().and_then(|mut s| s.take()) {
                         app.waterfall_running = false;
                         app.waterfall_report = Some(res);
-                        app.status_banner = "HTTP 耗时瀑布与安全头审计完成".into();
+                        app.status_banner = crate::i18n::t("HTTP 耗时瀑布与安全头审计完成").into();
                         changed = true;
                     }
                     if let Some(res) = app.bench_slot.write().ok().and_then(|mut s| s.take()) {
                         app.bench_running = false;
                         app.bench_report = Some(res);
-                        app.status_banner = "HTTP 并发压测完成".into();
+                        app.status_banner = crate::i18n::t("HTTP 并发压测完成").into();
                         changed = true;
                     }
                     if let Some(res) = app.rdap_slot.write().ok().and_then(|mut s| s.take()) {
                         app.rdap_running = false;
                         app.rdap_result = Some(res);
-                        app.status_banner = "RDAP / WHOIS 查询完成".into();
+                        app.status_banner = crate::i18n::t("RDAP / WHOIS 查询完成").into();
                         changed = true;
                     }
                     if let Some(hosts) = app.lan_scan_slot.write().ok().and_then(|mut s| s.take()) {
                         app.lan_scanning = false;
-                        app.status_banner = format!("局域网发现完成：找到 {} 台活跃设备", hosts.len());
+                        app.status_banner = crate::i18n::t1("局域网发现完成：找到 {0} 台活跃设备", &(hosts.len()));
                         app.lan_hosts = hosts;
                         changed = true;
                     }
@@ -2239,10 +2230,10 @@ impl NetPrismApp {
                         match res {
                             Ok(h) => {
                                 app.ws_handle = Some(h);
-                                app.push_toast(ToastLevel::Success, "WebSocket 已连接");
+                                app.push_toast(ToastLevel::Success, crate::i18n::t("WebSocket 已连接"));
                             }
                             Err(e) => {
-                                app.push_toast(ToastLevel::Error, format!("WS 连接失败: {}", e));
+                                app.push_toast(ToastLevel::Error, crate::i18n::t1("WS 连接失败: {0}", &(e)));
                             }
                         }
                         changed = true;
@@ -2252,10 +2243,10 @@ impl NetPrismApp {
                         match res {
                             Ok(h) => {
                                 app.sse_handle = Some(h);
-                                app.push_toast(ToastLevel::Success, "SSE 流监听已建立");
+                                app.push_toast(ToastLevel::Success, crate::i18n::t("SSE 流监听已建立"));
                             }
                             Err(e) => {
-                                app.push_toast(ToastLevel::Error, format!("SSE 连接失败: {}", e));
+                                app.push_toast(ToastLevel::Error, crate::i18n::t1("SSE 连接失败: {0}", &(e)));
                             }
                         }
                         changed = true;
@@ -2327,7 +2318,7 @@ impl NetPrismApp {
                                     .insert(c.id.clone(), (c.upload_bytes, c.download_bytes));
 
                                 let proc_key = if c.process.trim().is_empty() {
-                                    "未知进程".to_string()
+                                    crate::i18n::t("未知进程").to_string()
                                 } else {
                                     c.process.clone()
                                 };
@@ -2593,14 +2584,14 @@ impl NetPrismApp {
                         self.override_last_error = None;
                         return (val, overridden);
                     } else {
-                        let msg = "覆写脚本输出不是有效 JSON".to_string();
+                        let msg = crate::i18n::t("覆写脚本输出不是有效 JSON").to_string();
                         self.override_last_error = Some(msg.clone());
                         self.push_toast(ToastLevel::Error, msg);
                     }
                 }
                 Err(err) => {
                     self.override_last_error = Some(err.clone());
-                    self.push_toast(ToastLevel::Error, format!("覆写脚本错误: {}", err));
+                    self.push_toast(ToastLevel::Error, crate::i18n::t1("覆写脚本错误: {0}", &(err)));
                 }
             }
         } else {
@@ -2661,9 +2652,9 @@ impl NetPrismApp {
                 .await
                 {
                     let (msg, failed) = match resp {
-                        DaemonResponse::Ok { message } => (format!("[热重载] {}", message), false),
-                        DaemonResponse::Error { message } => (format!("[热重载失败] {}", message), true),
-                        _ => ("配置已热重载".into(), false),
+                        DaemonResponse::Ok { message } => (crate::i18n::t1("[热重载] {0}", &(message)), false),
+                        DaemonResponse::Error { message } => (crate::i18n::t1("[热重载失败] {0}", &(message)), true),
+                        _ => (crate::i18n::t("配置已热重载").into(), false),
                     };
                     if !failed {
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2680,7 +2671,7 @@ impl NetPrismApp {
             }
             let mut guard = sup.lock().await;
             let (msg, failed) = match guard.reload(&val).await {
-                Ok(()) => ("sing-box 配置已热重载生效".into(), false),
+                Ok(()) => (crate::i18n::t("sing-box 配置已热重载生效").into(), false),
                 Err(e) => (e.to_string(), true),
             };
             if let Ok(mut g) = msg_slot.write() {
@@ -2712,7 +2703,7 @@ impl NetPrismApp {
         match target {
             PickerTarget::DefaultOutbound => {
                 self.config.default_outbound = tag.to_string();
-                self.status_banner = format!("默认出站已设为: {}", tag);
+                self.status_banner = crate::i18n::t1("默认出站已设为: {0}", &(tag));
             }
             PickerTarget::AppRule(id) => {
                 if let Some(r) = self.config.app_rules.iter_mut().find(|r| r.id == id) {
@@ -2767,37 +2758,34 @@ impl NetPrismApp {
     pub fn toggle_tun_bypass_sniff(&mut self) {
         self.config.tun.bypass_sniff_server_first = !self.config.tun.bypass_sniff_server_first;
         self.status_banner = if self.config.tun.bypass_sniff_server_first {
-            "已开启防死锁保护：Termius/SSH/MySQL/Redis 免 Sniff".into()
+            crate::i18n::t("已开启防死锁保护：Termius/SSH/MySQL/Redis 免 Sniff").into()
         } else {
-            "已关闭服务端先发包协议免 Sniff 保护".into()
+            crate::i18n::t("已关闭服务端先发包协议免 Sniff 保护").into()
         };
         self.recompile();
     }
 
     pub fn toggle_tun_private_direct(&mut self) {
         self.config.tun.direct_private_ip = !self.config.tun.direct_private_ip;
-        self.status_banner = "私有网段直连策略已更新".into();
+        self.status_banner = crate::i18n::t("私有网段直连策略已更新").into();
         self.recompile();
     }
 
     pub fn toggle_tun_strict_route(&mut self) {
         self.config.tun.strict_route = !self.config.tun.strict_route;
-        self.status_banner = format!(
-            "TUN strict_route 已{}",
-            if self.config.tun.strict_route { "开启" } else { "关闭（推荐，防 VPN/Docker/沙盒冲突）" }
-        );
+        self.status_banner = crate::i18n::t1("TUN strict_route 已{0}", &(if self.config.tun.strict_route { crate::i18n::t("开启") } else { crate::i18n::t("关闭（推荐，防 VPN/Docker/沙盒冲突）") }));
         self.recompile();
     }
 
     pub fn set_tun_stack(&mut self, stack: &str) {
         self.config.tun.stack = stack.to_string();
-        self.status_banner = format!("TUN 协议栈已设为 {}", stack);
+        self.status_banner = crate::i18n::t1("TUN 协议栈已设为 {0}", &(stack));
         self.recompile();
     }
 
     pub fn set_tun_mtu(&mut self, mtu: u32) {
         self.config.tun.mtu = mtu;
-        self.status_banner = format!("TUN MTU 已设为 {}", mtu);
+        self.status_banner = crate::i18n::t1("TUN MTU 已设为 {0}", &(mtu));
         self.recompile();
     }
 
@@ -2819,7 +2807,7 @@ impl NetPrismApp {
             .collect();
         self.config.tun.route_exclude_address = excludes;
         self.config.tun.bypass_sniff_ports = ports;
-        self.status_banner = "已保存 TUN 路由排除网段与免 Sniff 端口".into();
+        self.status_banner = crate::i18n::t("已保存 TUN 路由排除网段与免 Sniff 端口").into();
         self.recompile();
     }
 
@@ -2829,7 +2817,7 @@ impl NetPrismApp {
             "export HTTP_PROXY=http://127.0.0.1:{p} HTTPS_PROXY=http://127.0.0.1:{p} ALL_PROXY=socks5h://127.0.0.1:{p} NO_PROXY=localhost,127.0.0.1,::1,.local,.lan,.internal,.orb.local,.ts.net,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
         );
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-        self.status_banner = "已复制终端代理环境变量（含完整内网 NO_PROXY 白名单）".into();
+        self.status_banner = crate::i18n::t("已复制终端代理环境变量（含完整内网 NO_PROXY 白名单）").into();
     }
 
     // ---- Network Conditioning / Chaos Engine ----
@@ -2837,9 +2825,9 @@ impl NetPrismApp {
     pub fn toggle_chaos(&mut self) {
         self.config.chaos.enabled = !self.config.chaos.enabled;
         self.status_banner = if self.config.chaos.enabled {
-            "弱网 / 混沌模拟已开启".into()
+            crate::i18n::t("弱网 / 混沌模拟已开启").into()
         } else {
-            "弱网 / 混沌模拟已关闭（恢复正常网络）".into()
+            crate::i18n::t("弱网 / 混沌模拟已关闭（恢复正常网络）").into()
         };
         self.recompile();
     }
@@ -2869,12 +2857,7 @@ impl NetPrismApp {
             .parse::<u8>()
             .unwrap_or(0)
             .min(100);
-        self.status_banner = format!(
-            "已更新弱网参数: +{}ms · {}KB/s · 丢包 {}%",
-            self.config.chaos.delay_ms,
-            self.config.chaos.bandwidth_kbps,
-            self.config.chaos.drop_percent
-        );
+        self.status_banner = crate::i18n::t3("已更新弱网参数: +{0}ms · {1}KB/s · 丢包 {2}%", &(self.config.chaos.delay_ms), &(self.config.chaos.bandwidth_kbps), &(self.config.chaos.drop_percent));
         self.recompile();
     }
 
@@ -2894,7 +2877,7 @@ impl NetPrismApp {
         self.chaos_delay_input.update(cx, |tf, cx| tf.set_value(delay_ms.to_string(), cx));
         self.chaos_bw_input.update(cx, |tf, cx| tf.set_value(bw_kbps.to_string(), cx));
         self.chaos_drop_input.update(cx, |tf, cx| tf.set_value(drop_pct.to_string(), cx));
-        self.status_banner = format!("弱网预设已切换: {}", label);
+        self.status_banner = crate::i18n::t1("弱网预设已切换: {0}", &(label));
         self.recompile();
     }
 
@@ -2935,14 +2918,14 @@ impl NetPrismApp {
     pub fn run_dns_lab_now(&mut self, cx: &Context<Self>) {
         let domain = self.dns_lab_domain_input.read(cx).value().trim().to_string();
         if domain.is_empty() {
-            self.status_banner = "请输入要查询的域名".into();
+            self.status_banner = crate::i18n::t("请输入要查询的域名").into();
             return;
         }
         self.dns_lab_running = true;
         let rtype = self.dns_lab_type.clone();
         let local = self.config.dns.local_dns.clone();
         let slot = Arc::clone(&self.dns_lab_slot);
-        self.status_banner = format!("正在并行对比 {} ({}) 的多源 DNS 解析...", domain, self.dns_lab_type);
+        self.status_banner = crate::i18n::t2("正在并行对比 {0} ({1}) 的多源 DNS 解析...", &(domain), &(self.dns_lab_type));
         self.tokio_rt.spawn(async move {
             let report = run_dns_lab(&domain, &rtype, &local).await;
             if let Ok(mut g) = slot.write() {
@@ -2954,7 +2937,7 @@ impl NetPrismApp {
     pub fn run_tls_inspect_now(&mut self, cx: &Context<Self>) {
         let raw = self.tls_host_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.status_banner = "请输入 TLS 目标域名".into();
+            self.status_banner = crate::i18n::t("请输入 TLS 目标域名").into();
             return;
         }
         let (host, port) = match raw.rsplit_once(':') {
@@ -2974,7 +2957,7 @@ impl NetPrismApp {
                 *g = Some(res);
             }
         });
-        self.status_banner = format!("正在检查 TLS 握手与证书链: {}", self.tls_host_input.read(cx).value());
+        self.status_banner = crate::i18n::t1("正在检查 TLS 握手与证书链: {0}", &(self.tls_host_input.read(cx).value()));
     }
 
     pub fn run_port_scan_now(&mut self, cx: &Context<Self>) {
@@ -2987,12 +2970,12 @@ impl NetPrismApp {
             .filter_map(|s| s.trim().parse::<u16>().ok())
             .collect();
         if host.is_empty() || ports.is_empty() {
-            self.status_banner = "请填写目标主机与端口列表".into();
+            self.status_banner = crate::i18n::t("请填写目标主机与端口列表").into();
             return;
         }
         self.scan_running = true;
         let slot = Arc::clone(&self.scan_slot);
-        self.status_banner = format!("正在并发探测 {} 的 {} 个端口...", host, ports.len());
+        self.status_banner = crate::i18n::t2("正在并发探测 {0} 的 {1} 个端口...", &(host), &(ports.len()));
         self.tokio_rt.spawn(async move {
             let res = scan_tcp_ports(&host, &ports, 800).await;
             if let Ok(mut g) = slot.write() {
@@ -3004,7 +2987,7 @@ impl NetPrismApp {
     pub fn run_traceroute_now(&mut self, cx: &Context<Self>) {
         let host = self.trace_host_input.read(cx).value().trim().to_string();
         if host.is_empty() {
-            self.status_banner = "请输入路由追踪目标".into();
+            self.status_banner = crate::i18n::t("请输入路由追踪目标").into();
             return;
         }
         self.trace_running = true;
@@ -3015,7 +2998,7 @@ impl NetPrismApp {
                 *g = Some(out);
             }
         });
-        self.status_banner = format!("正在追踪至 {} 的网络路径...", self.trace_host_input.read(cx).value());
+        self.status_banner = crate::i18n::t1("正在追踪至 {0} 的网络路径...", &(self.trace_host_input.read(cx).value()));
     }
 
     pub fn run_raw_socket_now(&mut self, cx: &Context<Self>) {
@@ -3028,7 +3011,7 @@ impl NetPrismApp {
             .parse::<u16>()
             .unwrap_or(0);
         if host.is_empty() || port == 0 {
-            self.status_banner = "请填写正确的目标主机与端口".into();
+            self.status_banner = crate::i18n::t("请填写正确的目标主机与端口").into();
             return;
         }
         let raw_payload = self.sock_payload_input.read(cx).value().to_string();
@@ -3063,12 +3046,12 @@ impl NetPrismApp {
             .unwrap_or(0);
         let remote = self.fwd_remote_input.read(cx).value().trim().to_string();
         let Some((rhost, rport_s)) = remote.rsplit_once(':') else {
-            self.status_banner = "远端地址格式应为 host:port，例如 10.0.0.5:5432".into();
+            self.status_banner = crate::i18n::t("远端地址格式应为 host:port，例如 10.0.0.5:5432").into();
             return;
         };
         let rport = rport_s.trim().parse::<u16>().unwrap_or(0);
         if local_port == 0 || rport == 0 {
-            self.status_banner = "请输入有效端口 (1-65535)".into();
+            self.status_banner = crate::i18n::t("请输入有效端口 (1-65535)").into();
             return;
         }
         let proxy_addr = if self.fwd_via_proxy {
@@ -3086,21 +3069,16 @@ impl NetPrismApp {
         match res {
             Ok(_) => {
                 self.active_forwards = self.port_forward_mgr.list();
-                self.status_banner = format!(
-                    "已建立端口转发: 127.0.0.1:{} → {}{}",
-                    local_port,
-                    remote,
-                    if self.fwd_via_proxy { " (经代理)" } else { "" }
-                );
+                self.status_banner = crate::i18n::t3("已建立端口转发: 127.0.0.1:{0} → {1}{2}", &(local_port), &(remote), &(if self.fwd_via_proxy { crate::i18n::t(" (经代理)") } else { "" }));
             }
-            Err(e) => self.status_banner = format!("端口转发失败: {}", e),
+            Err(e) => self.status_banner = crate::i18n::t1("端口转发失败: {0}", &(e)),
         }
     }
 
     pub fn stop_port_forward(&mut self, id: &str) {
         self.port_forward_mgr.stop_forward(id);
         self.active_forwards = self.port_forward_mgr.list();
-        self.status_banner = "已停止端口转发".into();
+        self.status_banner = crate::i18n::t("已停止端口转发").into();
     }
 
     pub fn run_decoder(&mut self, mode: &str, cx: &Context<Self>) {
@@ -3108,7 +3086,7 @@ impl NetPrismApp {
         let input = self.decoder_input.read(cx).value().to_string();
         self.decoder_output = match decode_transform(mode, &input) {
             Ok(out) => out,
-            Err(e) => format!("错误: {}", e),
+            Err(e) => crate::i18n::t1("错误: {0}", &(e)),
         };
     }
 
@@ -3135,13 +3113,13 @@ impl NetPrismApp {
         self.rep_prev_body = Some(ex.resp_body_preview.clone());
         self.active_tab = ActiveTab::Capture;
         self.capture_sub_tab = CaptureSubTab::Repeater;
-        self.status_banner = format!("已送入 Repeater: {} {}", ex.method, ex.path);
+        self.status_banner = crate::i18n::t2("已送入 Repeater: {0} {1}", &(ex.method), &(ex.path));
     }
 
     pub fn send_repeater_now(&mut self, cx: &Context<Self>) {
         let url = self.rep_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.status_banner = "请输入完整请求 URL".into();
+            self.status_banner = crate::i18n::t("请输入完整请求 URL").into();
             return;
         }
         let hdrs: Vec<(String, String)> = self
@@ -3361,19 +3339,44 @@ impl NetPrismApp {
             self.config.ui.wallpaper_preset = preset.default_wallpaper().to_string();
         }
         self.sync_ui_theme();
-        self.push_toast(ToastLevel::Info, format!("已切换主题: {}", preset.label()));
+        self.push_toast(ToastLevel::Info, crate::i18n::t1("已切换主题: {0}", &(preset.label())));
         self.recompile();
     }
 
     pub fn set_accent_color(&mut self, accent: AccentColor) {
         self.config.ui.accent_color = accent;
         self.sync_ui_theme();
-        self.push_toast(ToastLevel::Info, format!("已切换强调色: {}", accent.label()));
+        self.push_toast(
+            ToastLevel::Info,
+            crate::i18n::t1("已切换强调色: {0}", &(crate::i18n::accent_color_label(accent))),
+        );
         self.recompile();
     }
 
+    pub fn set_locale(&mut self, locale: AppLocale, cx: &mut Context<Self>) {
+        self.config.ui.locale = locale;
+        crate::i18n::set_locale(locale);
+        cx.set_menus(vec![gpui::Menu {
+            name: "NetPrism".into(),
+            items: vec![gpui::MenuItem::action(
+                crate::i18n::t("退出 NetPrism"),
+                crate::QuitApp,
+            )],
+            disabled: false,
+        }]);
+        let label = crate::i18n::locale_display_label(locale);
+        self.push_toast(ToastLevel::Info, format!("{} · {}", crate::i18n::t("界面语言"), label));
+        self.recompile();
+        cx.notify();
+    }
+
+    pub fn cycle_locale(&mut self, cx: &mut Context<Self>) {
+        let next = self.config.ui.locale.next();
+        self.set_locale(next, cx);
+    }
+
     pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {
-        let text = msg.into();
+        let text = crate::i18n::tr(&msg.into());
         self.status_banner = text.clone();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.wrapping_add(1);
@@ -3399,26 +3402,26 @@ impl NetPrismApp {
         self.rule_hit_counts.clear();
         self.closed_connections.clear();
         self.analytics_conn_bytes.clear();
-        self.push_toast(ToastLevel::Info, "已重置会话流量统计与历史连接");
+        self.push_toast(ToastLevel::Info, crate::i18n::t("已重置会话流量统计与历史连接"));
     }
 
     pub fn set_wallpaper_preset(&mut self, preset: &str) {
         self.config.ui.wallpaper_preset = preset.to_string();
         self.sync_ui_theme();
         self.status_banner = if preset == "none" {
-            "已切换为纯净纯色背景".into()
+            crate::i18n::t("已切换为纯净纯色背景").into()
         } else {
-            format!("已应用背景壁纸: {}", preset)
+            crate::i18n::t1("已应用背景壁纸: {0}", &(preset))
         };
         self.recompile();
     }
 
     pub fn pick_custom_wallpaper(&mut self) {
-        if let Some(path) = pick_image_file_native("选择背景壁纸图片 (PNG / JPG / WebP)") {
+        if let Some(path) = pick_image_file_native(crate::i18n::t("选择背景壁纸图片 (PNG / JPG / WebP)")) {
             self.config.ui.custom_wallpaper_path = Some(path);
             self.config.ui.wallpaper_preset = "custom".into();
             self.sync_ui_theme();
-            self.status_banner = "已应用自定义本地背景壁纸".into();
+            self.status_banner = crate::i18n::t("已应用自定义本地背景壁纸").into();
             self.recompile();
         }
     }
@@ -3438,7 +3441,7 @@ impl NetPrismApp {
     pub fn set_font_style(&mut self, style: UiFontStyle) {
         self.config.ui.font_style = style;
         self.sync_ui_theme();
-        self.status_banner = format!("已切换界面字体: {}", style.label());
+        self.status_banner = crate::i18n::t1("已切换界面字体: {0}", &(style.label()));
         self.recompile();
     }
 
@@ -3449,7 +3452,7 @@ impl NetPrismApp {
 
     pub fn toggle_sidebar_item(&mut self, key: &str) {
         if key == "overview" || key == "appearance" {
-            self.status_banner = "「概览」与「个性外观」固定保留，防止误藏".into();
+            self.status_banner = crate::i18n::t("「概览」与「个性外观」固定保留，防止误藏").into();
             return;
         }
         if let Some(it) = self.config.ui.sidebar_items.iter_mut().find(|i| i.key == key) {
@@ -3471,7 +3474,7 @@ impl NetPrismApp {
 
     pub fn reset_sidebar_menu(&mut self) {
         self.config.ui.sidebar_items = default_sidebar_items();
-        self.status_banner = "已恢复默认侧边栏菜单顺序".into();
+        self.status_banner = crate::i18n::t("已恢复默认侧边栏菜单顺序").into();
         self.recompile();
     }
 
@@ -3480,7 +3483,7 @@ impl NetPrismApp {
             if self.config.ui.tray_tiles.len() > 1 {
                 self.config.ui.tray_tiles.remove(pos);
             } else {
-                self.status_banner = "托盘控制中心至少保留 1 个磁贴".into();
+                self.status_banner = crate::i18n::t("托盘控制中心至少保留 1 个磁贴").into();
                 return;
             }
         } else {
@@ -3541,14 +3544,14 @@ impl NetPrismApp {
     }
 
     pub fn add_app_rule_from_directory_picker(&mut self) {
-        if let Some(dir) = pick_directory_native("选择需要独立分流的应用或游戏目录") {
+        if let Some(dir) = pick_directory_native(crate::i18n::t("选择需要独立分流的应用或游戏目录")) {
             let display = std::path::Path::new(&dir)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| dir.clone());
             let matcher = AppMatcher::DirectoryPrefix(dir.clone());
             if self.config.app_rules.iter().any(|r| r.matcher == matcher) {
-                self.status_banner = format!("目录 [{}] 已存在规则", display);
+                self.status_banner = crate::i18n::t1("目录 [{0}] 已存在规则", &(display));
                 return;
             }
             if let Some(png) = extract_app_icon_png(&dir, &self.data_dir.join("icon-cache")) {
@@ -3571,8 +3574,8 @@ impl NetPrismApp {
                 enabled: true,
             });
             self.selected_app_rule_id = Some(id);
-            self.log_hub.push("System", LogLevel::Info, format!("添加游戏/应用目录规则: {}", dir));
-            self.status_banner = format!("已添加目录分流: {}", display);
+            self.log_hub.push("System", LogLevel::Info, crate::i18n::t1("添加游戏/应用目录规则: {0}", &(dir)));
+            self.status_banner = crate::i18n::t1("已添加目录分流: {0}", &(display));
             self.recompile();
         }
     }
@@ -3589,13 +3592,13 @@ impl NetPrismApp {
                 kind: RuleKind::DomainSuffix,
                 pattern: clean.clone(),
                 target_outbound: outbound.to_string(),
-                note: "右键快捷添加".into(),
+                note: crate::i18n::t("右键快捷添加").into(),
                 enabled: true,
                 source_id: None,
             },
         );
         self.context_menu = None;
-        self.status_banner = format!("已快捷添加规则: {} → {}", clean, outbound);
+        self.status_banner = crate::i18n::t2("已快捷添加规则: {0} → {1}", &(clean), &(outbound));
         self.recompile();
     }
 
@@ -3604,7 +3607,7 @@ impl NetPrismApp {
             0,
             BreakpointRule {
                 id: Uuid::new_v4().to_string(),
-                name: format!("快捷断点 {}{}", host, path),
+                name: crate::i18n::t2("快捷断点 {0}{1}", &(host), &(path)),
                 enabled: true,
                 host_contains: host.to_string(),
                 path_contains: path.to_string(),
@@ -3615,14 +3618,14 @@ impl NetPrismApp {
         self.context_menu = None;
         self.active_tab = ActiveTab::Capture;
         self.capture_sub_tab = CaptureSubTab::Breakpoints;
-        self.status_banner = format!("已添加断点: {}{}", host, path);
+        self.status_banner = crate::i18n::t2("已添加断点: {0}{1}", &(host), &(path));
         self.recompile();
     }
 
     pub fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.context_menu = None;
-        self.push_toast(ToastLevel::Success, format!("已复制{}到剪贴板", label));
+        self.push_toast(ToastLevel::Success, crate::i18n::t1("已复制{0}到剪贴板", &(label)));
     }
 
     // ---- Multi-Profile ----
@@ -3698,16 +3701,16 @@ impl NetPrismApp {
         self.log_hub.push(
             "System",
             LogLevel::Info,
-            format!("切换配置至 [{}]", self.profile_store.active_name()),
+            crate::i18n::t1("切换配置至 [{0}]", &(self.profile_store.active_name())),
         );
-        self.status_banner = format!("已切换配置: {}", self.profile_store.active_name());
+        self.status_banner = crate::i18n::t1("已切换配置: {0}", &(self.profile_store.active_name()));
         self.recompile();
     }
 
     pub fn create_new_profile(&mut self, cx: &mut Context<Self>) {
         let name = self.new_profile_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.status_banner = "请输入新配置名称".into();
+            self.status_banner = crate::i18n::t("请输入新配置名称").into();
             return;
         }
         let seed = self.config.clone();
@@ -3717,7 +3720,7 @@ impl NetPrismApp {
         {
             self.new_profile_input.update(cx, |tf, cx| tf.clear(cx));
             self.show_profile_menu = false;
-            self.status_banner = format!("已创建并切换至配置: {}", entry.name);
+            self.status_banner = crate::i18n::t1("已创建并切换至配置: {0}", &(entry.name));
             self.recompile();
         }
     }
@@ -3736,10 +3739,10 @@ impl NetPrismApp {
             self.sync_ui_theme();
             self.sync_config_inputs(cx);
             self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
-            self.status_banner = format!("已删除配置，当前: {}", self.profile_store.active_name());
+            self.status_banner = crate::i18n::t1("已删除配置，当前: {0}", &(self.profile_store.active_name()));
             self.recompile();
         } else {
-            self.status_banner = "至少需要保留一个配置".into();
+            self.status_banner = crate::i18n::t("至少需要保留一个配置").into();
         }
     }
 
@@ -3748,11 +3751,7 @@ impl NetPrismApp {
     pub fn toggle_module(&mut self, id: &str) {
         if let Some(m) = self.config.modules.iter_mut().find(|m| m.id == id) {
             m.enabled = !m.enabled;
-            self.status_banner = format!(
-                "模块 [{}] 已{}",
-                m.name,
-                if m.enabled { "启用" } else { "停用" }
-            );
+            self.status_banner = crate::i18n::t2("模块 [{0}] 已{1}", &(m.name), &(if m.enabled { crate::i18n::t("启用") } else { crate::i18n::t("停用") }));
         }
         self.recompile();
     }
@@ -3761,13 +3760,13 @@ impl NetPrismApp {
         let name = self.mod_name_input.read(cx).value().trim().to_string();
         let domain = self.mod_domain_input.read(cx).value().trim().to_string();
         if name.is_empty() || domain.is_empty() {
-            self.status_banner = "请填写模块名称和匹配域名".into();
+            self.status_banner = crate::i18n::t("请填写模块名称和匹配域名").into();
             return false;
         }
         self.config.modules.push(SurgeModule {
             id: Uuid::new_v4().to_string(),
             name: name.clone(),
-            description: format!("自定义直连模块: {}", domain),
+            description: crate::i18n::t1("自定义直连模块: {0}", &(domain)),
             enabled: true,
             rules: vec![RouteRule {
                 id: Uuid::new_v4().to_string(),
@@ -3784,7 +3783,7 @@ impl NetPrismApp {
         });
         self.mod_name_input.update(cx, |tf, cx| tf.clear(cx));
         self.mod_domain_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!("已创建模块: {}", name);
+        self.status_banner = crate::i18n::t1("已创建模块: {0}", &(name));
         self.recompile();
         true
     }
@@ -3800,7 +3799,7 @@ impl NetPrismApp {
                 return;
             }
             self.fetching_sgmodule = true;
-            self.status_banner = "正在拉取远程 .sgmodule 与关联 JS 脚本...".into();
+            self.status_banner = crate::i18n::t("正在拉取远程 .sgmodule 与关联 JS 脚本...").into();
             let proxy_candidates = self.subscription_proxy_candidates();
             let slot = Arc::clone(&self.sgmodule_fetch_result);
             self.tokio_rt.spawn(async move {
@@ -3852,9 +3851,12 @@ impl NetPrismApp {
         self.log_hub.push(
             "System",
             LogLevel::Info,
-            format!("导入 .sgmodule [{}] (规则 {} / 改写 {} / Hostname {})", mname, rc, rwc, hc),
+            crate::i18n::tf(
+                "导入 .sgmodule [{0}] (规则 {1} / 改写 {2} / Hostname {3})",
+                &[&mname, &rc.to_string(), &rwc.to_string(), &hc.to_string()],
+            ),
         );
-        self.status_banner = format!("已导入 Surge 模块: {}", mname);
+        self.status_banner = crate::i18n::t1("已导入 Surge 模块: {0}", &(mname));
         self.recompile();
     }
 
@@ -3862,7 +3864,7 @@ impl NetPrismApp {
         if let Some(h) = self.ponte_handle.take() {
             h.stop();
             self.config.ponte_enabled = false;
-            self.status_banner = "Ponte 远程穿透服务已停止".into();
+            self.status_banner = crate::i18n::t("Ponte 远程穿透服务已停止").into();
             self.recompile();
             return;
         }
@@ -3878,12 +3880,12 @@ impl NetPrismApp {
                 let bound = h.local_addr();
                 self.ponte_handle = Some(h);
                 self.config.ponte_enabled = true;
-                self.status_banner = format!("Ponte 远程穿透运行中: {}", bound);
+                self.status_banner = crate::i18n::t1("Ponte 远程穿透运行中: {0}", &(bound));
                 self.recompile();
             }
             Err(e) => {
                 self.config.ponte_enabled = false;
-                self.status_banner = format!("启动 Ponte 失败: {}", e);
+                self.status_banner = crate::i18n::t1("启动 Ponte 失败: {0}", &(e));
             }
         }
     }
@@ -3891,7 +3893,7 @@ impl NetPrismApp {
     pub fn save_ponte_token(&mut self, cx: &Context<Self>) {
         let tok = self.ponte_token_input.read(cx).value().trim().to_string();
         if tok.is_empty() {
-            self.status_banner = "Token 不能为空".into();
+            self.status_banner = crate::i18n::t("Token 不能为空").into();
             return;
         }
         self.config.ponte_token = tok;
@@ -3899,7 +3901,7 @@ impl NetPrismApp {
             self.toggle_ponte();
             self.toggle_ponte();
         }
-        self.status_banner = "Ponte Token 已保存".into();
+        self.status_banner = crate::i18n::t("Ponte Token 已保存").into();
         self.recompile();
     }
 
@@ -3907,7 +3909,7 @@ impl NetPrismApp {
         self.lan_ip = detect_lan_ipv4();
         self.lan_devices = list_lan_devices();
         self.gateway_enabled = is_ip_forwarding_enabled();
-        self.status_banner = format!("已扫描局域网，发现 {} 台设备", self.lan_devices.len());
+        self.status_banner = crate::i18n::t1("已扫描局域网，发现 {0} 台设备", &(self.lan_devices.len()));
     }
 
     pub fn toggle_gateway_mode(&mut self) {
@@ -3916,20 +3918,20 @@ impl NetPrismApp {
         self.tokio_rt.spawn_blocking(move || {
             let msg = match set_gateway_mode_interactive(next) {
                 Ok(ok) => ok,
-                Err(e) => format!("网关模式切换失败: {}", e),
+                Err(e) => crate::i18n::t1("网关模式切换失败: {0}", &(e)),
             };
             if let Ok(mut g) = slot.write() {
                 *g = Some((msg, true));
             }
         });
-        self.status_banner = "请在管理员授权弹窗中确认网关路由设置...".into();
+        self.status_banner = crate::i18n::t("请在管理员授权弹窗中确认网关路由设置...").into();
     }
 
     pub fn add_cron_script(&mut self, cx: &mut Context<Self>) -> bool {
         let name = self.cron_name_input.read(cx).value().trim().to_string();
         let script = self.cron_script_input.read(cx).value().trim().to_string();
         if name.is_empty() || script.is_empty() {
-            self.status_banner = "请填写定时脚本名称和 JS 代码".into();
+            self.status_banner = crate::i18n::t("请填写定时脚本名称和 JS 代码").into();
             return false;
         }
         self.config.cron_scripts.insert(
@@ -3946,7 +3948,7 @@ impl NetPrismApp {
             },
         );
         self.cron_name_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!("已添加定时脚本: {}", name);
+        self.status_banner = crate::i18n::t1("已添加定时脚本: {0}", &(name));
         self.recompile();
         true
     }
@@ -3995,24 +3997,24 @@ impl NetPrismApp {
                         log_hub.push("JS", LogLevel::Info, format!("[Cron:{}] {}", cname, l));
                     }
                     for (t, s, b) in &out.notifications {
-                        log_hub.push("JS", LogLevel::Info, format!("[通知:{}] {} {}", t, s, b));
+                        log_hub.push("JS", LogLevel::Info, crate::i18n::t3("[通知:{0}] {1} {2}", &(t), &(s), &(b)));
                     }
                     if out.logs.is_empty() {
-                        "执行成功 (无日志输出)".into()
+                        crate::i18n::t("执行成功 (无日志输出)").into()
                     } else {
                         out.logs.join(" | ")
                     }
                 }
                 Err(e) => {
                     log_hub.push("JS", LogLevel::Error, format!("[Cron:{}] {}", cname, e));
-                    format!("错误: {}", e)
+                    crate::i18n::t1("错误: {0}", &(e))
                 }
             };
             if let Ok(mut g) = slot.write() {
                 g.push((cid, ts, output));
             }
         });
-        self.status_banner = format!("正在执行定时脚本: {}", c.name);
+        self.status_banner = crate::i18n::t1("正在执行定时脚本: {0}", &(c.name));
     }
 
     pub fn import_sample_sgmodule(&mut self) {
@@ -4029,7 +4031,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let module = parse_sgmodule(sample);
         let mname = module.name.clone();
         self.config.modules.insert(0, module);
-        self.status_banner = format!("已导入示例 Surge 模块: {}", mname);
+        self.status_banner = crate::i18n::t1("已导入示例 Surge 模块: {0}", &(mname));
         self.recompile();
     }
 
@@ -4042,13 +4044,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.toggle_mitm();
         }
         self.status_banner = if self.config.allow_lan {
-            format!(
-                "局域网共享已开启 ({}:{})",
-                self.lan_ip.as_deref().unwrap_or("0.0.0.0"),
-                self.config.mixed_port
-            )
+            crate::i18n::t2("局域网共享已开启 ({0}:{1})", &(self.lan_ip.as_deref().unwrap_or("0.0.0.0")), &(self.config.mixed_port))
         } else {
-            "局域网共享已关闭 (仅限本机 127.0.0.1)".into()
+            crate::i18n::t("局域网共享已关闭 (仅限本机 127.0.0.1)").into()
         };
         self.recompile();
     }
@@ -4061,16 +4059,13 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .filter(|s| !s.is_empty())
             .collect();
         self.config.mitm.hostnames = list;
-        self.status_banner = format!(
-            "已更新 MITM Hostname 规则 ({} 项，负规则自动 TLS 透传)",
-            self.config.mitm.hostnames.len()
-        );
+        self.status_banner = crate::i18n::t1("已更新 MITM Hostname 规则 ({0} 项，负规则自动 TLS 透传)", &(self.config.mitm.hostnames.len()));
         self.recompile();
     }
 
     pub fn delete_module(&mut self, id: &str) {
         self.config.modules.retain(|m| m.id != id);
-        self.status_banner = "已移除模块".into();
+        self.status_banner = crate::i18n::t("已移除模块").into();
         self.recompile();
     }
 
@@ -4078,7 +4073,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     pub fn set_mode(&mut self, mode: ProxyMode) {
         self.config.mode = mode;
-        self.status_banner = format!("出站模式已切换为: {}", mode.label());
+        self.status_banner = crate::i18n::t1("出站模式已切换为: {0}", &(crate::i18n::proxy_mode_label(mode)));
         self.recompile();
     }
 
@@ -4156,9 +4151,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 if let Ok(resp) = DaemonClient::send(&req).await {
                     let (message, failed) = match resp {
                         DaemonResponse::Ok { message } => (format!("[Daemon] {}", message), false),
-                        DaemonResponse::Error { message } => (format!("[Daemon 错误] {}", message), enable),
-                        DaemonResponse::Status(_) => ("Daemon 状态已更新".into(), false),
-                        DaemonResponse::Packets { .. } => ("Daemon 抓包队列已更新".into(), false),
+                        DaemonResponse::Error { message } => (crate::i18n::t1("[Daemon 错误] {0}", &(message)), enable),
+                        DaemonResponse::Status(_) => (crate::i18n::t("Daemon 状态已更新").into(), false),
+                        DaemonResponse::Packets { .. } => (crate::i18n::t("Daemon 抓包队列已更新").into(), false),
                     };
                     if enable && !failed {
                         // Automatically attach root tcpdump sniffer to the active utun interface.
@@ -4178,12 +4173,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let mut guard = sup.lock().await;
             let (message, failed) = if enable {
                 match guard.start(&compiled_val).await {
-                    Ok(()) => ("sing-box 已启动并接管流量".to_string(), false),
+                    Ok(()) => (crate::i18n::t("sing-box 已启动并接管流量").to_string(), false),
                     Err(err) => (err.to_string(), true),
                 }
             } else {
                 guard.stop().await;
-                ("sing-box 已停止".to_string(), false)
+                (crate::i18n::t("sing-box 已停止").to_string(), false)
             };
             if let Ok(mut slot) = msg_slot.write() {
                 *slot = Some((message, failed));
@@ -4191,7 +4186,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         });
 
         self.status_banner = if enable {
-            "正在启动 sing-box 核心...".into()
+            crate::i18n::t("正在启动 sing-box 核心...").into()
         } else {
             self.active_connections.clear();
             self.last_conn_bytes.clear();
@@ -4199,7 +4194,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.utun_sniffer_iface.clear();
             self.up_speed_bps = 0;
             self.down_speed_bps = 0;
-            "正在停止 sing-box 核心...".into()
+            crate::i18n::t("正在停止 sing-box 核心...").into()
         };
         // Pass false to avoid firing a redundant hot-reload right after start/stop!
         self.recompile_inner(false);
@@ -4222,16 +4217,16 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.tokio_rt.spawn_blocking(move || {
             let msg = match apply_system_proxy_with_bypass("127.0.0.1", port, next, &bypass) {
                 Ok(ok) => ok,
-                Err(e) => format!("系统代理操作失败: {}", e),
+                Err(e) => crate::i18n::t1("系统代理操作失败: {0}", &(e)),
             };
             if let Ok(mut g) = slot.write() {
                 *g = Some((msg, false));
             }
         });
         self.status_banner = if next {
-            "正在启动核心并写入系统代理...".into()
+            crate::i18n::t("正在启动核心并写入系统代理...").into()
         } else {
-            "正在清除系统代理...".into()
+            crate::i18n::t("正在清除系统代理...").into()
         };
     }
 
@@ -4240,23 +4235,23 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.tokio_rt.spawn_blocking(move || {
             let msg = match install_daemon_interactive() {
                 Ok(ok) => ok,
-                Err(e) => format!("Helper 安装未完成: {}", e),
+                Err(e) => crate::i18n::t1("Helper 安装未完成: {0}", &(e)),
             };
             if let Ok(mut g) = slot.write() {
                 *g = Some((msg, true));
             }
         });
-        self.status_banner = "请在系统管理员授权弹窗中确认安装 Helper 守护进程...".into();
+        self.status_banner = crate::i18n::t("请在系统管理员授权弹窗中确认安装 Helper 守护进程...").into();
     }
 
     pub fn run_diagnostics(&mut self, cx: &Context<Self>) {
         let host = self.diag_host_input.read(cx).value().trim().to_string();
         if host.is_empty() {
-            self.diag_output = "请输入要诊断的域名或 IP 地址".into();
+            self.diag_output = crate::i18n::t("请输入要诊断的域名或 IP 地址").into();
             return;
         }
         self.diag_running = true;
-        self.status_banner = format!("正在诊断 {} ...", host);
+        self.status_banner = crate::i18n::t1("正在诊断 {0} ...", &(host));
         let slot = Arc::clone(&self.diag_result_slot);
         self.tokio_rt.spawn_blocking(move || {
             let report = run_network_diagnostics(&host);
@@ -4268,7 +4263,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     pub fn install_ca_cert(&mut self) {
         let Some(ca) = &self.ca else {
-            self.status_banner = "CA 证书尚未初始化".into();
+            self.status_banner = crate::i18n::t("CA 证书尚未初始化").into();
             return;
         };
         let path = ca.cert_path().to_path_buf();
@@ -4276,19 +4271,19 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.tokio_rt.spawn_blocking(move || {
             let msg = match install_ca_cert_interactive(&path) {
                 Ok(ok) => ok,
-                Err(e) => format!("CA 安装未完成: {}", e),
+                Err(e) => crate::i18n::t1("CA 安装未完成: {0}", &(e)),
             };
             if let Ok(mut g) = slot.write() {
                 *g = Some((msg, true));
             }
         });
-        self.status_banner = "请在系统弹出的授权框中确认安装 CA...".into();
+        self.status_banner = crate::i18n::t("请在系统弹出的授权框中确认安装 CA...").into();
     }
 
     pub fn export_captures_har(&mut self, cx: &mut Context<Self>) {
         let entries = self.captured_entries();
         if entries.is_empty() {
-            self.status_banner = "当前没有可导出的抓包记录".into();
+            self.status_banner = crate::i18n::t("当前没有可导出的抓包记录").into();
             return;
         }
         let dir = self.data_dir.join("exports");
@@ -4302,10 +4297,10 @@ hostname = %APPEND% api.example.com, -*.apple.com
             Ok(()) => {
                 let p = file.display().to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
-                self.status_banner = format!("已导出 HAR 1.2 并复制路径: {}", p);
+                self.status_banner = crate::i18n::t1("已导出 HAR 1.2 并复制路径: {0}", &(p));
             }
             Err(e) => {
-                self.status_banner = format!("导出 HAR 失败: {}", e);
+                self.status_banner = crate::i18n::t1("导出 HAR 失败: {0}", &(e));
             }
         }
     }
@@ -4317,7 +4312,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let _ = close_connection(&addr, Some(&id_owned)).await;
         });
         self.active_connections.retain(|c| c.id != id);
-        self.status_banner = "已断开指定连接".into();
+        self.status_banner = crate::i18n::t("已断开指定连接").into();
     }
 
     pub fn kill_all_connections(&mut self) {
@@ -4326,12 +4321,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let _ = close_connection(&addr, None).await;
         });
         self.active_connections.clear();
-        self.status_banner = "已断开全部活跃连接".into();
+        self.status_banner = crate::i18n::t("已断开全部活跃连接").into();
     }
 
     pub fn set_inbound_mode(&mut self, mode: InboundMode) {
         self.config.inbound_mode = mode;
-        self.status_banner = format!("入站模式: {}", mode.label());
+        self.status_banner = crate::i18n::t1("入站模式: {0}", &(crate::i18n::inbound_mode_label(mode)));
         self.recompile();
     }
 
@@ -4342,7 +4337,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         );
         if currently_tun {
             self.set_inbound_mode(InboundMode::SystemProxy);
-            self.push_toast(ToastLevel::Info, "已切换为系统代理模式（已关闭 TUN 虚拟网卡）");
+            self.push_toast(ToastLevel::Info, crate::i18n::t("已切换为系统代理模式（已关闭 TUN 虚拟网卡）"));
             return;
         }
         #[cfg(target_os = "macos")]
@@ -4351,14 +4346,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
             if !self.daemon_installed {
                 self.push_toast(
                     ToastLevel::Warn,
-                    "TUN 增强模式需先安装 Helper 守护进程，正在拉起管理员授权...",
+                    crate::i18n::t("TUN 增强模式需先安装 Helper 守护进程，正在拉起管理员授权..."),
                 );
                 self.install_daemon_helper();
                 return;
             }
         }
         self.set_inbound_mode(InboundMode::Mixed);
-        self.push_toast(ToastLevel::Success, "已开启 TUN + 系统代理混合接管模式");
+        self.push_toast(ToastLevel::Success, crate::i18n::t("已开启 TUN + 系统代理混合接管模式"));
         if !self.config.proxy_enabled {
             self.toggle_proxy();
         }
@@ -4387,12 +4382,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     Ok(DaemonResponse::Status(st)) => (
                         st.running,
                         if st.running {
-                            format!("Daemon 运行中 (PID {:?})", st.pid)
+                            crate::i18n::t1("Daemon 运行中 (PID {0})", &format!("{:?}", st.pid))
                         } else {
-                            st.last_error.unwrap_or_else(|| "Daemon 未启动核心".into())
+                            st.last_error.unwrap_or_else(|| crate::i18n::t("Daemon 未启动核心").into())
                         },
                     ),
-                    _ => (false, "Daemon 通信失败".into()),
+                    _ => (false, crate::i18n::t("Daemon 通信失败").into()),
                 }
             } else {
                 let st = sup.lock().await.status();
@@ -4401,12 +4396,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     if st.running {
                         format!("运行中 (PID {:?})", st.pid)
                     } else {
-                        st.last_error.unwrap_or_else(|| "未启动".into())
+                        st.last_error.unwrap_or_else(|| crate::i18n::t("未启动").into())
                     },
                 )
             };
             items.push(SelfCheckItem {
-                label: "sing-box 核心".into(),
+                label: crate::i18n::t("sing-box 核心").into(),
                 ok: core_ok,
                 detail: core_detail,
             });
@@ -4420,9 +4415,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .map(|r| r.is_ok())
             .unwrap_or(false);
             items.push(SelfCheckItem {
-                label: format!("代理端口 :{}", mixed_port),
+                label: crate::i18n::t1("代理端口 :{0}", &(mixed_port)),
                 ok: mixed_ok,
-                detail: if mixed_ok { "监听正常".into() } else { "未监听".into() },
+                detail: if mixed_ok { crate::i18n::t("监听正常").into() } else { crate::i18n::t("未监听").into() },
             });
 
             // 3. Clash API & active Proxy selection
@@ -4431,13 +4426,13 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     let sel = map
                         .get("Proxy")
                         .cloned()
-                        .unwrap_or_else(|| "已连接".into());
+                        .unwrap_or_else(|| crate::i18n::t("已连接").into());
                     (true, format!("Proxy → {}", sel))
                 }
-                Err(_) => (false, "控制端不可达".into()),
+                Err(_) => (false, crate::i18n::t("控制端不可达").into()),
             };
             items.push(SelfCheckItem {
-                label: "Clash 控制端".into(),
+                label: crate::i18n::t("Clash 控制端").into(),
                 ok: api_ok,
                 detail: api_detail,
             });
@@ -4446,14 +4441,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
             let sys_ok = is_system_proxy_enabled_for("127.0.0.1", mixed_port)
                 || (matches!(inbound_mode, InboundMode::Tun | InboundMode::Mixed) && daemon_inst);
             items.push(SelfCheckItem {
-                label: format!("系统接入 ({})", nic),
+                label: crate::i18n::t1("系统接入 ({0})", &(nic)),
                 ok: sys_ok,
                 detail: if is_system_proxy_enabled_for("127.0.0.1", mixed_port) {
-                    "系统代理已生效".into()
+                    crate::i18n::t("系统代理已生效").into()
                 } else if daemon_inst {
-                    "TUN Helper 就绪".into()
+                    crate::i18n::t("TUN Helper 就绪").into()
                 } else {
-                    "未开启系统代理".into()
+                    crate::i18n::t("未开启系统代理").into()
                 },
             });
 
@@ -4461,7 +4456,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             items.push(SelfCheckItem {
                 label: "HTTPS CA".into(),
                 ok: ca_ok,
-                detail: if ca_ok { "已信任".into() } else { "未信任".into() },
+                detail: if ca_ok { crate::i18n::t("已信任").into() } else { crate::i18n::t("未信任").into() },
             });
 
             if let Ok(mut g) = slot.write() {
@@ -4473,9 +4468,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
     pub fn toggle_rewrite_global(&mut self) {
         self.config.rewrite_enabled = !self.config.rewrite_enabled;
         self.status_banner = if self.config.rewrite_enabled {
-            "全局改包 (Rewrite / Map Local) 已开启".into()
+            crate::i18n::t("全局改包 (Rewrite / Map Local) 已开启").into()
         } else {
-            "全局改包已暂停（规则保留）".into()
+            crate::i18n::t("全局改包已暂停（规则保留）").into()
         };
         self.recompile();
     }
@@ -4483,51 +4478,45 @@ hostname = %APPEND% api.example.com, -*.apple.com
     pub fn toggle_fake_ip(&mut self) {
         self.config.dns.fake_ip_enabled = !self.config.dns.fake_ip_enabled;
         self.status_banner = if self.config.dns.fake_ip_enabled {
-            "Fake-IP 已开启".into()
+            crate::i18n::t("Fake-IP 已开启").into()
         } else {
-            "Fake-IP 已关闭".into()
+            crate::i18n::t("Fake-IP 已关闭").into()
         };
         self.recompile();
     }
 
     pub fn toggle_bypass_cn_dns(&mut self) {
         self.config.dns.bypass_cn_dns = !self.config.dns.bypass_cn_dns;
-        self.status_banner = format!(
-            "国内域名走本地 DNS: {}",
-            if self.config.dns.bypass_cn_dns {
+        self.status_banner = crate::i18n::t1("国内域名走本地 DNS: {0}", &(if self.config.dns.bypass_cn_dns {
                 "ON"
             } else {
                 "OFF"
-            }
-        );
+            }));
         self.recompile();
     }
 
     pub fn set_dns_strategy(&mut self, strategy: DnsStrategy) {
         self.config.dns.strategy = strategy;
-        self.status_banner = format!("DNS 解析策略: {}", strategy.label());
+        self.status_banner = crate::i18n::t1("DNS 解析策略: {0}", &(strategy.label()));
         self.recompile();
     }
 
     pub fn toggle_quic_downgrade(&mut self) {
         self.config.mitm.quic_downgrade = !self.config.mitm.quic_downgrade;
-        self.status_banner = format!(
-            "抓包应用 QUIC (UDP 443) 降级: {}",
-            if self.config.mitm.quic_downgrade {
+        self.status_banner = crate::i18n::t1("抓包应用 QUIC (UDP 443) 降级: {0}", &(if self.config.mitm.quic_downgrade {
                 "ON"
             } else {
                 "OFF"
-            }
-        );
+            }));
         self.recompile();
     }
 
     pub fn toggle_capture_all_http(&mut self) {
         self.config.mitm.capture_all_http = !self.config.mitm.capture_all_http;
         self.status_banner = if self.config.mitm.capture_all_http {
-            "已开启全局 HTTP/HTTPS 解密抓包（已自动排除游戏直通规则与自身进程）".into()
+            crate::i18n::t("已开启全局 HTTP/HTTPS 解密抓包（已自动排除游戏直通规则与自身进程）").into()
         } else {
-            "已切换为仅对勾选「抓包 ON」的应用解密".into()
+            crate::i18n::t("已切换为仅对勾选「抓包 ON」的应用解密").into()
         };
         self.recompile();
     }
@@ -4543,16 +4532,13 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.config.mitm.enabled = false;
             self.pending_breakpoints.clear();
             self.last_bp_count = 0;
-            self.status_banner = "全协议抓包引擎已停止".into();
+            self.status_banner = crate::i18n::t("全协议抓包引擎已停止").into();
             self.recompile();
             return;
         }
 
         let Some(ca) = self.ca.clone() else {
-            self.status_banner = format!(
-                "无法启动 MITM：CA 初始化失败 ({})",
-                self.ca_error.as_deref().unwrap_or("unknown")
-            );
+            self.status_banner = crate::i18n::t1("无法启动 MITM：CA 初始化失败 ({0})", &(self.ca_error.as_deref().unwrap_or("unknown")));
             return;
         };
 
@@ -4620,17 +4606,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 let mut auto_global_note = "";
                 if !has_app_mitm && !self.config.mitm.capture_all_http {
                     self.config.mitm.capture_all_http = true;
-                    auto_global_note = "（已自动启用全局 HTTP/S 解密）";
+                    auto_global_note = crate::i18n::t("（已自动启用全局 HTTP/S 解密）");
                 }
-                self.status_banner = format!(
-                    "全协议抓包运行中: HTTP/SOCKS5 {} · DNS :{}{}",
-                    addr, self.config.mitm.dns_capture_port, auto_global_note
-                );
+                self.status_banner = crate::i18n::t3("全协议抓包运行中: HTTP/SOCKS5 {0} · DNS :{1}{2}", &(addr), &(self.config.mitm.dns_capture_port), &(auto_global_note));
                 self.recompile();
             }
             Err(err) => {
                 self.config.mitm.enabled = false;
-                self.status_banner = format!("启动抓包引擎失败: {}", err);
+                self.status_banner = crate::i18n::t1("启动抓包引擎失败: {0}", &(err));
             }
         }
     }
@@ -4664,8 +4647,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.selected_app_rule_id = None;
         self.sync_ui_theme();
         self.sync_config_inputs(cx);
-        self.status_banner = "已重置为纯净默认配置（无任何预设示例数据）".into();
-        self.log_hub.push("System", LogLevel::Info, "配置已重置为纯净默认状态");
+        self.status_banner = crate::i18n::t("已重置为纯净默认配置（无任何预设示例数据）").into();
+        self.log_hub.push("System", LogLevel::Info, crate::i18n::t("配置已重置为纯净默认状态"));
         self.recompile();
     }
 
@@ -4685,7 +4668,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 let _ = stream.read(&mut buf).await;
             }
         });
-        self.status_banner = "已发送测试请求 -> /mock/config".into();
+        self.status_banner = crate::i18n::t("已发送测试请求 -> /mock/config").into();
     }
 
     pub fn send_demo_breakpoint_request(&mut self) {
@@ -4714,7 +4697,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 let _ = stream.read(&mut buf).await;
             }
         });
-        self.status_banner = "已触发断点测试请求 -> /mock/bp（请在下方处理）".into();
+        self.status_banner = crate::i18n::t("已触发断点测试请求 -> /mock/bp（请在下方处理）").into();
     }
 
     pub fn resolve_breakpoint(&mut self, id: u64, action: BreakpointAction) {
@@ -4722,7 +4705,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if ok {
             self.pending_breakpoints = self.breakpoint_hub.list_pending();
             self.last_bp_count = self.pending_breakpoints.len();
-            self.status_banner = format!("断点请求 #{} 已处理", id);
+            self.status_banner = crate::i18n::t1("断点请求 #{0} 已处理", &(id));
         }
     }
 
@@ -4730,11 +4713,11 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let host = self.bp_host_input.read(cx).value().trim().to_string();
         let path = self.bp_path_input.read(cx).value().trim().to_string();
         if host.is_empty() && path.is_empty() {
-            self.status_banner = "请至少填写断点 Host 或 Path".into();
+            self.status_banner = crate::i18n::t("请至少填写断点 Host 或 Path").into();
             return false;
         }
         let phase_tag = if self.new_bp_response { "Resp" } else { "Req" };
-        let name = format!("{} 断点 {}{}", phase_tag, host, path);
+        let name = crate::i18n::t3("{0} 断点 {1}{2}", &(phase_tag), &(host), &(path));
         self.config.breakpoint_rules.insert(
             0,
             BreakpointRule {
@@ -4749,7 +4732,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         );
         self.bp_host_input.update(cx, |tf, cx| tf.clear(cx));
         self.bp_path_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = "已添加断点规则".into();
+        self.status_banner = crate::i18n::t("已添加断点规则").into();
         self.recompile();
         true
     }
@@ -4773,7 +4756,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
             .or_else(|| entries.first().cloned());
         let Some(ex) = selected else {
-            self.status_banner = "没有可重放的抓包记录".into();
+            self.status_banner = crate::i18n::t("没有可重放的抓包记录").into();
             return;
         };
         if self.mitm_handle.is_none() {
@@ -4786,7 +4769,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         self.tokio_rt.spawn(async move {
             let _ = replay_exchange(addr, &ex).await;
         });
-        self.status_banner = "已重放选中请求".into();
+        self.status_banner = crate::i18n::t("已重放选中请求").into();
     }
 
     pub fn copy_selected_curl(&mut self, cx: &mut Context<Self>) {
@@ -4796,12 +4779,12 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
             .or_else(|| entries.first().cloned());
         let Some(ex) = selected else {
-            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("没有可导出的抓包记录"));
             return;
         };
         let curl = format_curl(&ex);
         cx.write_to_clipboard(ClipboardItem::new_string(curl));
-        self.push_toast(ToastLevel::Success, "已复制 cURL 命令到剪贴板");
+        self.push_toast(ToastLevel::Success, crate::i18n::t("已复制 cURL 命令到剪贴板"));
     }
 
     pub fn copy_selected_fetch(&mut self, cx: &mut Context<Self>) {
@@ -4811,7 +4794,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
             .or_else(|| entries.first().cloned());
         let Some(ex) = selected else {
-            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("没有可导出的抓包记录"));
             return;
         };
         self.copy_fetch_for_exchange(&ex, cx);
@@ -4846,7 +4829,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         );
         cx.write_to_clipboard(ClipboardItem::new_string(code));
         self.context_menu = None;
-        self.push_toast(ToastLevel::Success, "已复制 JS Fetch 代码");
+        self.push_toast(ToastLevel::Success, crate::i18n::t("已复制 JS Fetch 代码"));
     }
 
     pub fn copy_selected_python(&mut self, cx: &mut Context<Self>) {
@@ -4856,7 +4839,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .and_then(|id| entries.iter().find(|e| e.id == id).cloned())
             .or_else(|| entries.first().cloned());
         let Some(ex) = selected else {
-            self.push_toast(ToastLevel::Warn, "没有可导出的抓包记录");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("没有可导出的抓包记录"));
             return;
         };
         self.copy_python_for_exchange(&ex, cx);
@@ -4909,7 +4892,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         code.push_str("print(resp.status_code, resp.text)\n");
         cx.write_to_clipboard(ClipboardItem::new_string(code));
         self.context_menu = None;
-        self.push_toast(ToastLevel::Success, "已复制 Python requests 代码");
+        self.push_toast(ToastLevel::Success, crate::i18n::t("已复制 Python requests 代码"));
     }
 
     pub fn step_capture_selection(&mut self, delta: isize) {
@@ -5004,7 +4987,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if let Some(ref tag) = group_tag {
             self.push_toast(
                 ToastLevel::Success,
-                format!("策略组 [{}] 已切换为 {}", tag, member),
+                crate::i18n::t2("策略组 [{0}] 已切换为 {1}", &(tag), &(member)),
             );
         }
         if self.config.proxy_enabled {
@@ -5017,7 +5000,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         log_hub.push(
                             "System",
                             LogLevel::Warn,
-                            format!("Clash API 切换策略组 [{} -> {}] 失败: {}", tag, m, err),
+                            crate::i18n::t3("Clash API 切换策略组 [{0} -> {1}] 失败: {2}", &(tag), &(m), &(err)),
                         );
                     }
                 });
@@ -5051,7 +5034,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
         }
         self.config.default_outbound = tag.to_string();
-        self.push_toast(ToastLevel::Success, format!("默认出站已设为: {}", tag));
+        self.push_toast(ToastLevel::Success, crate::i18n::t1("默认出站已设为: {0}", &(tag)));
         self.recompile();
     }
 
@@ -5066,7 +5049,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         };
         let Some(tag) = removed_tag else {
-            self.status_banner = "内置 DIRECT / BLOCK 出口不可删除".into();
+            self.status_banner = crate::i18n::t("内置 DIRECT / BLOCK 出口不可删除").into();
             return;
         };
         self.config.nodes.retain(|n| n.id != node_id);
@@ -5102,7 +5085,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 rr.target_outbound = fallback.clone();
             }
         }
-        self.status_banner = format!("已删除节点 {} 并同步清理引用", tag);
+        self.status_banner = crate::i18n::t1("已删除节点 {0} 并同步清理引用", &(tag));
         self.recompile();
     }
 
@@ -5141,7 +5124,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     fn refresh_subscription_inner(&mut self, sub_id: &str, proxy_only: bool) {
         if self.fetching_sub {
-            self.status_banner = "正在拉取其他订阅，请稍候...".into();
+            self.status_banner = crate::i18n::t("正在拉取其他订阅，请稍候...").into();
             return;
         }
         let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id) else {
@@ -5151,15 +5134,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let sub_name = sub.name.clone();
         let proxy_candidates = self.subscription_proxy_candidates();
         if proxy_only && proxy_candidates.is_empty() {
-            let msg = "未检测到可用代理，请先开启代理核心或系统代理后再点「代理更新」".to_string();
+            let msg = crate::i18n::t("未检测到可用代理，请先开启代理核心或系统代理后再点「代理更新」").to_string();
             self.sub_last_feedback = Some((msg.clone(), true));
             self.status_banner = msg;
             return;
         }
         self.fetching_sub = true;
-        let label = if proxy_only { "代理更新" } else { "更新订阅" };
-        self.sub_last_feedback = Some((format!("正在{} {} ...", label, sub_name), false));
-        self.status_banner = format!("正在{}: {}...", label, sub_name);
+        let label = if proxy_only { crate::i18n::t("代理更新") } else { crate::i18n::t("更新订阅") };
+        self.sub_last_feedback = Some((crate::i18n::t2("正在{0} {1} ...", &(label), &(sub_name)), false));
+        self.status_banner = crate::i18n::t2("正在{0}: {1}...", &(label), &(sub_name));
         let slot = Arc::clone(&self.sub_fetch_result);
         self.tokio_rt.spawn(async move {
             let fetched = fetch_subscription_full(&url_clone, &proxy_candidates, proxy_only)
@@ -5174,7 +5157,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
     pub fn refresh_all_subscriptions(&mut self) {
         let ids: Vec<String> = self.config.subscriptions.iter().map(|s| s.id.clone()).collect();
         if ids.is_empty() {
-            self.status_banner = "当前没有可更新的订阅源".into();
+            self.status_banner = crate::i18n::t("当前没有可更新的订阅源").into();
             return;
         }
         if self.fetching_sub {
@@ -5183,7 +5166,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     self.pending_sub_refresh_ids.push_back(id);
                 }
             }
-            self.status_banner = "已将全部订阅加入更新队列".into();
+            self.status_banner = crate::i18n::t("已将全部订阅加入更新队列").into();
             return;
         }
         let mut queue: std::collections::VecDeque<String> = ids.into_iter().collect();
@@ -5244,11 +5227,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 }
             }
         }
-        self.status_banner = format!(
-            "已移除订阅源并清理 {} 个节点 / {} 条规则",
-            removed_tags.len(),
-            removed_rules
-        );
+        self.status_banner = crate::i18n::t2("已移除订阅源并清理 {0} 个节点 / {1} 条规则", &(removed_tags.len()), &(removed_rules));
         self.recompile();
     }
 
@@ -5277,9 +5256,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
             .min_by_key(|(_, ms)| *ms);
         if let Some((tag, ms)) = best {
             self.select_group_member(group_id, &tag);
-            self.status_banner = format!("已自动切换至最快节点: {} ({} ms)", tag, ms);
+            self.status_banner = crate::i18n::t2("已自动切换至最快节点: {0} ({1} ms)", &(tag), &(ms));
         } else {
-            self.status_banner = "当前策略组尚无测速结果，请先点击「测速」".into();
+            self.status_banner = crate::i18n::t("当前策略组尚无测速结果，请先点击「测速」").into();
         }
     }
 
@@ -5310,7 +5289,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 g.test_url = clean.clone();
             }
         }
-        self.status_banner = format!("测速地址已设为: {}", clean);
+        self.status_banner = crate::i18n::t1("测速地址已设为: {0}", &(clean));
         self.recompile();
     }
 
@@ -5333,9 +5312,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let test_url = self.config.url_test_url.clone();
         self.testing_latency = true;
         self.status_banner = if use_clash_api {
-            "正在通过 Clash API 并发 URL-Test 真实延迟...".into()
+            crate::i18n::t("正在通过 Clash API 并发 URL-Test 真实延迟...").into()
         } else {
-            "核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...".into()
+            crate::i18n::t("核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...").into()
         };
 
         let targets: Vec<(String, String, String, u16, ProxyProtocol)> = self
@@ -5397,10 +5376,10 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let raw = normalize_subscription_input(&raw_orig);
         if raw.is_empty() {
             self.sub_last_feedback = Some((
-                "请先粘贴订阅链接（https://...）、Clash YAML、Surge [Proxy] 或节点链接".into(),
+                crate::i18n::t("请先粘贴订阅链接（https://...）、Clash YAML、Surge [Proxy] 或节点链接").into(),
                 true,
             ));
-            self.status_banner = "请输入或粘贴订阅链接 / 节点内容".into();
+            self.status_banner = crate::i18n::t("请输入或粘贴订阅链接 / 节点内容").into();
             return;
         }
 
@@ -5410,13 +5389,13 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
             let proxy_candidates = self.subscription_proxy_candidates();
             let route_hint = if proxy_candidates.is_empty() {
-                "直连"
+                crate::i18n::t("直连")
             } else {
-                "直连 + 自动代理回退"
+                crate::i18n::t("直连 + 自动代理回退")
             };
             self.fetching_sub = true;
-            self.sub_last_feedback = Some((format!("正在拉取远程订阅（{}）...", route_hint), false));
-            self.status_banner = format!("正在拉取远程订阅（{}）...", route_hint);
+            self.sub_last_feedback = Some((crate::i18n::t1("正在拉取远程订阅（{0}）...", &(route_hint)), false));
+            self.status_banner = crate::i18n::t1("正在拉取远程订阅（{0}）...", &(route_hint));
             self.log_hub.push(
                 "System",
                 LogLevel::Info,
@@ -5488,7 +5467,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     } else {
                         self.push_toast(
                             ToastLevel::Warn,
-                            format!("过滤正则过于严格（{} 节点全部被排除），已保留原始节点", raw_count),
+                            crate::i18n::t1("过滤正则过于严格（{0} 节点全部被排除），已保留原始节点", &(raw_count)),
                         );
                     }
                 }
@@ -5632,7 +5611,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                                 .ok()
                                 .and_then(|u| u.host_str().map(str::to_string))
                         })
-                        .unwrap_or_else(|| "远程订阅".into());
+                        .unwrap_or_else(|| crate::i18n::t("远程订阅").into());
                     if let Some(existing) =
                         self.config.subscriptions.iter_mut().find(|s| s.url == url)
                     {
@@ -5680,19 +5659,19 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     }
                 }
                 let grp_note = if added_groups > 0 {
-                    format!("，{} 个策略组", added_groups)
+                    crate::i18n::t1("，{0} 个策略组", &(added_groups))
                 } else {
                     String::new()
                 };
                 let rule_note = if added_rules > 0 {
-                    format!("，{} 条规则", added_rules)
+                    crate::i18n::t1("，{0} 条规则", &(added_rules))
                 } else {
                     String::new()
                 };
                 let sync_note = if !old_sub_tags.is_empty() {
-                    format!("（已同步替换 {} 个旧节点）", old_sub_tags.len())
+                    crate::i18n::t1("（已同步替换 {0} 个旧节点）", &(old_sub_tags.len()))
                 } else if total_parsed > added {
-                    format!("（{} 个重复已跳过）", total_parsed - added)
+                    crate::i18n::t1("（{0} 个重复已跳过）", &(total_parsed - added))
                 } else {
                     String::new()
                 };
@@ -5708,14 +5687,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
             Ok(_) => {
                 let msg =
-                    "未解析到有效节点（请检查链接是否为 Surge/Clash/sing-box/URI 格式）"
+                    crate::i18n::t("未解析到有效节点（请检查链接是否为 Surge/Clash/sing-box/URI 格式）")
                         .to_string();
                 self.sub_last_feedback = Some((msg.clone(), true));
                 self.status_banner = msg;
                 false
             }
             Err(err) => {
-                let msg = format!("订阅解析失败: {}", err);
+                let msg = crate::i18n::t1("订阅解析失败: {0}", &(err));
                 self.log_hub.push("System", LogLevel::Error, msg.clone());
                 self.sub_last_feedback = Some((msg.clone(), true));
                 self.status_banner = msg;
@@ -5745,7 +5724,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 }
             }
         }
-        self.status_banner = format!("已刷新本机进程，发现 {} 个应用", self.running_apps.len());
+        self.status_banner = crate::i18n::t1("已刷新本机进程，发现 {0} 个应用", &(self.running_apps.len()));
     }
 
     pub fn bind_running_app_by_path(&mut self, app: &RunningApp) {
@@ -5755,7 +5734,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             AppMatcher::ProcessName(app.name.clone())
         };
         if self.config.app_rules.iter().any(|r| r.matcher == matcher) {
-            self.status_banner = format!("{} 已在分流规则中", app.display_name);
+            self.status_banner = crate::i18n::t1("{0} 已在分流规则中", &(app.display_name));
             return;
         }
         let target = self
@@ -5775,7 +5754,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             enabled: true,
         });
         self.selected_app_rule_id = Some(id);
-        self.status_banner = format!("已绑定应用分流: {}", app.display_name);
+        self.status_banner = crate::i18n::t1("已绑定应用分流: {0}", &(app.display_name));
         self.recompile();
     }
 
@@ -5787,7 +5766,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .trim()
             .to_string();
         if raw.is_empty() {
-            self.status_banner = "请输入要附加的子进程名或目录路径".into();
+            self.status_banner = crate::i18n::t("请输入要附加的子进程名或目录路径").into();
             return false;
         }
         let target_id = self
@@ -5795,7 +5774,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .clone()
             .or_else(|| self.config.app_rules.first().map(|r| r.id.clone()));
         let Some(tid) = target_id else {
-            self.status_banner = "请先创建一个应用分流卡片".into();
+            self.status_banner = crate::i18n::t("请先创建一个应用分流卡片").into();
             return false;
         };
         let matcher = if raw.contains('/') || raw.contains('\\') {
@@ -5806,7 +5785,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == tid) {
             if !rule.extra_matchers.contains(&matcher) {
                 rule.extra_matchers.push(matcher);
-                self.status_banner = format!("已将 {} 合并至 [{}]", raw, rule.display_name);
+                self.status_banner = crate::i18n::t2("已将 {0} 合并至 [{1}]", &(raw), &(rule.display_name));
             }
         }
         self.app_extra_matcher_input.update(cx, |tf, cx| tf.clear(cx));
@@ -5824,11 +5803,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     pub fn toggle_rule_mitm(&mut self, rule_id: &str) {
         if let Some(rule) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
             rule.mitm_enabled = !rule.mitm_enabled;
-            self.status_banner = format!(
-                "{} 抓包已{}",
-                rule.display_name,
-                if rule.mitm_enabled { "开启" } else { "关闭" }
-            );
+            self.status_banner = crate::i18n::t2("{0} 抓包已{1}", &(rule.display_name), &(if rule.mitm_enabled { crate::i18n::t("开启") } else { crate::i18n::t("关闭") }));
         }
         self.recompile();
     }
@@ -5838,7 +5813,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if self.selected_app_rule_id.as_deref() == Some(rule_id) {
             self.selected_app_rule_id = self.config.app_rules.first().map(|r| r.id.clone());
         }
-        self.push_toast(ToastLevel::Info, "已移除应用规则");
+        self.push_toast(ToastLevel::Info, crate::i18n::t("已移除应用规则"));
         self.recompile();
     }
 
@@ -5848,7 +5823,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 let removed = rule.extra_matchers.remove(idx);
                 self.push_toast(
                     ToastLevel::Info,
-                    format!("已移除子进程匹配: {}", removed.value()),
+                    crate::i18n::t1("已移除子进程匹配: {0}", &(removed.value())),
                 );
                 self.recompile();
             }
@@ -5870,7 +5845,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         {
             existing.enabled = true;
             existing.target_outbound = outbound.to_string();
-            self.push_toast(ToastLevel::Info, format!("已启用并更新应用套件: {}", name));
+            self.push_toast(ToastLevel::Info, crate::i18n::t1("已启用并更新应用套件: {0}", &(name)));
             self.recompile();
             return;
         }
@@ -5902,7 +5877,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         );
         self.push_toast(
             ToastLevel::Success,
-            format!("已添加应用套件 [{}] → {}", name, target),
+            crate::i18n::t2("已添加应用套件 [{0}] → {1}", &(name), &(target)),
         );
         self.recompile();
     }
@@ -5916,7 +5891,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             return;
         }
         let res = evaluate_route(&self.config, &q);
-        self.status_banner = format!("测试 [{}] → 命中 {} ({})", q, res.matched_kind, res.outbound);
+        self.status_banner = crate::i18n::t3("测试 [{0}] → 命中 {1} ({2})", &(q), &(res.matched_kind), &(res.outbound));
         self.rule_eval_result = Some(res);
     }
 
@@ -5927,12 +5902,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     ) -> bool {
         let pattern = self.rule_pattern_input.read(cx).value().trim().to_string();
         if pattern.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入域名、IP 网段、端口号、进程名或规则集");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入域名、IP 网段、端口号、进程名或规则集"));
             return false;
         }
         let note_raw = self.rule_note_input.read(cx).value().trim().to_string();
         let note = if note_raw.is_empty() {
-            "用户自定义规则".into()
+            crate::i18n::t("用户自定义规则").into()
         } else {
             note_raw
         };
@@ -5947,12 +5922,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             }
             self.push_toast(
                 ToastLevel::Success,
-                format!(
-                    "已更新规则: {} {} → {}",
-                    self.new_rule_kind.badge(),
-                    pattern,
-                    self.new_rule_target
-                ),
+                crate::i18n::t3("已更新规则: {0} {1} → {2}", &(self.new_rule_kind.badge()), &(pattern), &(self.new_rule_target)),
             );
         } else {
             let rule = RouteRule {
@@ -5967,12 +5937,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             self.config.route_rules.insert(0, rule);
             self.push_toast(
                 ToastLevel::Success,
-                format!(
-                    "已添加规则: {} {} → {}",
-                    self.new_rule_kind.badge(),
-                    pattern,
-                    self.new_rule_target
-                ),
+                crate::i18n::t3("已添加规则: {0} {1} → {2}", &(self.new_rule_kind.badge()), &(pattern), &(self.new_rule_target)),
             );
         }
         self.rule_pattern_input.update(cx, |tf, cx| tf.clear(cx));
@@ -5986,7 +5951,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             if idx > 0 {
                 let item = self.config.route_rules.remove(idx);
                 self.config.route_rules.insert(0, item);
-                self.push_toast(ToastLevel::Info, "已置顶该分流规则");
+                self.push_toast(ToastLevel::Info, crate::i18n::t("已置顶该分流规则"));
                 self.recompile();
             }
         }
@@ -6001,10 +5966,10 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         });
         let removed = before.saturating_sub(self.config.route_rules.len());
         if removed > 0 {
-            self.push_toast(ToastLevel::Success, format!("已清理 {} 条重复规则", removed));
+            self.push_toast(ToastLevel::Success, crate::i18n::t1("已清理 {0} 条重复规则", &(removed)));
             self.recompile();
         } else {
-            self.push_toast(ToastLevel::Info, "当前没有重复规则");
+            self.push_toast(ToastLevel::Info, crate::i18n::t("当前没有重复规则"));
         }
     }
 
@@ -6018,12 +5983,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         {
             existing.enabled = true;
             existing.target_outbound = outbound.to_string();
-            self.status_banner = format!(
-                "已启用并更新内置规则: {} {} → {}",
-                kind.badge(),
-                pattern,
-                outbound
-            );
+            self.status_banner = crate::i18n::t3("已启用并更新内置规则: {0} {1} → {2}", &(kind.badge()), &(pattern), &(outbound));
         } else {
             self.config.route_rules.insert(
                 0,
@@ -6037,12 +5997,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     source_id: None,
                 },
             );
-            self.status_banner = format!(
-                "已添加常用规则: {} {} → {}",
-                kind.badge(),
-                pattern,
-                outbound
-            );
+            self.status_banner = crate::i18n::t3("已添加常用规则: {0} {1} → {2}", &(kind.badge()), &(pattern), &(outbound));
         }
         self.recompile();
     }
@@ -6061,9 +6016,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             }
         }
         self.status_banner = if added > 0 {
-            format!("已一键补齐 {} 条内置常用规则（Google / YouTube / AI / GitHub / SSH 等）", added)
+            crate::i18n::t1("已一键补齐 {0} 条内置常用规则（Google / YouTube / AI / GitHub / SSH 等）", &(added))
         } else {
-            "所有内置常用规则均已存在".into()
+            crate::i18n::t("所有内置常用规则均已存在").into()
         };
         self.recompile();
     }
@@ -6087,7 +6042,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
 
     pub fn delete_route_rule(&mut self, id: &str) {
         self.config.route_rules.retain(|r| r.id != id);
-        self.status_banner = "已删除分流规则".into();
+        self.status_banner = crate::i18n::t("已删除分流规则").into();
         self.recompile();
     }
 
@@ -6118,7 +6073,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             if !valid_fakeip {
                 self.push_toast(
                     ToastLevel::Error,
-                    "Fake-IP 网段格式无效，例如 198.18.0.0/15",
+                    crate::i18n::t("Fake-IP 网段格式无效，例如 198.18.0.0/15"),
                 );
                 return;
             }
@@ -6135,7 +6090,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if !fakeip.is_empty() {
             self.config.dns.fake_ip_inet4_range = fakeip;
         }
-        self.status_banner = "DNS 配置已保存并重新编译".into();
+        self.status_banner = crate::i18n::t("DNS 配置已保存并重新编译").into();
         self.recompile();
     }
 
@@ -6143,13 +6098,13 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let domain = self.host_domain_input.read(cx).value().trim().to_string();
         let ip = self.host_ip_input.read(cx).value().trim().to_string();
         if domain.is_empty() || ip.is_empty() {
-            self.status_banner = "请同时填写域名与目标 IP".into();
+            self.status_banner = crate::i18n::t("请同时填写域名与目标 IP").into();
             return;
         }
         if ip.parse::<std::net::IpAddr>().is_err() {
             self.push_toast(
                 ToastLevel::Error,
-                "目标 IP 格式无效（请输入合法 IPv4 或 IPv6 地址）",
+                crate::i18n::t("目标 IP 格式无效（请输入合法 IPv4 或 IPv6 地址）"),
             );
             return;
         }
@@ -6161,7 +6116,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         });
         self.host_domain_input.update(cx, |tf, cx| tf.clear(cx));
         self.host_ip_input.update(cx, |tf, cx| tf.clear(cx));
-        self.status_banner = format!("已添加 Host 映射: {} → {}", domain, ip);
+        self.status_banner = crate::i18n::t2("已添加 Host 映射: {0} → {1}", &(domain), &(ip));
         self.recompile();
     }
 
@@ -6194,7 +6149,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .parse::<u16>()
             .unwrap_or(0);
         if tag.is_empty() || server.is_empty() || port == 0 {
-            self.status_banner = "请填写节点名称、服务器地址与有效端口 (1-65535)".into();
+            self.status_banner = crate::i18n::t("请填写节点名称、服务器地址与有效端口 (1-65535)").into();
             return false;
         }
         let secret = self.node_secret_input.read(cx).value().trim().to_string();
@@ -6278,7 +6233,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     }
                 }
             }
-            self.push_toast(ToastLevel::Success, format!("已更新节点: {}", tag));
+            self.push_toast(ToastLevel::Success, crate::i18n::t1("已更新节点: {0}", &(tag)));
         } else {
             let network = if !grpc_svc.is_empty() {
                 Some("grpc".into())
@@ -6323,7 +6278,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 }
             }
             self.config.nodes.push(node);
-            self.push_toast(ToastLevel::Success, format!("已添加手动节点: {}", tag));
+            self.push_toast(ToastLevel::Success, crate::i18n::t1("已添加手动节点: {0}", &(tag)));
         }
         self.recompile();
         true
@@ -6331,11 +6286,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
 
     pub fn parse_node_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-            self.push_toast(ToastLevel::Warn, "剪贴板为空");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("剪贴板为空"));
             return;
         };
         let Ok(bundle) = parse_subscription_bundle(&text) else {
-            self.push_toast(ToastLevel::Error, "剪贴板中未识别到有效节点 URI");
+            self.push_toast(ToastLevel::Error, crate::i18n::t("剪贴板中未识别到有效节点 URI"));
             return;
         };
         let Some(n) = bundle
@@ -6343,7 +6298,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .into_iter()
             .find(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block))
         else {
-            self.push_toast(ToastLevel::Error, "剪贴板中未识别到有效节点 URI");
+            self.push_toast(ToastLevel::Error, crate::i18n::t("剪贴板中未识别到有效节点 URI"));
             return;
         };
         self.node_edit_proto = n.protocol;
@@ -6368,14 +6323,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.node_wg_addr_input.update(cx, |tf, cx| tf.set_value(n.wg_local_address.unwrap_or_default(), cx));
         self.node_wg_peer_pk_input.update(cx, |tf, cx| tf.set_value(n.wg_peer_public_key.unwrap_or_default(), cx));
         self.node_ssh_key_input.update(cx, |tf, cx| tf.set_value(n.ssh_private_key.unwrap_or_default(), cx));
-        self.push_toast(ToastLevel::Success, format!("已从剪贴板解析节点: {}", tag));
+        self.push_toast(ToastLevel::Success, crate::i18n::t1("已从剪贴板解析节点: {0}", &(tag)));
     }
 
     pub fn copy_node_uri(&mut self, node_id: &str, cx: &mut Context<Self>) {
         if let Some(n) = self.config.nodes.iter().find(|n| n.id == node_id) {
             let uri = format_node_uri(n);
             cx.write_to_clipboard(ClipboardItem::new_string(uri));
-            self.status_banner = format!("已复制节点分享链接: {}", n.tag);
+            self.status_banner = crate::i18n::t1("已复制节点分享链接: {0}", &(n.tag));
         }
     }
 
@@ -6386,11 +6341,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     ) -> bool {
         let name = self.grp_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入策略组名称");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入策略组名称"));
             return false;
         }
         if editing_id.is_none() && self.config.policy_groups.iter().any(|g| g.tag == name) {
-            self.push_toast(ToastLevel::Warn, format!("策略组 [{}] 已存在", name));
+            self.push_toast(ToastLevel::Warn, crate::i18n::t1("策略组 [{0}] 已存在", &(name)));
             return false;
         }
         let inc_raw = self.grp_include_input.read(cx).value().trim().to_string();
@@ -6465,7 +6420,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     }
                 }
             }
-            self.push_toast(ToastLevel::Success, format!("已更新策略组: {}", name));
+            self.push_toast(ToastLevel::Success, crate::i18n::t1("已更新策略组: {0}", &(name)));
         } else {
             let mut grp = PolicyGroup {
                 id: format!("grp-{}", &Uuid::new_v4().to_string()[..8]),
@@ -6482,7 +6437,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             let resolved = grp.resolve_members(&self.config.nodes);
             grp.selected = resolved[0].clone();
             self.config.policy_groups.push(grp);
-            self.push_toast(ToastLevel::Success, format!("已创建策略组: {}", name));
+            self.push_toast(ToastLevel::Success, crate::i18n::t1("已创建策略组: {0}", &(name)));
         }
         self.grp_name_input.update(cx, |tf, cx| tf.clear(cx));
         self.grp_members_input.update(cx, |tf, cx| tf.clear(cx));
@@ -6495,9 +6450,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     pub fn toggle_override_script(&mut self) {
         self.config.override_enabled = !self.config.override_enabled;
         let msg = if self.config.override_enabled {
-            "已启用配置覆写脚本 (Profile JS Override)"
+            crate::i18n::t("已启用配置覆写脚本 (Profile JS Override)")
         } else {
-            "已禁用配置覆写脚本"
+            crate::i18n::t("已禁用配置覆写脚本")
         };
         self.push_toast(ToastLevel::Info, msg);
         self.recompile();
@@ -6508,7 +6463,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.config.override_enabled = true;
         self.recompile();
         if self.override_last_error.is_none() {
-            self.push_toast(ToastLevel::Success, "覆写脚本已应用并重新编译 sing-box 配置");
+            self.push_toast(ToastLevel::Success, crate::i18n::t("覆写脚本已应用并重新编译 sing-box 配置"));
         }
     }
 
@@ -6523,7 +6478,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.config.override_enabled = true;
         self.recompile();
         if self.override_last_error.is_none() {
-            self.push_toast(ToastLevel::Success, "已套用覆写模板并重新编译");
+            self.push_toast(ToastLevel::Success, crate::i18n::t("已套用覆写模板并重新编译"));
         }
     }
 
@@ -6538,7 +6493,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             return;
         };
         if tag == "Proxy" {
-            self.status_banner = "内置 Proxy 策略组不可删除".into();
+            self.status_banner = crate::i18n::t("内置 Proxy 策略组不可删除").into();
             return;
         }
         self.config.policy_groups.retain(|g| g.id != group_id);
@@ -6554,7 +6509,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if self.config.default_outbound == tag {
             self.config.default_outbound = "Proxy".into();
         }
-        self.status_banner = format!("已删除策略组: {}", tag);
+        self.status_banner = crate::i18n::t1("已删除策略组: {0}", &(tag));
         self.recompile();
     }
 
@@ -6617,7 +6572,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         cx: &mut Context<Self>,
     ) {
         self.rw_name_input
-            .update(cx, |tf, cx| tf.set_value(format!("改写 {}", ex.path), cx));
+            .update(cx, |tf, cx| tf.set_value(crate::i18n::t1("改写 {0}", &(ex.path)), cx));
         self.rw_host_input
             .update(cx, |tf, cx| tf.set_value(ex.host.clone(), cx));
         self.rw_path_input
@@ -6677,12 +6632,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             && url_regex.is_empty()
             && map_local_file.is_empty()
         {
-            self.status_banner = "请至少填写规则名称、匹配条件、Header、URL 正则、本地文件或脚本".into();
+            self.status_banner = crate::i18n::t("请至少填写规则名称、匹配条件、Header、URL 正则、本地文件或脚本").into();
             return false;
         }
 
         let rule_name = if name.is_empty() {
-            format!("规则 {}", if !path.is_empty() { &path } else { &host })
+            crate::i18n::t1("规则 {0}", &(if !path.is_empty() { &path } else { &host }))
         } else {
             name
         };
@@ -6719,7 +6674,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 updated.url_redirect_status = (!url_redirect.is_empty()).then(|| updated.url_redirect_status.unwrap_or(302));
                 *existing = updated;
             }
-            self.status_banner = format!("已更新改包规则: {}", rule_name);
+            self.status_banner = crate::i18n::t1("已更新改包规则: {0}", &(rule_name));
         } else {
             let new_rule = RewriteRule {
                 id: Uuid::new_v4().to_string(),
@@ -6746,7 +6701,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 reject: false,
             };
             self.config.rewrite_rules.insert(0, new_rule);
-            self.status_banner = format!("已添加改包规则: {}", rule_name);
+            self.status_banner = crate::i18n::t1("已添加改包规则: {0}", &(rule_name));
         }
 
         self.rw_name_input.update(cx, |tf, cx| tf.clear(cx));
@@ -6774,12 +6729,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let clash = self.port_clash_input.read(cx).value().trim().parse::<u16>().unwrap_or(0);
         let ports = [mixed, mitm, egress, clash];
         if ports.iter().any(|&p| p < 1024) {
-            self.status_banner = "端口必须位于 1024–65535 之间".into();
+            self.status_banner = crate::i18n::t("端口必须位于 1024–65535 之间").into();
             return;
         }
         let uniq: std::collections::HashSet<u16> = ports.into_iter().collect();
         if uniq.len() != 4 {
-            self.status_banner = "Mixed / MITM / Egress / Clash API 端口不可重复".into();
+            self.status_banner = crate::i18n::t("Mixed / MITM / Egress / Clash API 端口不可重复").into();
             return;
         }
         let dns_port = self.config.mitm.dns_capture_port;
@@ -6787,10 +6742,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if ports.iter().any(|&p| p == dns_port || p == ponte_port) {
             self.push_toast(
                 ToastLevel::Error,
-                format!(
-                    "端口与 DNS 抓包(:{})或 Ponte(:{})冲突",
-                    dns_port, ponte_port
-                ),
+                crate::i18n::t2("端口与 DNS 抓包(:{0})或 Ponte(:{1})冲突", &(dns_port), &(ponte_port)),
             );
             return;
         }
@@ -6845,7 +6797,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 self.status_banner = msg;
             }
             Err(e) => {
-                self.status_banner = format!("开机自启设置失败: {}", e);
+                self.status_banner = crate::i18n::t1("开机自启设置失败: {0}", &(e));
             }
         }
     }
@@ -6857,7 +6809,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.checking_exit_ip = true;
         let proxy_port = self.config.proxy_enabled.then_some(self.config.mixed_port);
         let slot = Arc::clone(&self.exit_ip_slot);
-        self.status_banner = "正在并发检测直连与代理出口 IP...".into();
+        self.status_banner = crate::i18n::t("正在并发检测直连与代理出口 IP...").into();
         self.tokio_rt.spawn(async move {
             let info = check_exit_ip(proxy_port).await;
             if let Ok(mut g) = slot.write() {
@@ -6877,9 +6829,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             Ok(()) => {
                 let p = file.display().to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
-                self.status_banner = format!("已导出 JSON 备份并复制路径: {}", p);
+                self.status_banner = crate::i18n::t1("已导出 JSON 备份并复制路径: {0}", &(p));
             }
-            Err(e) => self.status_banner = format!("导出 JSON 失败: {}", e),
+            Err(e) => self.status_banner = crate::i18n::t1("导出 JSON 失败: {0}", &(e)),
         }
     }
 
@@ -6895,25 +6847,25 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             Ok(()) => {
                 let p = file.display().to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
-                self.status_banner = format!("已导出 Surge .conf 并复制路径: {}", p);
+                self.status_banner = crate::i18n::t1("已导出 Surge .conf 并复制路径: {0}", &(p));
             }
-            Err(e) => self.status_banner = format!("导出 Surge 配置失败: {}", e),
+            Err(e) => self.status_banner = crate::i18n::t1("导出 Surge 配置失败: {0}", &(e)),
         }
     }
 
     pub fn import_profile_json(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = pick_text_file_native("选择 NetPrism JSON 备份或 Surge .conf 文件") else {
+        let Some(path) = pick_text_file_native(crate::i18n::t("选择 NetPrism JSON 备份或 Surge .conf 文件")) else {
             return;
         };
         let Ok(raw) = std::fs::read_to_string(&path) else {
-            self.status_banner = format!("无法读取文件: {}", path);
+            self.status_banner = crate::i18n::t1("无法读取文件: {0}", &(path));
             return;
         };
         if let Ok(loaded) = serde_json::from_str::<AppConfig>(&raw) {
             let name = std::path::Path::new(&path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "导入配置".into());
+                .unwrap_or_else(|| crate::i18n::t("导入配置").into());
             if let Ok(entry) = self
                 .profile_store
                 .create_profile(&self.data_dir, &name, &loaded)
@@ -6923,7 +6875,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 self.config.proxy_enabled = was_proxy;
                 self.sync_ui_theme();
                 self.sync_config_inputs(cx);
-                self.status_banner = format!("已导入并切换至 Profile: {}", entry.name);
+                self.status_banner = crate::i18n::t1("已导入并切换至 Profile: {0}", &(entry.name));
                 self.recompile();
             }
         } else {
@@ -6932,13 +6884,13 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     }
 
     pub fn duplicate_active_profile(&mut self) {
-        let name = format!("{} 副本", self.profile_store.active_name());
+        let name = crate::i18n::t1("{0} 副本", &(self.profile_store.active_name()));
         let seed = self.config.clone();
         if let Ok(entry) = self
             .profile_store
             .create_profile(&self.data_dir, &name, &seed)
         {
-            self.status_banner = format!("已复制并切换至: {}", entry.name);
+            self.status_banner = crate::i18n::t1("已复制并切换至: {0}", &(entry.name));
             self.recompile();
         }
     }
@@ -6957,18 +6909,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .find(|r| r.id == rule_id)
         {
             rule.enabled = !rule.enabled;
-            self.status_banner = format!(
-                "改包规则 [{}] 已{}",
-                rule.name,
-                if rule.enabled { "启用" } else { "停用" }
-            );
+            self.status_banner = crate::i18n::t2("改包规则 [{0}] 已{1}", &(rule.name), &(if rule.enabled { crate::i18n::t("启用") } else { crate::i18n::t("停用") }));
         }
         self.recompile();
     }
 
     pub fn delete_rewrite_rule(&mut self, rule_id: &str) {
         self.config.rewrite_rules.retain(|r| r.id != rule_id);
-        self.status_banner = "已删除改包规则".into();
+        self.status_banner = crate::i18n::t("已删除改包规则").into();
         self.recompile();
     }
 
@@ -6980,7 +6928,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.last_capture_len = 0;
         self.last_mitm_bytes = 0;
         self.last_mirrored_capture_id = 0;
-        self.status_banner = "已清空抓包缓冲区".into();
+        self.status_banner = crate::i18n::t("已清空抓包缓冲区").into();
     }
 
     pub fn packet_entries(&self) -> Vec<PacketRecord> {
@@ -6995,15 +6943,15 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             ps.clear();
         }
         self.selected_packet_id = None;
-        self.status_banner = "已清空实时数据包列表".into();
+        self.status_banner = crate::i18n::t("已清空实时数据包列表").into();
     }
 
     pub fn toggle_wireshark_pause(&mut self) {
         self.wireshark_paused = !self.wireshark_paused;
         self.status_banner = if self.wireshark_paused {
-            "实时抓包视图已暂停（后台缓冲区保留当前数据）".into()
+            crate::i18n::t("实时抓包视图已暂停（后台缓冲区保留当前数据）").into()
         } else {
-            "已恢复实时抓包".into()
+            crate::i18n::t("已恢复实时抓包").into()
         };
     }
 
@@ -7020,7 +6968,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .map(|s| s.export_pcap())
             .unwrap_or_default();
         if bytes.len() <= 24 {
-            self.status_banner = "当前没有可导出的 .pcap 数据包".into();
+            self.status_banner = crate::i18n::t("当前没有可导出的 .pcap 数据包").into();
             return;
         }
         let dir = self.data_dir.join("exports");
@@ -7034,12 +6982,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 self.log_hub.push(
                     "System",
                     LogLevel::Info,
-                    format!("已导出 Wireshark .pcap 文件: {} ({} B)", pstr, bytes.len()),
+                    crate::i18n::t2("已导出 Wireshark .pcap 文件: {0} ({1} B)", &(pstr), &(bytes.len())),
                 );
-                self.status_banner = format!("已导出 .pcap（可直接用 Wireshark 打开），路径已复制: {}", pstr);
+                self.status_banner = crate::i18n::t1("已导出 .pcap（可直接用 Wireshark 打开），路径已复制: {0}", &(pstr));
             }
             Err(e) => {
-                self.status_banner = format!("导出 .pcap 失败: {}", e);
+                self.status_banner = crate::i18n::t1("导出 .pcap 失败: {0}", &(e));
             }
         }
     }
@@ -7055,14 +7003,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if let Some(ca) = &self.ca {
             ca_install_command_preview(ca.cert_path())
         } else {
-            "CA 证书尚未生成".into()
+            crate::i18n::t("CA 证书尚未生成").into()
         }
     }
 
     pub fn copy_ca_command(&mut self, cx: &mut Context<Self>) {
         let cmd = self.ca_cert_preview();
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-        self.status_banner = "CA 证书信任命令已复制到剪贴板".into();
+        self.status_banner = crate::i18n::t("CA 证书信任命令已复制到剪贴板").into();
     }
 
     // ---- v1.1.0 Phase 1/2/3 Action Methods ----
@@ -7079,9 +7027,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .flatten();
         let slot = Arc::clone(&self.unlock_slot);
         self.status_banner = if proxy_addr.is_some() {
-            "正在经当前代理并发检测 AI 与流媒体解锁...".into()
+            crate::i18n::t("正在经当前代理并发检测 AI 与流媒体解锁...").into()
         } else {
-            "正在直连并发检测 AI 与流媒体解锁...".into()
+            crate::i18n::t("正在直连并发检测 AI 与流媒体解锁...").into()
         };
         self.tokio_rt.spawn(async move {
             let report = probe_service_unlocks(proxy_addr).await;
@@ -7118,17 +7066,17 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.context_menu = None;
         self.push_toast(
             ToastLevel::Success,
-            format!("已设置进程规则: {} → {}", proc_clean, target),
+            crate::i18n::t2("已设置进程规则: {0} → {1}", &(proc_clean), &(target)),
         );
         self.recompile();
     }
 
     pub fn import_captures_har(&mut self) {
-        let Some(path) = pick_text_file_native("选择 HAR (.har / .json) 抓包文件导入") else {
+        let Some(path) = pick_text_file_native(crate::i18n::t("选择 HAR (.har / .json) 抓包文件导入")) else {
             return;
         };
         let Ok(raw) = std::fs::read_to_string(&path) else {
-            self.push_toast(ToastLevel::Error, format!("无法读取文件: {}", path));
+            self.push_toast(ToastLevel::Error, crate::i18n::t1("无法读取文件: {0}", &(path)));
             return;
         };
         match import_har(&raw) {
@@ -7150,11 +7098,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 }
                 self.push_toast(
                     ToastLevel::Success,
-                    format!("已导入 {} 条 HAR 会话记录", count),
+                    crate::i18n::t1("已导入 {0} 条 HAR 会话记录", &(count)),
                 );
             }
-            Ok(_) => self.push_toast(ToastLevel::Warn, "HAR 文件中没有有效记录"),
-            Err(e) => self.push_toast(ToastLevel::Error, format!("HAR 导入失败: {}", e)),
+            Ok(_) => self.push_toast(ToastLevel::Warn, crate::i18n::t("HAR 文件中没有有效记录")),
+            Err(e) => self.push_toast(ToastLevel::Error, crate::i18n::t1("HAR 导入失败: {0}", &(e))),
         }
     }
 
@@ -7162,12 +7110,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let label = format!("{} {}", ex.method, ex.path);
         self.diff_base_capture = Some(ex);
         self.context_menu = None;
-        self.push_toast(ToastLevel::Info, format!("已设为 Diff 基准 (A): {}", label));
+        self.push_toast(ToastLevel::Info, crate::i18n::t1("已设为 Diff 基准 (A): {0}", &(label)));
     }
 
     pub fn compare_capture_with_base(&mut self, ex: &CapturedExchange, cx: &mut Context<Self>) {
         let Some(base) = self.diff_base_capture.clone() else {
-            self.push_toast(ToastLevel::Warn, "请先右键一条记录「设为 Diff 基准 (A)」");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请先右键一条记录「设为 Diff 基准 (A)」"));
             return;
         };
         let fmt_ex = |e: &CapturedExchange| -> String {
@@ -7192,11 +7140,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.context_menu = None;
         self.active_tab = ActiveTab::Toolkit;
         self.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
-        self.push_toast(ToastLevel::Success, "已生成两条抓包记录的 Header + Body 对比");
+        self.push_toast(ToastLevel::Success, crate::i18n::t("已生成两条抓包记录的 Header + Body 对比"));
     }
 
     pub fn pick_map_local_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = pick_text_file_native("选择 Map Local 本地响应文件") {
+        if let Some(p) = pick_text_file_native(crate::i18n::t("选择 Map Local 本地响应文件")) {
             self.rw_map_local_file_input
                 .update(cx, |tf, cx| tf.set_value(p, cx));
         }
@@ -7208,7 +7156,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
         let target = self.mtr_target_input.read(cx).value().trim().to_string();
         if target.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入目标域名或 IP");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入目标域名或 IP"));
             return;
         }
         let port = self
@@ -7224,7 +7172,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
             .flatten();
         self.mtr_running = true;
-        self.status_banner = format!("正在执行 MTR 路径与抖动探测: {}:{} ...", target, port);
+        self.status_banner = crate::i18n::t2("正在执行 MTR 路径与抖动探测: {0}:{1} ...", &(target), &(port));
         let slot = Arc::clone(&self.mtr_slot);
         self.tokio_rt.spawn(async move {
             let rep = run_mtr_and_ping(&target, port, 6, proxy_addr).await;
@@ -7240,7 +7188,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
         let url = self.bench_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入完整 HTTP/HTTPS URL");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入完整 HTTP/HTTPS URL"));
             return;
         }
         let proxy_addr = self
@@ -7248,7 +7196,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
             .flatten();
         self.waterfall_running = true;
-        self.status_banner = format!("正在分析 HTTP 耗时瀑布与安全头: {}", url);
+        self.status_banner = crate::i18n::t1("正在分析 HTTP 耗时瀑布与安全头: {0}", &(url));
         let slot = Arc::clone(&self.waterfall_slot);
         self.tokio_rt.spawn(async move {
             let res = inspect_http_waterfall(&url, proxy_addr)
@@ -7266,7 +7214,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
         let url = self.bench_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入压测 URL");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入压测 URL"));
             return;
         }
         let conc = self
@@ -7288,7 +7236,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
             .flatten();
         self.bench_running = true;
-        self.status_banner = format!("正在压测 {} (并发 {} / 总计 {})...", url, conc, total);
+        self.status_banner = crate::i18n::t3("正在压测 {0} (并发 {1} / 总计 {2})...", &(url), &(conc), &(total));
         let slot = Arc::clone(&self.bench_slot);
         self.tokio_rt.spawn(async move {
             let res = run_http_benchmark(&url, "GET", conc, total, proxy_addr)
@@ -7303,7 +7251,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     pub fn toggle_ws_client(&mut self, cx: &Context<Self>) {
         if let Some(h) = self.ws_handle.take() {
             h.stop();
-            self.status_banner = "WebSocket 调试连接已断开".into();
+            self.status_banner = crate::i18n::t("WebSocket 调试连接已断开").into();
             return;
         }
         if self.ws_connecting {
@@ -7311,7 +7259,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
         let url = self.ws_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入 ws:// 或 wss:// 地址");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入 ws:// 或 wss:// 地址"));
             return;
         }
         let proxy_addr = self
@@ -7323,7 +7271,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             g.clear();
         }
         self.ws_connecting = true;
-        self.status_banner = format!("正在异步连接 WebSocket: {} ...", url);
+        self.status_banner = crate::i18n::t1("正在异步连接 WebSocket: {0} ...", &(url));
         let slot = Arc::clone(&self.ws_connect_slot);
         self.tokio_rt.spawn(async move {
             let res = connect_ws_client(&url, proxy_addr, msgs)
@@ -7337,12 +7285,12 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
 
     pub fn send_ws_text_now(&mut self, cx: &Context<Self>) {
         let Some(ref h) = self.ws_handle else {
-            self.push_toast(ToastLevel::Warn, "请先建立 WebSocket 连接");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请先建立 WebSocket 连接"));
             return;
         };
         let payload = self.ws_send_input.read(cx).value().to_string();
         if !payload.is_empty() && !h.send_text(payload) {
-            self.push_toast(ToastLevel::Error, "发送失败：连接已关闭");
+            self.push_toast(ToastLevel::Error, crate::i18n::t("发送失败：连接已关闭"));
         }
     }
 
@@ -7355,7 +7303,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     pub fn toggle_sse_client(&mut self, cx: &Context<Self>) {
         if let Some(h) = self.sse_handle.take() {
             h.stop();
-            self.status_banner = "SSE 监听已停止".into();
+            self.status_banner = crate::i18n::t("SSE 监听已停止").into();
             return;
         }
         if self.sse_connecting {
@@ -7363,7 +7311,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         }
         let url = self.ws_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.push_toast(ToastLevel::Warn, "请输入 SSE http(s):// 地址");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请输入 SSE http(s):// 地址"));
             return;
         }
         let proxy_addr = self
@@ -7375,7 +7323,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             g.clear();
         }
         self.sse_connecting = true;
-        self.status_banner = format!("正在异步连接 SSE: {} ...", url);
+        self.status_banner = crate::i18n::t1("正在异步连接 SSE: {0} ...", &(url));
         let slot = Arc::clone(&self.sse_connect_slot);
         self.tokio_rt.spawn(async move {
             let res = connect_sse_client(&url, proxy_addr, events)
@@ -7388,7 +7336,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
     }
 
     pub fn pick_local_srv_dir(&mut self, cx: &mut Context<Self>) {
-        if let Some(dir) = pick_directory_native("选择要通过局域网共享的本地目录") {
+        if let Some(dir) = pick_directory_native(crate::i18n::t("选择要通过局域网共享的本地目录")) {
             self.local_srv_dir_input
                 .update(cx, |tf, cx| tf.set_value(dir, cx));
         }
@@ -7398,7 +7346,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         if let Some(h) = self.local_srv_handle.take() {
             h.stop();
             self.local_srv_addr = None;
-            self.status_banner = "本地 Webhook / 文件服务已停止".into();
+            self.status_banner = crate::i18n::t("本地 Webhook / 文件服务已停止").into();
             return;
         }
         let port = self
@@ -7414,13 +7362,13 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             "127.0.0.1"
         };
         let Ok(bind_addr) = format!("{}:{}", bind_host, port).parse::<SocketAddr>() else {
-            self.push_toast(ToastLevel::Error, "监听端口无效");
+            self.push_toast(ToastLevel::Error, crate::i18n::t("监听端口无效"));
             return;
         };
         let mode = if self.local_srv_mode_static {
             let dir = self.local_srv_dir_input.read(cx).value().trim().to_string();
             if dir.is_empty() {
-                self.push_toast(ToastLevel::Warn, "请先选择要共享的本地目录");
+                self.push_toast(ToastLevel::Warn, crate::i18n::t("请先选择要共享的本地目录"));
                 return;
             }
             LocalServerMode::StaticDir {
@@ -7454,9 +7402,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 );
                 self.local_srv_addr = Some(addr.clone());
                 self.local_srv_handle = Some(h);
-                self.push_toast(ToastLevel::Success, format!("本地服务已启动: {}", addr));
+                self.push_toast(ToastLevel::Success, crate::i18n::t1("本地服务已启动: {0}", &(addr)));
             }
-            Err(e) => self.push_toast(ToastLevel::Error, format!("启动失败: {}", e)),
+            Err(e) => self.push_toast(ToastLevel::Error, crate::i18n::t1("启动失败: {0}", &(e))),
         }
     }
 
@@ -7487,9 +7435,9 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             None
         } else {
             Some(match check_ip_in_cidr(&ip, &cidr) {
-                Ok(true) => format!("✓ {} 属于 {}", ip, cidr),
-                Ok(false) => format!("✗ {} 不在 {} 内", ip, cidr),
-                Err(e) => format!("检测错误: {}", e),
+                Ok(true) => crate::i18n::t2("✓ {0} 属于 {1}", &(ip), &(cidr)),
+                Ok(false) => crate::i18n::t2("✗ {0} 不在 {1} 内", &(ip), &(cidr)),
+                Err(e) => crate::i18n::t1("检测错误: {0}", &(e)),
             })
         };
     }
@@ -7509,7 +7457,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             .flatten();
         self.rdap_running = true;
         let slot = Arc::clone(&self.rdap_slot);
-        self.status_banner = format!("正在查询 RDAP / WHOIS: {} ...", query);
+        self.status_banner = crate::i18n::t1("正在查询 RDAP / WHOIS: {0} ...", &(query));
         self.tokio_rt.spawn(async move {
             let res = lookup_rdap(&query, proxy_addr)
                 .await
@@ -7525,7 +7473,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             return;
         }
         self.lan_scanning = true;
-        self.status_banner = "正在扫描局域网活跃设备与常用端口...".into();
+        self.status_banner = crate::i18n::t("正在扫描局域网活跃设备与常用端口...").into();
         let slot = Arc::clone(&self.lan_scan_slot);
         self.tokio_rt.spawn(async move {
             let hosts = discover_lan_hosts().await;
@@ -7540,7 +7488,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let bcast = self.wol_bcast_input.read(cx).value().trim().to_string();
         match send_wake_on_lan(&mac, &bcast, 9) {
             Ok(msg) => self.push_toast(ToastLevel::Success, msg),
-            Err(e) => self.push_toast(ToastLevel::Error, format!("唤醒失败: {}", e)),
+            Err(e) => self.push_toast(ToastLevel::Error, crate::i18n::t1("唤醒失败: {0}", &(e))),
         }
     }
 }

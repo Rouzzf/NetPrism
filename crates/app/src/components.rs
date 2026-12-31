@@ -806,7 +806,7 @@ impl Render for TextField {
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
-                        .child(self.placeholder.clone()),
+                        .child(crate::i18n::tr(&self.placeholder)),
                 )
         } else if focused {
             if let Some(sel) = self.buf.selection_range() {
@@ -1083,7 +1083,11 @@ pub fn control_center_tile(
                                 } else {
                                     theme::text_tertiary()
                                 })
-                                .child(if active { "已开启" } else { "已关闭" }),
+                                .child(if active {
+                                    crate::i18n::t("已开启")
+                                } else {
+                                    crate::i18n::t("已关闭")
+                                }),
                         ),
                 ),
         )
@@ -1097,14 +1101,14 @@ pub fn control_center_tile(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child(title.into()),
+                        .child(SharedString::from(crate::i18n::tr(title.into().as_ref()))),
                 )
                 .child(
                     div()
                         .text_xs()
                         .truncate()
                         .text_color(theme::text_secondary())
-                        .child(subtitle.into()),
+                        .child(SharedString::from(crate::i18n::tr(subtitle.into().as_ref()))),
                 ),
         )
 }
@@ -1144,7 +1148,8 @@ pub fn inset_group(
     subtitle: Option<SharedString>,
     body: impl IntoElement,
 ) -> impl IntoElement {
-    let title = title.into();
+    let title = SharedString::from(crate::i18n::tr(title.into().as_ref()));
+    let subtitle = subtitle.map(|s| SharedString::from(crate::i18n::tr(s.as_ref())));
     div()
         .flex()
         .flex_col()
@@ -1199,7 +1204,8 @@ pub fn setting_row(
     trailing: impl IntoElement,
     show_divider: bool,
 ) -> impl IntoElement {
-    let title = title.into();
+    let title = SharedString::from(crate::i18n::tr(title.into().as_ref()));
+    let desc = desc.map(|s| SharedString::from(crate::i18n::tr(s.as_ref())));
     div()
         .px_3p5()
         .py_2p5()
@@ -1275,7 +1281,7 @@ pub fn button_primary(
         .cursor_pointer()
         .flex_shrink_0()
         .on_click(on_click)
-        .child(label.into())
+        .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }
 
 pub fn button_subtle(
@@ -1307,7 +1313,7 @@ pub fn button_subtle(
         .cursor_pointer()
         .flex_shrink_0()
         .on_click(on_click)
-        .child(label.into())
+        .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }
 
 pub fn button_danger_ghost(
@@ -1330,7 +1336,7 @@ pub fn button_danger_ghost(
         .cursor_pointer()
         .flex_shrink_0()
         .on_click(on_click)
-        .child(label.into())
+        .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }
 
 #[cfg(test)]
