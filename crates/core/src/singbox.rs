@@ -16,6 +16,13 @@ impl SingBoxCompiler {
     /// - Policy groups (`selector` / `urltest`)
     /// - Multi-process gaming bypass & MITM `auth_user` SOCKS5 egress return
     pub fn compile(config: &AppConfig) -> Value {
+        Self::compile_with_cache_path(config, None)
+    }
+
+    pub fn compile_with_cache_path(
+        config: &AppConfig,
+        cache_db_path: Option<&std::path::Path>,
+    ) -> Value {
         let valid_outbounds = valid_outbound_tags(config);
         let raw_final = match config.mode {
             ProxyMode::Direct => "DIRECT".to_string(),
@@ -41,6 +48,24 @@ impl SingBoxCompiler {
         route.insert("rules".into(), json!(rules));
         route.insert("final".into(), json!(final_outbound));
 
+        let mut experimental = Map::new();
+        experimental.insert(
+            "clash_api".into(),
+            json!({
+                "external_controller": format!("127.0.0.1:{}", config.clash_api_port)
+            }),
+        );
+        if let Some(p) = cache_db_path {
+            experimental.insert(
+                "cache_file".into(),
+                json!({
+                    "enabled": true,
+                    "path": p.display().to_string(),
+                    "store_fakeip": true
+                }),
+            );
+        }
+
         json!({
             "log": {
                 "level": "info",
@@ -50,11 +75,7 @@ impl SingBoxCompiler {
             "inbounds": inbounds,
             "outbounds": outbounds,
             "route": Value::Object(route),
-            "experimental": {
-                "clash_api": {
-                    "external_controller": format!("127.0.0.1:{}", config.clash_api_port)
-                }
-            }
+            "experimental": Value::Object(experimental)
         })
     }
 }
@@ -73,18 +94,54 @@ fn valid_outbound_tags(config: &AppConfig) -> Vec<String> {
 }
 
 fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
+    let has_real_proxy_node = config
+        .nodes
+        .iter()
+        .any(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block));
+    let use_remote_final =
+        config.mode != ProxyMode::Direct && final_outbound != "DIRECT" && has_real_proxy_node;
     let local_detour = "DIRECT";
-    let remote_detour = if final_outbound == "DIRECT" {
-        None
-    } else {
+    let remote_detour = if use_remote_final {
         Some(final_outbound)
+    } else {
+        None
     };
 
-    let mut servers = vec![
-        parse_dns_server("dns-local", &config.dns.local_dns, Some(local_detour)),
-        parse_dns_server("dns-remote", &config.dns.remote_dns, remote_detour),
-        parse_dns_server("dns-fallback", &config.dns.fallback_dns, remote_detour),
-    ];
+    let local_needs_bootstrap = is_doh_or_dot_hostname(&config.dns.local_dns);
+    let mut servers = Vec::new();
+    if local_needs_bootstrap {
+        servers.push(json!({
+            "tag": "dns-bootstrap",
+            "type": "local"
+        }));
+    }
+    let local_resolver = if local_needs_bootstrap {
+        "dns-bootstrap"
+    } else {
+        "dns-local"
+    };
+    servers.push(parse_dns_server(
+        "dns-local",
+        &config.dns.local_dns,
+        Some(local_detour),
+        local_resolver,
+    ));
+    servers.push(parse_dns_server(
+        "dns-remote",
+        &config.dns.remote_dns,
+        remote_detour,
+        local_resolver,
+    ));
+    if !config.dns.fallback_dns.trim().is_empty()
+        && config.dns.fallback_dns.trim() != config.dns.remote_dns.trim()
+    {
+        servers.push(parse_dns_server(
+            "dns-fallback",
+            &config.dns.fallback_dns,
+            remote_detour,
+            local_resolver,
+        ));
+    }
 
     if config.dns.fake_ip_enabled {
         servers.push(json!({
@@ -121,7 +178,12 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
 
     if config.dns.bypass_cn_dns {
         dns_rules.push(json!({
-            "domain_suffix": ["cn"],
+            "domain_suffix": [
+                "cn", "baidu.com", "qq.com", "taobao.com", "tmall.com", "jd.com",
+                "alipay.com", "bilibili.com", "zhihu.com", "163.com", "douyin.com",
+                "xiaohongshu.com", "mi.com", "aliyun.com", "weibo.com", "wechat.com",
+                "apple.com", "icloud.com"
+            ],
             "server": "dns-local"
         }));
     }
@@ -149,12 +211,26 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
     json!({
         "servers": servers,
         "rules": dns_rules,
-        "final": "dns-remote",
+        "final": if use_remote_final { "dns-remote" } else { "dns-local" },
         "strategy": config.dns.strategy.as_singbox_str()
     })
 }
 
-fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>) -> Value {
+fn is_doh_or_dot_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("tls://") {
+        r
+    } else {
+        return false;
+    };
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let (server, _) = split_host_port(hostport, 443);
+    server.parse::<std::net::IpAddr>().is_err()
+}
+
+fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>, bootstrap_resolver: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("local") || trimmed.is_empty() {
         return json!({
@@ -176,7 +252,12 @@ fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>) -> Value {
         obj.insert("server_port".into(), json!(port));
         obj.insert("path".into(), json!(path));
         if server.parse::<std::net::IpAddr>().is_err() {
-            obj.insert("domain_resolver".into(), json!("dns-local"));
+            let resolver = if tag == "dns-local" && bootstrap_resolver == "dns-local" {
+                "dns-bootstrap"
+            } else {
+                bootstrap_resolver
+            };
+            obj.insert("domain_resolver".into(), json!(resolver));
         }
         if let Some(d) = detour {
             if d != "DIRECT" {
@@ -194,7 +275,12 @@ fn parse_dns_server(tag: &str, raw: &str, detour: Option<&str>) -> Value {
         obj.insert("server".into(), json!(server));
         obj.insert("server_port".into(), json!(port));
         if server.parse::<std::net::IpAddr>().is_err() {
-            obj.insert("domain_resolver".into(), json!("dns-local"));
+            let resolver = if tag == "dns-local" && bootstrap_resolver == "dns-local" {
+                "dns-bootstrap"
+            } else {
+                bootstrap_resolver
+            };
+            obj.insert("domain_resolver".into(), json!(resolver));
         }
         if let Some(d) = detour {
             if d != "DIRECT" {
@@ -696,6 +782,22 @@ fn build_route_rules(
         }),
     ];
 
+    // 1b. Resolve custom Hosts domains via `dns.rules` (`action: "predefined"`) so
+    //     HTTP/SOCKS/mixed inbound clients honor user Hosts instead of bypassing dns.rules.
+    let active_host_domains: Vec<String> = config
+        .dns
+        .hosts
+        .iter()
+        .filter(|h| h.enabled && !h.domain.trim().is_empty() && !h.ip.trim().is_empty())
+        .map(|h| h.domain.trim().to_string())
+        .collect();
+    if !active_host_domains.is_empty() {
+        rules.push(json!({
+            "domain": active_host_domains,
+            "action": "resolve"
+        }));
+    }
+
     // 2. Private IP direct bypass before sniffing so LAN SSH / databases / AirDrop never stall.
     if config.tun.direct_private_ip {
         rules.push(json!({
@@ -885,7 +987,7 @@ fn build_route_rules(
 fn push_remote_rule_set(
     tag: &str,
     url: &str,
-    final_outbound: &str,
+    _final_outbound: &str,
     rule_sets: &mut Vec<Value>,
     seen: &mut Vec<String>,
 ) {
@@ -899,9 +1001,6 @@ fn push_remote_rule_set(
     rs.insert("format".into(), json!("binary"));
     rs.insert("url".into(), json!(url));
     rs.insert("update_interval".into(), json!("1d"));
-    if final_outbound != "DIRECT" {
-        rs.insert("download_detour".into(), json!(final_outbound));
-    }
     rule_sets.push(Value::Object(rs));
 }
 
@@ -920,18 +1019,41 @@ fn compile_route_rule(
     }
 
     let mut obj = Map::new();
+    let split_list = |s: &str| -> Vec<String> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
     match kind {
         RuleKind::Domain => {
-            obj.insert("domain".into(), json!([pattern]));
+            let items = split_list(pattern);
+            if items.is_empty() {
+                return None;
+            }
+            obj.insert("domain".into(), json!(items));
         }
         RuleKind::DomainSuffix => {
-            obj.insert("domain_suffix".into(), json!([pattern]));
+            let items = split_list(pattern);
+            if items.is_empty() {
+                return None;
+            }
+            obj.insert("domain_suffix".into(), json!(items));
         }
         RuleKind::DomainKeyword => {
-            obj.insert("domain_keyword".into(), json!([pattern]));
+            let items = split_list(pattern);
+            if items.is_empty() {
+                return None;
+            }
+            obj.insert("domain_keyword".into(), json!(items));
         }
         RuleKind::IpCidr => {
-            obj.insert("ip_cidr".into(), json!([pattern]));
+            let items = split_list(pattern);
+            if items.is_empty() {
+                return None;
+            }
+            obj.insert("ip_cidr".into(), json!(items));
         }
         RuleKind::Port => {
             let ports: Vec<u16> = pattern
@@ -975,9 +1097,6 @@ fn compile_route_rule(
                     rs.insert("format".into(), json!(format));
                     rs.insert("url".into(), json!(pattern));
                     rs.insert("update_interval".into(), json!("1d"));
-                    if final_outbound != "DIRECT" {
-                        rs.insert("download_detour".into(), json!(final_outbound));
-                    }
                     rule_sets.push(Value::Object(rs));
                 }
                 obj.insert("rule_set".into(), json!([tag]));
@@ -1332,15 +1451,15 @@ mod tests {
         assert_eq!(ev.matched_kind, "PORT");
         assert_eq!(ev.outbound, "DIRECT");
 
-        // Verify clean_default ships practical Google/YouTube/AI/GitHub/SSH/Ads rules & validates in sing-box.
+        // Verify clean_default ships instant-start offline Google/YouTube/AI/GitHub/SSH/CN rules & validates in sing-box.
         let clean = AppConfig::clean_default();
         assert_eq!(crate::evaluate_route(&clean, "www.youtube.com").outbound, "Proxy");
-        assert_eq!(crate::evaluate_route(&clean, "www.youtube.com").matched_pattern, "youtube");
+        assert!(crate::evaluate_route(&clean, "www.youtube.com").matched_pattern.contains("youtube.com"));
         assert_eq!(crate::evaluate_route(&clean, "www.google.com").outbound, "Proxy");
-        assert_eq!(crate::evaluate_route(&clean, "www.google.com").matched_pattern, "google");
+        assert!(crate::evaluate_route(&clean, "www.google.com").matched_pattern.contains("google.com"));
         assert_eq!(crate::evaluate_route(&clean, "api.openai.com").outbound, "Proxy");
         assert_eq!(crate::evaluate_route(&clean, "github.com").outbound, "Proxy");
-        assert_eq!(crate::evaluate_route(&clean, "doubleclick.net").outbound, "BLOCK");
+        assert_eq!(crate::evaluate_route(&clean, "www.bilibili.com").outbound, "DIRECT");
         assert_eq!(crate::evaluate_route(&clean, "my-vps.com:22").outbound, "DIRECT");
         let clean_compiled = SingBoxCompiler::compile(&clean);
 
@@ -1707,5 +1826,291 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn clean_default_starts_offline_zero_warnings_and_handles_doh_local_dns() {
+        let mut cfg = AppConfig::clean_default();
+        // Verify instant-start builtin rules use zero remote rule_sets.
+        let cache_p = std::env::temp_dir().join("netprism-test-cache.db");
+        let compiled = SingBoxCompiler::compile_with_cache_path(&cfg, Some(&cache_p));
+        assert!(compiled["route"].get("rule_set").is_none());
+        assert_eq!(compiled["experimental"]["cache_file"]["store_fakeip"], true);
+        assert_eq!(compiled["dns"]["final"], "dns-local");
+
+        // Verify comma-separated multi-domain rule evaluation works in Rule Tester.
+        let ev_yt = crate::model::evaluate_route(&cfg, "music.youtube.com");
+        assert_eq!(ev_yt.outbound, "Proxy");
+        let ev_cn = crate::model::evaluate_route(&cfg, "www.bilibili.com");
+        assert_eq!(ev_cn.outbound, "DIRECT");
+
+        // Verify DoH hostname in `local_dns` creates `dns-bootstrap` instead of self-reference.
+        cfg.dns.local_dns = "https://dns.alidns.com/dns-query".into();
+        let compiled_doh = SingBoxCompiler::compile_with_cache_path(&cfg, Some(&cache_p));
+        let dns_servers = compiled_doh["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().any(|s| s["tag"] == "dns-bootstrap" && s["type"] == "local"));
+        let local_srv = dns_servers.iter().find(|s| s["tag"] == "dns-local").unwrap();
+        assert_eq!(local_srv["domain_resolver"], "dns-bootstrap");
+
+        if let Some(bin) = find_singbox_bin() {
+            for (tag, val) in [("clean-zero-warn", compiled), ("doh-bootstrap", compiled_doh)] {
+                let path = std::env::temp_dir().join(format!("netprism-check-{}.json", tag));
+                std::fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+                let out = std::process::Command::new(&bin)
+                    .args(["check", "-c"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&path);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "sing-box check failed for {}: {}", tag, stderr);
+                assert!(!stderr.contains("WARN"), "unexpected deprecation warning for {}: {}", tag, stderr);
+            }
+        }
+    }
+
+    #[test]
+    fn live_singbox_e2e_proxy_rules_hosts_block_and_hot_switch() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let Some(bin) = find_singbox_bin() else {
+            eprintln!("skipping live sing-box test: binary not found");
+            return;
+        };
+
+        fn spawn_tag_proxy(label: &'static str) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || {
+                        let mut s = stream;
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first = req.lines().next().unwrap_or("");
+                        if first.starts_with("CONNECT ") {
+                            let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                            let mut inner = [0u8; 4096];
+                            let _ = s.read(&mut inner);
+                        }
+                        let body = format!("{{\"upstream\":\"{}\"}}", label);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            port
+        }
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in origin_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    let body = r#"{"upstream":"DIRECT-ORIGIN"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let up_a_port = spawn_tag_proxy("NODE-A");
+        let up_b_port = spawn_tag_proxy("NODE-B");
+
+        // Allocate unused ephemeral ports for sing-box mixed / clash / egress.
+        let free_port = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mixed_port = free_port();
+        let clash_port = free_port();
+        let egress_port = free_port();
+
+        let mut cfg = AppConfig::clean_default();
+        cfg.mixed_port = mixed_port;
+        cfg.clash_api_port = clash_port;
+        cfg.mitm.egress_socks_port = egress_port;
+        cfg.inbound_mode = InboundMode::SystemProxy;
+        cfg.dns.fake_ip_enabled = false;
+        cfg.dns.local_dns = "local".into();
+        cfg.dns.hosts.push(crate::model::HostEntry {
+            id: "h-direct-e2e".into(),
+            domain: "direct-e2e.test".into(),
+            ip: "127.0.0.1".into(),
+            enabled: true,
+        });
+        for (id, tag, port) in [
+            ("n-a", "Node-A", up_a_port),
+            ("n-b", "Node-B", up_b_port),
+        ] {
+            cfg.nodes.push(ProxyNode {
+                id: id.into(),
+                tag: tag.into(),
+                protocol: ProxyProtocol::Http,
+                server: "127.0.0.1".into(),
+                port,
+                password_or_uuid: String::new(),
+                method_or_flow: String::new(),
+                tls: false,
+                sni: None,
+                reality_public_key: None,
+                reality_short_id: None,
+                udp: false,
+                latency_ms: None,
+                skip_cert_verify: false,
+                network: None,
+                ws_path: None,
+                ws_host: None,
+                grpc_service_name: None,
+                alpn: Vec::new(),
+                obfs: None,
+                obfs_password: None,
+                alter_id: 0,
+                source_id: None,
+                detour: None,
+            });
+        }
+        cfg.policy_groups = vec![PolicyGroup {
+            id: "grp-proxy".into(),
+            tag: "Proxy".into(),
+            kind: PolicyGroupKind::Select,
+            members: vec!["Node-A".into(), "Node-B".into(), "DIRECT".into()],
+            selected: "Node-A".into(),
+            test_url: "http://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 180,
+            tolerance_ms: 50,
+        }];
+        cfg.route_rules.insert(
+            0,
+            crate::model::RouteRule {
+                id: "rr-e2e-block".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "blocked-e2e.test".into(),
+                target_outbound: "BLOCK".into(),
+                note: String::new(),
+                enabled: true,
+                source_id: None,
+            },
+        );
+        cfg.route_rules.insert(
+            0,
+            crate::model::RouteRule {
+                id: "rr-e2e-direct".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "direct-e2e.test".into(),
+                target_outbound: "DIRECT".into(),
+                note: String::new(),
+                enabled: true,
+                source_id: None,
+            },
+        );
+        cfg.route_rules.insert(
+            0,
+            crate::model::RouteRule {
+                id: "rr-e2e-proxy".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "proxied-e2e.test".into(),
+                target_outbound: "Proxy".into(),
+                note: String::new(),
+                enabled: true,
+                source_id: None,
+            },
+        );
+
+        let cache_path = std::env::temp_dir().join(format!("netprism-e2e-{}.db", std::process::id()));
+        let cfg_path = std::env::temp_dir().join(format!("netprism-e2e-{}.json", std::process::id()));
+        let compiled = SingBoxCompiler::compile_with_cache_path(&cfg, Some(&cache_path));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+
+        let t_start = Instant::now();
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sing-box");
+
+        // Wait up to 2s for Clash API & mixed port to become ready.
+        let mut ready = false;
+        for _ in 0..40 {
+            if TcpStream::connect(("127.0.0.1", mixed_port)).is_ok()
+                && TcpStream::connect(("127.0.0.1", clash_port)).is_ok()
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "sing-box failed to start within 2s");
+        assert!(t_start.elapsed() < Duration::from_millis(2000), "startup too slow");
+
+        let http_via_proxy = |host_port: &str, path: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", mixed_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!(
+                "GET http://{}{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                host_port, path, host_port
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // 1. Proxied domain routes to Node-A
+        let r1 = http_via_proxy("api.proxied-e2e.test", "/hello");
+        assert!(r1.contains("NODE-A"), "expected NODE-A, got: {}", r1);
+
+        // 2. Direct domain resolves via predefined Hosts to 127.0.0.1 and connects DIRECT
+        let r2 = http_via_proxy(&format!("direct-e2e.test:{}", origin_port), "/direct");
+        assert!(r2.contains("DIRECT-ORIGIN"), "expected DIRECT-ORIGIN, got: {}", r2);
+
+        // 3. Blocked domain is rejected (502/EOF/empty, never reaches upstream)
+        let r3 = http_via_proxy("ads.blocked-e2e.test", "/ad.js");
+        assert!(
+            !r3.contains("NODE-A") && !r3.contains("NODE-B") && !r3.contains("200 OK"),
+            "expected BLOCK reject, got: {}",
+            r3
+        );
+
+        // 4. Hot-switch Proxy -> Node-B via Clash API with ZERO restart
+        let mut api = TcpStream::connect(("127.0.0.1", clash_port)).unwrap();
+        let body = r#"{"name":"Node-B"}"#;
+        let put = format!(
+            "PUT /proxies/Proxy HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            clash_port,
+            body.len(),
+            body
+        );
+        api.write_all(put.as_bytes()).unwrap();
+        let mut api_resp = String::new();
+        api.read_to_string(&mut api_resp).unwrap();
+        assert!(
+            api_resp.contains("204") || api_resp.contains("200"),
+            "Clash API PUT /proxies/Proxy failed: {}",
+            api_resp
+        );
+
+        let r4 = http_via_proxy("api.proxied-e2e.test", "/after-switch");
+        assert!(r4.contains("NODE-B"), "expected NODE-B after hot switch, got: {}", r4);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&cache_path);
     }
 }

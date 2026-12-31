@@ -13,6 +13,7 @@ pub struct SingBoxSupervisor {
     config_path: PathBuf,
     child: Option<Child>,
     last_error: Option<String>,
+    recent_errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     log_tx: Option<mpsc::UnboundedSender<(String, String)>>,
 }
 
@@ -23,6 +24,7 @@ impl SingBoxSupervisor {
             config_path: work_dir.join("sing-box.generated.json"),
             child: None,
             last_error: None,
+            recent_errors: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             log_tx: None,
         }
     }
@@ -62,6 +64,7 @@ impl SingBoxSupervisor {
         {
             Ok(mut child) => {
                 let startup_errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                self.recent_errors = std::sync::Arc::clone(&startup_errs);
                 if let Some(stdout) = child.stdout.take() {
                     let tx_out = self.log_tx.clone();
                     tokio::spawn(async move {
@@ -82,9 +85,10 @@ impl SingBoxSupervisor {
                         let mut lines = BufReader::new(stderr).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
                             if let Ok(mut g) = err_buf.lock() {
-                                if g.len() < 12 {
-                                    g.push(line.clone());
+                                if g.len() >= 20 {
+                                    g.remove(0);
                                 }
+                                g.push(line.clone());
                             }
                             if let Some(tx) = &tx_err {
                                 let _ = tx.send(("stderr".into(), line));
@@ -93,9 +97,16 @@ impl SingBoxSupervisor {
                     });
                 }
 
-                // Detect immediate sing-box startup failure (e.g. TUN permission denied, bad config, port in use).
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                if let Ok(Some(exit_status)) = child.try_wait() {
+                // Detect fast sing-box startup failure (up to 600ms, polled every 100ms).
+                let mut exit_opt = None;
+                for _ in 0..6 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if let Ok(Some(st)) = child.try_wait() {
+                        exit_opt = Some(st);
+                        break;
+                    }
+                }
+                if let Some(exit_status) = exit_opt {
                     let captured = startup_errs
                         .lock()
                         .map(|g| g.join(" | "))
@@ -146,7 +157,29 @@ impl SingBoxSupervisor {
                     running = true;
                     pid = child.id();
                 }
-                Ok(Some(_)) | Err(_) => {
+                Ok(Some(st)) => {
+                    let tail = self
+                        .recent_errors
+                        .lock()
+                        .map(|g| {
+                            g.iter()
+                                .rev()
+                                .take(3)
+                                .rev()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .unwrap_or_default();
+                    if !tail.is_empty() {
+                        self.last_error = Some(format!("sing-box 意外退出 ({}): {}", st, tail));
+                    } else if self.last_error.is_none() {
+                        self.last_error = Some(format!("sing-box 意外退出 ({})", st));
+                    }
+                    self.child = None;
+                }
+                Err(e) => {
+                    self.last_error = Some(format!("检查 sing-box 状态失败: {}", e));
                     self.child = None;
                 }
             }

@@ -467,7 +467,20 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .gap_1p5()
+                                .child(button_subtle(
+                                    "ov-btn-self-check",
+                                    if app.self_check_running {
+                                        "自检中..."
+                                    } else {
+                                        "全链路自检"
+                                    },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.run_proxy_self_check();
+                                        cx.notify();
+                                    }),
+                                ))
                                 .child(button_subtle(
                                     "ov-btn-term-env",
                                     "终端代理命令",
@@ -491,6 +504,40 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         ),
                 ),
         )
+        .children((!app.self_check_items.is_empty()).then(|| {
+            div()
+                .px_3p5()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(app.self_check_items.iter().map(|it| {
+                    pill_badge(
+                        format!(
+                            "{} {} · {}",
+                            if it.ok { "✓" } else { "!" },
+                            it.label,
+                            it.detail
+                        ),
+                        if it.ok {
+                            theme::sys_green()
+                        } else {
+                            theme::sys_amber()
+                        },
+                        if it.ok {
+                            theme::tint_green()
+                        } else {
+                            theme::tint_amber()
+                        },
+                    )
+                }))
+        }))
         // Row 3b: 50/50 Exit IP Verification + Top Apps Live Telemetry
         .child(
             div()

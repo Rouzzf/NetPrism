@@ -1819,88 +1819,79 @@ impl AppConfig {
         tags
     }
 
-    /// Real-world built-in routing rules (Google, YouTube, AI, GitHub, Telegram, Netflix, Ads, SSH, LAN, CN).
-    /// Zero fake demo nodes — every rule targets standard `Proxy`, `DIRECT`, or `BLOCK`.
+    /// Real-world built-in routing rules (Google, YouTube, AI, GitHub, Telegram, Netflix, X, SSH, LAN, CN).
+    /// Zero remote GitHub `.srs` download required — starts `sing-box` in ~20ms even completely offline!
     pub fn builtin_practical_rules() -> Vec<RouteRule> {
         vec![
             RouteRule {
-                id: "rr-gs-google".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "google".into(),
+                id: "rr-bl-google".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "google.com,googleapis.com,gstatic.com,ggpht.com,gmail.com,googleusercontent.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "Google 搜索 / Gmail / Drive".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-youtube".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "youtube".into(),
+                id: "rr-bl-youtube".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "youtube.com,youtu.be,ytimg.com,googlevideo.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "YouTube 视频与流媒体".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-openai".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "openai".into(),
+                id: "rr-bl-openai".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "OpenAI / ChatGPT".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-anthropic".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "anthropic".into(),
+                id: "rr-bl-anthropic".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "anthropic.com,claude.ai,claude.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "Claude / Anthropic".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-github".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "github".into(),
+                id: "rr-bl-github".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "github.com,githubusercontent.com,githubassets.com,ghcr.io".into(),
                 target_outbound: "Proxy".into(),
                 note: "GitHub 代码与 Release".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-telegram".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "telegram".into(),
+                id: "rr-bl-telegram".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "telegram.org,t.me,telegra.ph,tdesktop.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "Telegram 即时通讯".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-netflix".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "netflix".into(),
+                id: "rr-bl-netflix".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "netflix.com,nflxvideo.net,nflximg.net,nflxext.com".into(),
                 target_outbound: "Proxy".into(),
                 note: "Netflix 流媒体".into(),
                 enabled: true,
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-twitter".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "twitter".into(),
+                id: "rr-bl-twitter".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "x.com,twitter.com,twimg.com,t.co".into(),
                 target_outbound: "Proxy".into(),
                 note: "X / Twitter".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-gs-ads".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "category-ads-all".into(),
-                target_outbound: "BLOCK".into(),
-                note: "广告与跟踪拦截".into(),
                 enabled: true,
                 source_id: None,
             },
@@ -1923,20 +1914,11 @@ impl AppConfig {
                 source_id: None,
             },
             RouteRule {
-                id: "rr-gs-cn".into(),
-                kind: RuleKind::GeoSite,
-                pattern: "cn".into(),
+                id: "rr-bl-cn".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "cn,baidu.com,qq.com,weixin.qq.com,taobao.com,tmall.com,jd.com,alipay.com,bilibili.com,zhihu.com,163.com,douyin.com,bytedance.com,xiaohongshu.com,mi.com,aliyun.com,weibo.com,apple.com,icloud.com".into(),
                 target_outbound: "DIRECT".into(),
-                note: "国内站点直连".into(),
-                enabled: true,
-                source_id: None,
-            },
-            RouteRule {
-                id: "rr-gi-cn".into(),
-                kind: RuleKind::GeoIp,
-                pattern: "cn".into(),
-                target_outbound: "DIRECT".into(),
-                note: "国内 IP 直连".into(),
+                note: "国内站点与常用服务直连".into(),
                 enabled: true,
                 source_id: None,
             },
@@ -2078,15 +2060,17 @@ impl AppConfig {
         if config.system_proxy_bypass.is_empty() {
             config.system_proxy_bypass = default_system_proxy_bypass();
         }
-        // Auto-upgrade old bare 5-rule default configs to include practical built-in rules.
-        let is_bare_old_default = config.route_rules.len() <= 5
+        // Auto-upgrade old remote-srs default rule sets (which block startup if GitHub is unreachable)
+        // to the instant-start local built-in rules when user hasn't customized them.
+        let is_old_default_rules = !config.route_rules.is_empty()
             && config.route_rules.iter().all(|r| {
-                matches!(
-                    r.id.as_str(),
-                    "rr-lan-192" | "rr-lan-10" | "rr-gi-private" | "rr-gs-cn" | "rr-gi-cn"
-                )
+                r.source_id.is_none()
+                    && (r.id.starts_with("rr-gs-")
+                        || r.id.starts_with("rr-gi-")
+                        || r.id.starts_with("rr-lan-")
+                        || r.id == "rr-port-ssh")
             });
-        if is_bare_old_default {
+        if is_old_default_rules {
             config.route_rules = Self::builtin_practical_rules();
         }
         Ok(config)
@@ -2280,12 +2264,28 @@ fn route_rule_hits(
     parsed_ipv4: Option<std::net::Ipv4Addr>,
 ) -> bool {
     match kind {
-        RuleKind::Domain => q_lower == p,
-        RuleKind::DomainSuffix => q_lower == p || q_lower.ends_with(&format!(".{}", p)),
-        RuleKind::DomainKeyword => q_lower.contains(p),
-        RuleKind::IpCidr => match (parsed_ipv4, parse_ipv4_cidr(p)) {
-            (Some(ip), Some((net, mask))) => (u32::from(ip) & mask) == (u32::from(net) & mask),
-            _ => false,
+        RuleKind::Domain => p
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|item| q_lower == item),
+        RuleKind::DomainSuffix => p
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|item| q_lower == item || q_lower.ends_with(&format!(".{}", item))),
+        RuleKind::DomainKeyword => p
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|item| q_lower.contains(item)),
+        RuleKind::IpCidr => match parsed_ipv4 {
+            Some(ip) => p
+                .split(',')
+                .map(str::trim)
+                .filter_map(parse_ipv4_cidr)
+                .any(|(net, mask)| (u32::from(ip) & mask) == (u32::from(net) & mask)),
+            None => false,
         },
         RuleKind::Port => {
             let query_port = q_lower

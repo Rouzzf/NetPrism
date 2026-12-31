@@ -381,6 +381,14 @@ pub fn apply_system_proxy_with_bypass(
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
         }
+        // When disabling, also clear Wi-Fi if user switched from Wi-Fi <-> Ethernet while running.
+        if !enable && service != "Wi-Fi" {
+            for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+                let _ = std::process::Command::new("networksetup")
+                    .args([flag, "Wi-Fi", "off"])
+                    .output();
+            }
+        }
         Ok(if enable {
             format!("已为 [{}] 开启系统代理 {}:{}（{} 项绕过域名）", service, host, port, bypass.len())
         } else {
@@ -630,25 +638,78 @@ pub fn is_system_proxy_enabled_for(host: &str, port: u16) -> bool {
     }
 }
 
+/// Returns a human-readable label for the OS network service that receives system proxy settings.
+pub fn active_proxy_service_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_primary_service()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows WinINET".into()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Default Interface".into()
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect_macos_primary_service() -> String {
-    if let Ok(out) = std::process::Command::new("networksetup")
+    let services: Vec<String> = std::process::Command::new("networksetup")
         .arg("-listallnetworkservices")
         .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.starts_with('*'))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Query actual default route BSD interface (e.g. `en0`, `en5`).
+    if let Ok(rt_out) = std::process::Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
     {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let services: Vec<&str> = text
+        let rt_text = String::from_utf8_lossy(&rt_out.stdout);
+        let default_iface = rt_text
             .lines()
-            .skip(1)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.starts_with('*'))
-            .collect();
-        if services.contains(&"Wi-Fi") {
-            return "Wi-Fi".into();
+            .find_map(|l| l.trim().strip_prefix("interface:").map(|v| v.trim().to_string()));
+        if let Some(iface) = default_iface {
+            if let Ok(hp_out) = std::process::Command::new("networksetup")
+                .arg("-listallhardwareports")
+                .output()
+            {
+                let hp_text = String::from_utf8_lossy(&hp_out.stdout);
+                let mut cur_port: Option<String> = None;
+                for line in hp_text.lines() {
+                    let t = line.trim();
+                    if let Some(p) = t.strip_prefix("Hardware Port:") {
+                        cur_port = Some(p.trim().to_string());
+                    } else if let Some(dev) = t.strip_prefix("Device:") {
+                        if dev.trim() == iface {
+                            if let Some(name) = cur_port.take() {
+                                if services.iter().any(|s| s == &name) {
+                                    return name;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some(first) = services.first() {
-            return (*first).to_string();
-        }
+    }
+
+    // 2. Fallback to Wi-Fi or first enabled network service.
+    if services.iter().any(|s| s == "Wi-Fi") {
+        return "Wi-Fi".into();
+    }
+    if let Some(first) = services.first() {
+        return first.clone();
     }
     "Wi-Fi".into()
 }

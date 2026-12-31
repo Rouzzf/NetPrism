@@ -34,15 +34,15 @@ use netprism_mitm::{
 };
 use netprism_platform::{
     ConflictCheckItem, LanDevice, ListeningPort, NetInterfaceInfo, RunningApp,
-    apply_system_proxy_with_bypass, ca_install_command_preview, default_data_dir,
-    detect_active_system_proxy, detect_lan_ipv4, extract_app_icon_png, get_routing_table_summary,
-    install_ca_cert_interactive, install_daemon_interactive, is_ca_trusted, is_daemon_installed,
-    is_ip_forwarding_enabled, is_launch_at_login_enabled, is_system_proxy_enabled_for,
-    kill_process_by_pid, list_lan_devices, list_listening_ports, list_network_interfaces,
-    list_running_apps, locate_sing_box, locate_wallpapers_dir, pick_directory_native,
-    pick_image_file_native, pick_text_file_native, resolve_local_tcp_process,
-    run_network_diagnostics, run_traceroute, run_tun_conflict_audit, set_gateway_mode_interactive,
-    set_launch_at_login,
+    active_proxy_service_name, apply_system_proxy_with_bypass, ca_install_command_preview,
+    default_data_dir, detect_active_system_proxy, detect_lan_ipv4, extract_app_icon_png,
+    get_routing_table_summary, install_ca_cert_interactive, install_daemon_interactive,
+    is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled, is_launch_at_login_enabled,
+    is_system_proxy_enabled_for, kill_process_by_pid, list_lan_devices, list_listening_ports,
+    list_network_interfaces, list_running_apps, locate_sing_box, locate_wallpapers_dir,
+    pick_directory_native, pick_image_file_native, pick_text_file_native,
+    resolve_local_tcp_process, run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
+    set_gateway_mode_interactive, set_launch_at_login,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -132,6 +132,13 @@ pub struct ToastMessage {
 pub struct ClosedConnection {
     pub conn: ActiveConnection,
     pub closed_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfCheckItem {
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +379,11 @@ pub struct NetPrismApp {
     pub override_last_error: Option<String>,
     pub capture_body_pretty: bool,
     pub capture_body_search_input: Entity<TextField>,
+    pub proxy_started_at: Option<Instant>,
+    pub watchdog_slot: Arc<RwLock<Option<(bool, Option<String>)>>>,
+    pub self_check_items: Vec<SelfCheckItem>,
+    pub self_check_running: bool,
+    pub self_check_slot: Arc<RwLock<Option<Vec<SelfCheckItem>>>>,
     pub cron_last_instant: HashMap<String, Instant>,
     pub egress_socks_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub has_conn_baseline: bool,
@@ -499,6 +511,7 @@ impl NetPrismApp {
         let profile_store = ProfileStore::load_or_init(&data_dir);
         let mut config = profile_store.load_profile(&data_dir, &profile_store.active_id);
         // Transient runtime flags must never report false running state across restarts.
+        config.proxy_enabled = false;
         config.mitm.enabled = false;
         config.ponte_enabled = false;
         let wallpapers_dir = locate_wallpapers_dir();
@@ -1067,6 +1080,11 @@ impl NetPrismApp {
             override_last_error: None,
             capture_body_pretty: true,
             capture_body_search_input,
+            proxy_started_at: None,
+            watchdog_slot: Arc::new(RwLock::new(None)),
+            self_check_items: Vec::new(),
+            self_check_running: false,
+            self_check_slot: Arc::new(RwLock::new(None)),
             activity_sub_tab: ActivitySubTab::Active,
             closed_connections: std::collections::VecDeque::new(),
             analytics_conn_bytes: HashMap::new(),
@@ -1392,13 +1410,26 @@ impl NetPrismApp {
                         .and_then(|mut slot| slot.take())
                     {
                         if failed {
+                            let lower_msg = msg.to_ascii_lowercase();
+                            let is_tun_perm = msg.contains("管理员权限")
+                                || lower_msg.contains("operation not permitted")
+                                || lower_msg.contains("permission denied");
                             app.config.proxy_enabled = false;
+                            app.proxy_started_at = None;
                             app.egress_socks_enabled
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
                             app.has_conn_baseline = false;
                             app.utun_sniffer_active = false;
                             app.utun_sniffer_iface.clear();
                             app.last_reloaded_json.clear();
+                            if is_tun_perm
+                                && matches!(
+                                    app.config.inbound_mode,
+                                    InboundMode::Tun | InboundMode::Mixed
+                                )
+                            {
+                                app.config.inbound_mode = InboundMode::SystemProxy;
+                            }
                             if app.system_proxy_applied {
                                 app.system_proxy_applied = false;
                                 let port = app.config.mixed_port;
@@ -1408,10 +1439,71 @@ impl NetPrismApp {
                                 });
                             }
                             app.log_hub.push("System", LogLevel::Error, msg.clone());
+                            app.push_toast(ToastLevel::Error, msg);
+                            if is_tun_perm {
+                                app.recompile_inner(false);
+                            }
                         } else {
                             app.log_hub.push("System", LogLevel::Info, msg.clone());
+                            app.push_toast(ToastLevel::Success, msg);
                         }
-                        app.status_banner = msg;
+                        changed = true;
+                    }
+
+                    // 3b. Drain live sing-box watchdog health check.
+                    if let Some((running, err_opt)) = app
+                        .watchdog_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        if !running && app.config.proxy_enabled {
+                            let err_msg = err_opt
+                                .unwrap_or_else(|| "sing-box 进程已意外终止".into());
+                            app.config.proxy_enabled = false;
+                            app.proxy_started_at = None;
+                            app.egress_socks_enabled
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            app.active_connections.clear();
+                            app.has_conn_baseline = false;
+                            app.utun_sniffer_active = false;
+                            app.utun_sniffer_iface.clear();
+                            app.up_speed_bps = 0;
+                            app.down_speed_bps = 0;
+                            if app.system_proxy_applied {
+                                app.system_proxy_applied = false;
+                                let port = app.config.mixed_port;
+                                let bypass = app.config.system_proxy_bypass.clone();
+                                app.tokio_rt.spawn_blocking(move || {
+                                    let _ = apply_system_proxy_with_bypass("127.0.0.1", port, false, &bypass);
+                                });
+                            }
+                            app.log_hub.push("System", LogLevel::Error, err_msg.clone());
+                            app.push_toast(ToastLevel::Error, format!("核心已停止: {}", err_msg));
+                            app.recompile_inner(false);
+                            changed = true;
+                        }
+                    }
+
+                    // 3c. Drain full-chain self-check results.
+                    if let Some(items) = app
+                        .self_check_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        app.self_check_running = false;
+                        let ok_cnt = items.iter().filter(|i| i.ok).count();
+                        let total = items.len();
+                        app.self_check_items = items;
+                        app.push_toast(
+                            if ok_cnt == total {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warn
+                            },
+                            format!("全链路自检完成: {}/{} 项正常", ok_cnt, total),
+                        );
                         changed = true;
                     }
 
@@ -2064,12 +2156,19 @@ impl NetPrismApp {
                         }
                     }
 
-                    // Poll Clash API every 1s when proxy is enabled.
+                    // Poll Clash API every 1s when proxy is enabled (+ 2s watchdog health check).
                     if app.config.proxy_enabled && app.tick_counter % 4 == 0 {
                         let addr = app.clash_controller_addr();
                         let slot = Arc::clone(&app.conn_snapshot_slot);
                         let poll_groups = app.tick_counter % 12 == 0;
                         let gslot = Arc::clone(&app.group_now_slot);
+                        let run_watchdog = app.tick_counter % 8 == 0
+                            && app
+                                .proxy_started_at
+                                .map(|t| t.elapsed() > Duration::from_secs(2))
+                                .unwrap_or(false);
+                        let wslot = Arc::clone(&app.watchdog_slot);
+                        let sup_w = Arc::clone(&app.supervisor);
                         app.tokio_rt.spawn(async move {
                             if let Ok(snap) = fetch_connections(&addr).await {
                                 if let Ok(mut g) = slot.write() {
@@ -2080,6 +2179,22 @@ impl NetPrismApp {
                                 if let Ok(gmap) = fetch_proxy_group_now(&addr).await {
                                     if let Ok(mut g) = gslot.write() {
                                         *g = Some(gmap);
+                                    }
+                                }
+                            }
+                            if run_watchdog {
+                                if DaemonClient::is_available() {
+                                    if let Ok(DaemonResponse::Status(st)) =
+                                        DaemonClient::send(&DaemonRequest::Status).await
+                                    {
+                                        if let Ok(mut g) = wslot.write() {
+                                            *g = Some((st.running, st.last_error));
+                                        }
+                                    }
+                                } else {
+                                    let st = sup_w.lock().await.status();
+                                    if let Ok(mut g) = wslot.write() {
+                                        *g = Some((st.running, st.last_error));
                                     }
                                 }
                             }
@@ -2102,33 +2217,38 @@ impl NetPrismApp {
         self.recompile_inner(true);
     }
 
-    fn recompile_inner(&mut self, allow_hot_reload: bool) {
-        let mut val = SingBoxCompiler::compile(&self.config);
+    /// Single effective compilation path used by both `recompile()` and `toggle_proxy()`.
+    fn compile_effective_config(&mut self) -> (serde_json::Value, String) {
+        let cache_db = self.data_dir.join("sing-box-cache.db");
+        let mut val = SingBoxCompiler::compile_with_cache_path(&self.config, Some(&cache_db));
         let base_json = serde_json::to_string_pretty(&val).unwrap_or_default();
         if self.config.override_enabled && !self.config.override_script.trim().is_empty() {
             match apply_profile_override_script(&base_json, &self.config.override_script) {
                 Ok(overridden) => {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&overridden) {
                         val = parsed;
-                        self.compiled_json = overridden;
                         self.override_last_error = None;
+                        return (val, overridden);
                     } else {
                         let msg = "覆写脚本输出不是有效 JSON".to_string();
                         self.override_last_error = Some(msg.clone());
-                        self.compiled_json = base_json;
                         self.push_toast(ToastLevel::Error, msg);
                     }
                 }
                 Err(err) => {
                     self.override_last_error = Some(err.clone());
-                    self.compiled_json = base_json;
                     self.push_toast(ToastLevel::Error, format!("覆写脚本错误: {}", err));
                 }
             }
         } else {
             self.override_last_error = None;
-            self.compiled_json = base_json;
         }
+        (val, base_json)
+    }
+
+    fn recompile_inner(&mut self, allow_hot_reload: bool) {
+        let (val, compiled_str) = self.compile_effective_config();
+        self.compiled_json = compiled_str;
 
         if let Ok(mut rc) = self.shared_route_config.write() {
             *rc = self.config.clone();
@@ -3587,12 +3707,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let enable = self.config.proxy_enabled;
         self.egress_socks_enabled
             .store(enable, std::sync::atomic::Ordering::Relaxed);
-        let compiled_val = SingBoxCompiler::compile(&self.config);
+        let (compiled_val, compiled_str) = self.compile_effective_config();
+        self.compiled_json = compiled_str.clone();
         if enable {
             self.has_conn_baseline = false;
-            self.last_reloaded_json = serde_json::to_string_pretty(&compiled_val).unwrap_or_default();
+            self.proxy_started_at = Some(Instant::now());
+            self.last_reloaded_json = compiled_str;
         } else {
             self.has_conn_baseline = false;
+            self.proxy_started_at = None;
             self.last_reloaded_json.clear();
         }
 
@@ -3692,7 +3815,8 @@ hostname = %APPEND% api.example.com, -*.apple.com
             self.down_speed_bps = 0;
             "正在停止 sing-box 核心...".into()
         };
-        self.recompile();
+        // Pass false to avoid firing a redundant hot-reload right after start/stop!
+        self.recompile_inner(false);
     }
 
     pub fn toggle_system_proxy_os(&mut self) {
@@ -3825,17 +3949,138 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn toggle_tun(&mut self) {
-        let next = if matches!(
+        let currently_tun = matches!(
             self.config.inbound_mode,
             InboundMode::Tun | InboundMode::Mixed
-        ) {
-            InboundMode::SystemProxy
-        } else if self.system_proxy_applied {
-            InboundMode::Mixed
-        } else {
-            InboundMode::Tun
-        };
-        self.set_inbound_mode(next);
+        );
+        if currently_tun {
+            self.set_inbound_mode(InboundMode::SystemProxy);
+            self.push_toast(ToastLevel::Info, "已切换为系统代理模式（已关闭 TUN 虚拟网卡）");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.daemon_installed = is_daemon_installed();
+            if !self.daemon_installed {
+                self.push_toast(
+                    ToastLevel::Warn,
+                    "TUN 增强模式需先安装 Helper 守护进程，正在拉起管理员授权...",
+                );
+                self.install_daemon_helper();
+                return;
+            }
+        }
+        self.set_inbound_mode(InboundMode::Mixed);
+        self.push_toast(ToastLevel::Success, "已开启 TUN + 系统代理混合接管模式");
+        if !self.config.proxy_enabled {
+            self.toggle_proxy();
+        }
+    }
+
+    pub fn run_proxy_self_check(&mut self) {
+        if self.self_check_running {
+            return;
+        }
+        self.self_check_running = true;
+        let slot = Arc::clone(&self.self_check_slot);
+        let sup = Arc::clone(&self.supervisor);
+        let mixed_port = self.config.mixed_port;
+        let clash_addr = self.clash_controller_addr();
+        let inbound_mode = self.config.inbound_mode;
+        let daemon_inst = is_daemon_installed();
+        let ca_ok = is_ca_trusted();
+        let nic = active_proxy_service_name();
+
+        self.tokio_rt.spawn(async move {
+            let mut items = Vec::new();
+
+            // 1. sing-box core status
+            let (core_ok, core_detail) = if DaemonClient::is_available() {
+                match DaemonClient::send(&DaemonRequest::Status).await {
+                    Ok(DaemonResponse::Status(st)) => (
+                        st.running,
+                        if st.running {
+                            format!("Daemon 运行中 (PID {:?})", st.pid)
+                        } else {
+                            st.last_error.unwrap_or_else(|| "Daemon 未启动核心".into())
+                        },
+                    ),
+                    _ => (false, "Daemon 通信失败".into()),
+                }
+            } else {
+                let st = sup.lock().await.status();
+                (
+                    st.running,
+                    if st.running {
+                        format!("运行中 (PID {:?})", st.pid)
+                    } else {
+                        st.last_error.unwrap_or_else(|| "未启动".into())
+                    },
+                )
+            };
+            items.push(SelfCheckItem {
+                label: "sing-box 核心".into(),
+                ok: core_ok,
+                detail: core_detail,
+            });
+
+            // 2. Mixed port reachability
+            let mixed_ok = tokio::time::timeout(
+                Duration::from_millis(800),
+                TcpStream::connect(("127.0.0.1", mixed_port)),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+            items.push(SelfCheckItem {
+                label: format!("代理端口 :{}", mixed_port),
+                ok: mixed_ok,
+                detail: if mixed_ok { "监听正常".into() } else { "未监听".into() },
+            });
+
+            // 3. Clash API & active Proxy selection
+            let (api_ok, api_detail) = match fetch_proxy_group_now(&clash_addr).await {
+                Ok(map) => {
+                    let sel = map
+                        .get("Proxy")
+                        .cloned()
+                        .unwrap_or_else(|| "已连接".into());
+                    (true, format!("Proxy → {}", sel))
+                }
+                Err(_) => (false, "控制端不可达".into()),
+            };
+            items.push(SelfCheckItem {
+                label: "Clash 控制端".into(),
+                ok: api_ok,
+                detail: api_detail,
+            });
+
+            // 4. Active NIC & OS Proxy / TUN Helper
+            let sys_ok = is_system_proxy_enabled_for("127.0.0.1", mixed_port)
+                || (matches!(inbound_mode, InboundMode::Tun | InboundMode::Mixed) && daemon_inst);
+            items.push(SelfCheckItem {
+                label: format!("系统接入 ({})", nic),
+                ok: sys_ok,
+                detail: if is_system_proxy_enabled_for("127.0.0.1", mixed_port) {
+                    "系统代理已生效".into()
+                } else if daemon_inst {
+                    "TUN Helper 就绪".into()
+                } else {
+                    "未开启系统代理".into()
+                },
+            });
+
+            // 5. CA Trust
+            items.push(SelfCheckItem {
+                label: "HTTPS CA".into(),
+                ok: ca_ok,
+                detail: if ca_ok { "已信任".into() } else { "未信任".into() },
+            });
+
+            if let Ok(mut g) = slot.write() {
+                *g = Some(items);
+            }
+        });
     }
 
     pub fn toggle_rewrite_global(&mut self) {
@@ -4343,8 +4588,28 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn set_default_outbound(&mut self, tag: &str) {
+        let is_group = self.config.policy_groups.iter().any(|g| g.tag == tag);
+        let is_special = matches!(tag, "DIRECT" | "BLOCK");
+        if !is_group && !is_special {
+            if let Some(proxy_gid) = self
+                .config
+                .policy_groups
+                .iter_mut()
+                .find(|g| g.tag == "Proxy")
+                .map(|g| {
+                    if !g.members.iter().any(|m| m == tag) {
+                        g.members.push(tag.to_string());
+                    }
+                    g.id.clone()
+                })
+            {
+                self.config.default_outbound = "Proxy".into();
+                self.select_group_member(&proxy_gid, tag);
+                return;
+            }
+        }
         self.config.default_outbound = tag.to_string();
-        self.status_banner = format!("默认出站已设为: {}", tag);
+        self.push_toast(ToastLevel::Success, format!("默认出站已设为: {}", tag));
         self.recompile();
     }
 
@@ -6150,7 +6415,11 @@ impl Drop for NetPrismApp {
         }
         if tokio::runtime::Handle::try_current().is_err() {
             let sup = Arc::clone(&self.supervisor);
+            let was_enabled = self.config.proxy_enabled;
             self.tokio_rt.block_on(async move {
+                if was_enabled && DaemonClient::is_available() {
+                    let _ = DaemonClient::send(&DaemonRequest::Stop).await;
+                }
                 sup.lock().await.stop().await;
             });
         }
