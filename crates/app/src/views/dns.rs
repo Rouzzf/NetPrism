@@ -174,6 +174,32 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                             cx.notify();
                         }),
                     ),
+                    true,
+                ))
+                .child(setting_row(
+                    crate::i18n::t("切换节点 / 模式自动断开旧连接"),
+                    Some(crate::i18n::t("确保切换节点后出口 IP 与流量立即切换，避免长连接继续走旧节点").into()),
+                    toggle_switch(
+                        "sw-auto-close-on-switch",
+                        app.config.auto_close_connections_on_switch,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_auto_close_connections_on_switch();
+                            cx.notify();
+                        }),
+                    ),
+                    true,
+                ))
+                .child(setting_row(
+                    crate::i18n::t("顶部菜单栏显示实时网速"),
+                    Some(crate::i18n::t("默认关闭保持图标简洁；开启后采用固定等宽数字显示，0B 时不闪烁不跳动").into()),
+                    toggle_switch(
+                        "sw-show-menubar-speed",
+                        app.config.ui.show_menubar_speed,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_show_menubar_speed();
+                            cx.notify();
+                        }),
+                    ),
                     false,
                 )),
         ))
@@ -539,8 +565,41 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                 .flex_col()
                 .child(setting_row(
                     crate::i18n::t("国内 DNS (Local)"),
-                    Some(crate::i18n::t("直连域名与 GeoSite:cn 优先使用").into()),
-                    div().w(px(280.0)).child(app.dns_local_input.clone()),
+                    Some(crate::i18n::t("直连域名与 GeoSite:cn 优先使用（受限网络推荐切换为系统 DNS）").into()),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap_1p5()
+                        .child(div().w(px(280.0)).child(app.dns_local_input.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(
+                                    [
+                                        ("dns-p-sys", crate::i18n::t("系统 DNS"), "local"),
+                                        ("dns-p-ali", "223.5.5.5", "223.5.5.5"),
+                                        ("dns-p-tx", "119.29.29.29", "119.29.29.29"),
+                                        ("dns-p-alidoh", crate::i18n::t("阿里 DoH"), "https://223.5.5.5/dns-query"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(id, lbl, val)| {
+                                        button_subtle(
+                                            id,
+                                            lbl,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.dns_local_input
+                                                    .update(cx, |tf, cx| tf.set_value(val, cx));
+                                                this.save_dns_fields(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
+                        ),
                     true,
                 ))
                 .child(setting_row(

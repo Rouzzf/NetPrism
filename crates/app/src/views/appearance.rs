@@ -13,6 +13,7 @@ use netprism_core::{AccentColor, AppLocale, ThemePreset, UiFontStyle};
 pub fn sidebar_item_label(key: &str) -> (&'static str, IconKind) {
     match key {
         "overview" => (crate::i18n::t("概览"), IconKind::Overview),
+        "exit_lab" => (crate::i18n::t("出口与测速"), IconKind::Zap),
         "activity" => (crate::i18n::t("活动连接"), IconKind::Activity),
         "nodes" => (crate::i18n::t("策略与节点"), IconKind::Policy),
         "apps" => (crate::i18n::t("应用与游戏"), IconKind::Apps),

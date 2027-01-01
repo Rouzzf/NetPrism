@@ -1,8 +1,9 @@
 use crate::charts::TrafficHistory;
 use crate::clash_api::{
-    ActiveConnection, ConnectionsSnapshot, ExitIpInfo, check_exit_ip, close_connection,
-    fetch_connections, fetch_proxy_group_now, format_rate, select_proxy_group_member,
-    test_proxy_delay,
+    ActiveConnection, ConnectionsSnapshot, ExitIpInfo, FullExitReport, SpeedTestResult,
+    SplitRouteTargetResult, check_exit_ip, close_connection, fetch_connections,
+    fetch_proxy_group_now, format_compact_rate, run_full_exit_report,
+    run_proxy_speed_test, run_split_route_matrix, select_proxy_group_member, test_proxy_delay,
 };
 use crate::components::TextField;
 use crate::menubar::{MenuBarAction, MenuBarController};
@@ -16,7 +17,8 @@ use netprism_core::{
     SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
     apply_subscription_pipeline, default_sidebar_items, evaluate_route, export_surge_conf,
     format_node_uri, infer_node_line_tags, infer_node_region, is_info_dummy_node,
-    normalize_subscription_input, parse_sgmodule, parse_subscription_bundle, strip_ansi_codes,
+    is_node_compilable, normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
+    strip_ansi_codes,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
@@ -65,6 +67,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Overview,
+    ExitLab,
     Activity,
     Nodes,
     Apps,
@@ -79,6 +82,7 @@ pub enum ActiveTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolkitSubTab {
+    Hub,
     Radar,
     DnsTls,
     ScanPath,
@@ -375,6 +379,18 @@ pub struct NetPrismApp {
     pub exit_ip_info: Option<ExitIpInfo>,
     pub checking_exit_ip: bool,
     pub exit_ip_slot: Arc<RwLock<Option<ExitIpInfo>>>,
+    pub full_exit_report: Option<FullExitReport>,
+    pub full_exit_running: bool,
+    pub full_exit_slot: Arc<RwLock<Option<FullExitReport>>>,
+    pub split_matrix_results: Vec<SplitRouteTargetResult>,
+    pub split_matrix_running: bool,
+    pub split_matrix_slot: Arc<RwLock<Option<Vec<SplitRouteTargetResult>>>>,
+    pub speed_test_result: Option<SpeedTestResult>,
+    pub speed_test_running: bool,
+    pub speed_test_slot: Arc<RwLock<Option<SpeedTestResult>>>,
+    pub latency_test_ids: Vec<String>,
+    pub latency_skipped_count: usize,
+    pub pending_exit_recheck_at: Option<Instant>,
     pub activity_sort: ActivitySortCol,
     pub activity_proto_filter: ActivityProtoFilter,
     pub activity_sub_tab: ActivitySubTab,
@@ -1145,7 +1161,7 @@ impl NetPrismApp {
         let proxy_initially_enabled = config.proxy_enabled;
         let mut app = Self {
             active_tab: ActiveTab::Overview,
-            toolkit_sub_tab: ToolkitSubTab::Radar,
+            toolkit_sub_tab: ToolkitSubTab::Hub,
             capture_sub_tab: CaptureSubTab::Packets,
             capture_inspector_tab: CaptureInspectorTab::Summary,
             capture_body_mode: CaptureBodyMode::Response,
@@ -1252,6 +1268,18 @@ impl NetPrismApp {
             exit_ip_info: None,
             checking_exit_ip: false,
             exit_ip_slot: Arc::new(RwLock::new(None)),
+            full_exit_report: None,
+            full_exit_running: false,
+            full_exit_slot: Arc::new(RwLock::new(None)),
+            split_matrix_results: Vec::new(),
+            split_matrix_running: false,
+            split_matrix_slot: Arc::new(RwLock::new(None)),
+            speed_test_result: None,
+            speed_test_running: false,
+            speed_test_slot: Arc::new(RwLock::new(None)),
+            latency_test_ids: Vec::new(),
+            latency_skipped_count: 0,
+            pending_exit_recheck_at: None,
             activity_sort: ActivitySortCol::BytesDesc,
             activity_proto_filter: ActivityProtoFilter::All,
             cron_last_instant: HashMap::new(),
@@ -2027,16 +2055,15 @@ impl NetPrismApp {
                         }
                     }
 
-                    // 4d. Refresh live macOS menu bar SF Symbol speed readout every 1s.
+                    // 4d. Refresh live macOS menu bar SF Symbol & fixed-width monospace speed readout every 1s.
                     if app.tick_counter % 4 == 0 {
                         if let Some(mb) = &app.menubar {
-                            let speed = if app.config.proxy_enabled
-                                && (app.up_speed_bps > 0 || app.down_speed_bps > 0)
-                            {
+                            let show_speed = app.config.ui.show_menubar_speed;
+                            let speed = if show_speed && app.config.proxy_enabled {
                                 format!(
-                                    "↑{} ↓{}",
-                                    format_rate(app.up_speed_bps),
-                                    format_rate(app.down_speed_bps)
+                                    "↓{} ↑{}",
+                                    format_compact_rate(app.down_speed_bps),
+                                    format_compact_rate(app.up_speed_bps)
                                 )
                             } else {
                                 String::new()
@@ -2047,7 +2074,23 @@ impl NetPrismApp {
                                 app.mitm_handle.is_some(),
                                 app.config.mode,
                                 app.config.theme_light,
+                                show_speed,
                             );
+                        }
+                    }
+
+                    // 4e. Auto-recheck exit IP shortly after switching node/mode while viewing Overview / Exit Lab.
+                    if let Some(due) = app.pending_exit_recheck_at {
+                        if Instant::now() >= due {
+                            app.pending_exit_recheck_at = None;
+                            if app.config.proxy_enabled {
+                                match app.active_tab {
+                                    ActiveTab::ExitLab => app.run_full_exit_check(),
+                                    ActiveTab::Overview => app.run_exit_ip_check(),
+                                    _ => {}
+                                }
+                            }
+                            changed = true;
                         }
                     }
 
@@ -2071,7 +2114,28 @@ impl NetPrismApp {
                     }
                     if batch_done {
                         app.testing_latency = false;
-                        app.status_banner = crate::i18n::t("节点延迟测速已完成").into();
+                        let mut ok_cnt = 0usize;
+                        let mut timeout_cnt = 0usize;
+                        for nid in app.latency_test_ids.drain(..) {
+                            if let Some(n) = app.config.nodes.iter().find(|n| n.id == nid) {
+                                if n.latency_ms.is_some() {
+                                    ok_cnt += 1;
+                                } else {
+                                    timeout_cnt += 1;
+                                }
+                            }
+                        }
+                        let skipped = std::mem::take(&mut app.latency_skipped_count);
+                        let summary = if skipped > 0 {
+                            crate::i18n::t3("测速完成：{0} 个可用 / {1} 个超时（已跳过 {2} 个不兼容节点）", &(ok_cnt), &(timeout_cnt), &(skipped))
+                        } else {
+                            crate::i18n::t2("测速完成：{0} 个可用 / {1} 个超时", &(ok_cnt), &(timeout_cnt))
+                        };
+                        app.status_banner = summary.clone();
+                        app.push_toast(
+                            if ok_cnt > 0 { ToastLevel::Success } else { ToastLevel::Warn },
+                            summary,
+                        );
                         app.recompile();
                         changed = true;
                     }
@@ -2236,6 +2300,44 @@ impl NetPrismApp {
                         app.checking_exit_ip = false;
                         app.status_banner = crate::i18n::t2("出口 IP 检测完成: 直连 {0} / 代理 {1}", &(info.direct_ip), &(info.proxy_ip));
                         app.exit_ip_info = Some(info);
+                        changed = true;
+                    }
+                    if let Some(rep) = app
+                        .full_exit_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.full_exit_running = false;
+                        app.status_banner = crate::i18n::t2("全链路出口检测完成: 直连 {0} / 代理 {1}", &(rep.direct.ip), &(rep.proxy.ip));
+                        app.full_exit_report = Some(rep);
+                        changed = true;
+                    }
+                    if let Some(list) = app
+                        .split_matrix_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.split_matrix_running = false;
+                        let ok_n = list.iter().filter(|x| x.ok).count();
+                        app.status_banner = crate::i18n::t2("分流验证完成: {0}/{1} 可达", &(ok_n), &(list.len()));
+                        app.split_matrix_results = list;
+                        changed = true;
+                    }
+                    if let Some(sp) = app
+                        .speed_test_slot
+                        .write()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                    {
+                        app.speed_test_running = false;
+                        if let Some(ref e) = sp.error {
+                            app.status_banner = crate::i18n::t1("带宽测速失败: {0}", &(e));
+                        } else {
+                            app.status_banner = crate::i18n::t2("带宽测速完成: {0} Mbps ({1} MB/s)", &(format!("{:.1}", sp.throughput_mbps)), &(format!("{:.2}", sp.throughput_mb_s)));
+                        }
+                        app.speed_test_result = Some(sp);
                         changed = true;
                     }
                     // 6g. Drain v1.1.0 background task results.
@@ -3644,10 +3746,14 @@ impl NetPrismApp {
     pub fn toggle_subscription_enabled(&mut self, sub_id: &str) {
         if let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == sub_id) {
             sub.enabled = !sub.enabled;
-            let state_lbl = if sub.enabled { "已启用" } else { "已停用" };
+            let state_lbl = if sub.enabled {
+                crate::i18n::t("已启用")
+            } else {
+                crate::i18n::t("已停用")
+            };
             let name = sub.name.clone();
             self.rebuild_core_policy_groups();
-            self.push_toast(ToastLevel::Info, format!("订阅 [{}] {}", name, state_lbl));
+            self.push_toast(ToastLevel::Info, crate::i18n::t2("订阅 [{0}] {1}", &(name), &(state_lbl)));
             self.recompile();
         }
     }
@@ -3668,7 +3774,7 @@ impl NetPrismApp {
             }
         }
         self.config.route_rules = next_rules;
-        self.push_toast(ToastLevel::Success, format!("已切换分流方案: {}", preset.label()));
+        self.push_toast(ToastLevel::Success, crate::i18n::t1("已切换分流方案: {0}", &(preset.label())));
         self.recompile();
     }
 
@@ -3695,11 +3801,11 @@ impl NetPrismApp {
             }
         }
         if items.is_empty() {
-            self.push_toast(ToastLevel::Warn, "当前规则中没有 GeoSite / GeoIP 规则集");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("当前规则中没有 GeoSite / GeoIP 规则集"));
             return;
         }
         self.ruleset_syncing = true;
-        self.status_banner = format!("正在从 GitHub 同步 {} 个开源 .srs 规则集...", items.len());
+        self.status_banner = crate::i18n::t1("正在从 GitHub 同步 {0} 个开源 .srs 规则集...", &(items.len()));
         let dest = self.data_dir.join("rule-sets");
         let mut proxies = Vec::new();
         if self.config.proxy_enabled {
@@ -3716,7 +3822,7 @@ impl NetPrismApp {
 
     pub fn probe_active_exit_node_intel(&mut self) {
         if !self.config.proxy_enabled {
-            self.push_toast(ToastLevel::Warn, "请先启动代理核心，再检测当前出口节点的家宽/IDC 类型");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请先启动代理核心，再检测当前出口节点的家宽/IDC 类型"));
             return;
         }
         let tag = self
@@ -3734,15 +3840,15 @@ impl NetPrismApp {
             return;
         }
         if !self.config.proxy_enabled {
-            self.push_toast(ToastLevel::Warn, "请先开启代理后再检测节点真实 IP 类型");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("请先开启代理后再检测节点真实 IP 类型"));
             return;
         }
         if self.config.mode == ProxyMode::Direct {
-            self.push_toast(ToastLevel::Warn, "当前为直连模式，请切换为规则或全局模式后再检测出口 IP");
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("当前为直连模式，请切换为规则或全局模式后再检测出口 IP"));
             return;
         }
         self.ip_intel_running = true;
-        self.status_banner = format!("正在检测节点 [{}] 的出口 IP 类型 (家宽/IDC)...", node_tag);
+        self.status_banner = crate::i18n::t1("正在检测节点 [{0}] 的出口 IP 类型 (家宽/IDC)...", &(node_tag));
         let api_port = self.config.clash_api_port;
         let proxy_addr = if self.config.inbound_mode == InboundMode::Tun {
             None
@@ -4487,8 +4593,59 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     pub fn set_mode(&mut self, mode: ProxyMode) {
         self.config.mode = mode;
+        self.exit_ip_info = None;
+        self.full_exit_report = None;
         self.status_banner = crate::i18n::t1("出站模式已切换为: {0}", &(crate::i18n::proxy_mode_label(mode)));
         self.recompile();
+        if self.config.proxy_enabled && self.config.auto_close_connections_on_switch {
+            let addr = self.clash_controller_addr();
+            self.tokio_rt.spawn(async move {
+                let _ = close_connection(&addr, None).await;
+            });
+            self.pending_exit_recheck_at = Some(Instant::now() + Duration::from_millis(400));
+        }
+    }
+
+    pub fn toggle_auto_close_connections_on_switch(&mut self) {
+        self.config.auto_close_connections_on_switch = !self.config.auto_close_connections_on_switch;
+        let msg = if self.config.auto_close_connections_on_switch {
+            crate::i18n::t("已开启：切换节点/模式时自动断开旧连接")
+        } else {
+            crate::i18n::t("已关闭：切换节点/模式时保留旧连接")
+        };
+        self.push_toast(ToastLevel::Info, msg);
+        self.recompile_inner(false);
+    }
+
+    pub fn toggle_show_menubar_speed(&mut self) {
+        self.config.ui.show_menubar_speed = !self.config.ui.show_menubar_speed;
+        let msg = if self.config.ui.show_menubar_speed {
+            crate::i18n::t("已在顶部菜单栏固定等宽显示实时网速")
+        } else {
+            crate::i18n::t("已隐藏顶部菜单栏网速（仅显示图标）")
+        };
+        self.push_toast(ToastLevel::Info, msg);
+        if let Some(mb) = &self.menubar {
+            let show_speed = self.config.ui.show_menubar_speed;
+            let speed = if show_speed && self.config.proxy_enabled {
+                format!(
+                    "↓{} ↑{}",
+                    format_compact_rate(self.down_speed_bps),
+                    format_compact_rate(self.up_speed_bps)
+                )
+            } else {
+                String::new()
+            };
+            mb.update(
+                &speed,
+                self.config.proxy_enabled,
+                self.mitm_handle.is_some(),
+                self.config.mode,
+                self.config.theme_light,
+                show_speed,
+            );
+        }
+        self.recompile_inner(false);
     }
 
     pub fn toggle_proxy(&mut self) {
@@ -5439,27 +5596,39 @@ hostname = %APPEND% api.example.com, -*.apple.com
             group_tag = Some(group.tag.clone());
         }
         if let Some(ref tag) = group_tag {
+            self.live_group_now.insert(tag.clone(), member.to_string());
             self.push_toast(
                 ToastLevel::Success,
                 crate::i18n::t2("策略组 [{0}] 已切换为 {1}", &(tag), &(member)),
             );
         }
+        self.exit_ip_info = None;
+        self.full_exit_report = None;
         if self.config.proxy_enabled {
+            let flush_conns = self.config.auto_close_connections_on_switch;
             if let Some(tag) = group_tag {
                 let m = member.to_string();
                 let addr = self.clash_controller_addr();
                 let log_hub = Arc::clone(&self.log_hub);
                 self.tokio_rt.spawn(async move {
-                    if let Err(err) = select_proxy_group_member(&addr, &tag, &m).await {
-                        log_hub.push(
-                            "System",
-                            LogLevel::Warn,
-                            crate::i18n::t3("Clash API 切换策略组 [{0} -> {1}] 失败: {2}", &(tag), &(m), &(err)),
-                        );
+                    match select_proxy_group_member(&addr, &tag, &m).await {
+                        Ok(()) => {
+                            if flush_conns {
+                                let _ = close_connection(&addr, None).await;
+                            }
+                        }
+                        Err(err) => {
+                            log_hub.push(
+                                "System",
+                                LogLevel::Warn,
+                                crate::i18n::t3("Clash API 切换策略组 [{0} -> {1}] 失败: {2}", &(tag), &(m), &(err)),
+                            );
+                        }
                     }
                 });
             }
-            // Zero-drop switch: persist config & sync `last_reloaded_json` without restarting sing-box.
+            self.pending_exit_recheck_at = Some(Instant::now() + Duration::from_millis(380));
+            // Zero-drop config sync without restarting sing-box; old connections flushed via Clash API.
             self.recompile_inner(false);
         } else {
             self.recompile();
@@ -5488,8 +5657,17 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
         }
         self.config.default_outbound = tag.to_string();
+        self.exit_ip_info = None;
+        self.full_exit_report = None;
         self.push_toast(ToastLevel::Success, crate::i18n::t1("默认出站已设为: {0}", &(tag)));
         self.recompile();
+        if self.config.proxy_enabled && self.config.auto_close_connections_on_switch {
+            let addr = self.clash_controller_addr();
+            self.tokio_rt.spawn(async move {
+                let _ = close_connection(&addr, None).await;
+            });
+            self.pending_exit_recheck_at = Some(Instant::now() + Duration::from_millis(400));
+        }
     }
 
     pub fn delete_node(&mut self, node_id: &str) {
@@ -5739,46 +5917,65 @@ hostname = %APPEND% api.example.com, -*.apple.com
             crate::i18n::t("核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...").into()
         };
 
-        let targets: Vec<(String, String, String, u16, ProxyProtocol)> = self
-            .config
-            .nodes
-            .iter()
-            .filter(|n| {
-                filter_tags
-                    .as_ref()
-                    .map(|list| list.contains(&n.tag))
-                    .unwrap_or(true)
-            })
-            .map(|n| (n.id.clone(), n.tag.clone(), n.server.clone(), n.port, n.protocol))
-            .collect();
+        let mut targets: Vec<(String, String, String, u16, ProxyProtocol)> = Vec::new();
+        let mut skipped = 0usize;
+        for n in &self.config.nodes {
+            let in_filter = filter_tags
+                .as_ref()
+                .map(|list| list.contains(&n.tag))
+                .unwrap_or(true);
+            if !in_filter {
+                continue;
+            }
+            if !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                && !is_node_compilable(&self.config, n)
+            {
+                skipped += 1;
+                continue;
+            }
+            targets.push((n.id.clone(), n.tag.clone(), n.server.clone(), n.port, n.protocol));
+        }
         if targets.is_empty() {
             self.testing_latency = false;
             self.status_banner = crate::i18n::t("没有可测速的节点").into();
             return;
         }
+        self.latency_test_ids = targets.iter().map(|(id, _, _, _, _)| id.clone()).collect();
+        self.latency_skipped_count = skipped;
         self.latency_done
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let results = Arc::clone(&self.latency_results);
         let done_flag = Arc::clone(&self.latency_done);
 
         self.tokio_rt.spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(12));
             let mut handles = Vec::new();
             for (id, tag, host, port, proto) in targets {
                 let res_ref = Arc::clone(&results);
+                let sem_c = Arc::clone(&sem);
                 let c_addr = controller_addr.clone();
                 let t_url = test_url.clone();
                 handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await;
                     let lat = match proto {
                         ProxyProtocol::Direct => Some(1),
                         ProxyProtocol::Block => None,
-                        _ if use_clash_api => test_proxy_delay(&c_addr, &tag, &t_url, 5000)
-                            .await
-                            .ok(),
+                        _ if use_clash_api => match test_proxy_delay(&c_addr, &tag, &t_url, 4500).await {
+                            Ok(ms) => Some(ms),
+                            Err(_) => {
+                                let fallback = "http://cp.cloudflare.com/generate_204";
+                                if t_url != fallback {
+                                    test_proxy_delay(&c_addr, &tag, fallback, 4500).await.ok()
+                                } else {
+                                    None
+                                }
+                            }
+                        },
                         _ if host.is_empty() || port == 0 => None,
                         _ => {
                             let start = Instant::now();
                             match tokio::time::timeout(
-                                Duration::from_millis(2200),
+                                Duration::from_millis(2500),
                                 TcpStream::connect((host.as_str(), port)),
                             )
                             .await
@@ -6199,6 +6396,31 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     }
                     self.config.nodes.push(node);
                     added += 1;
+                }
+
+                // Merge subscription-provided `hosts:` & `dns.fake-ip-filter` non-destructively
+                // (essential for airports like FlowerCloud that map custom edge domains or filter Fake-IP).
+                for h in bundle.hosts {
+                    if !self
+                        .config
+                        .dns
+                        .hosts
+                        .iter()
+                        .any(|ex| ex.domain.eq_ignore_ascii_case(&h.domain))
+                    {
+                        self.config.dns.hosts.push(h);
+                    }
+                }
+                for flt in bundle.fake_ip_excludes {
+                    if !self
+                        .config
+                        .dns
+                        .fake_ip_exclude
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(&flt))
+                    {
+                        self.config.dns.fake_ip_exclude.push(flt);
+                    }
                 }
 
                 // Pure-node subscription import: do NOT pollute user policy groups or built-in rules!
@@ -6881,6 +7103,15 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 wg_local_address: (!wg_addr.is_empty()).then_some(wg_addr),
                 wg_mtu: (self.node_edit_proto == ProxyProtocol::WireGuard).then_some(1280),
                 ssh_private_key: (!ssh_key.is_empty()).then_some(ssh_key),
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type,
                 isp_org,
                 exit_country: None,
@@ -7429,6 +7660,109 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                 *g = Some(info);
             }
         });
+    }
+
+    pub fn run_full_exit_check(&mut self) {
+        if self.full_exit_running {
+            return;
+        }
+        self.full_exit_running = true;
+        let proxy_running = self.config.proxy_enabled;
+        let egress_port = self.config.mitm.egress_socks_port;
+        let active_node = self
+            .live_group_now
+            .get("Proxy")
+            .cloned()
+            .or_else(|| {
+                self.config
+                    .policy_groups
+                    .iter()
+                    .find(|g| g.tag == "Proxy")
+                    .map(|g| g.selected.clone())
+            })
+            .unwrap_or_else(|| self.config.default_outbound.clone());
+        let auth_user = if self.config.policy_groups.iter().any(|g| g.tag == "Proxy") {
+            "Proxy".to_string()
+        } else {
+            self.config.default_outbound.clone()
+        };
+        let inbound_label = self.config.inbound_mode.label().to_string();
+        let mode_label = crate::i18n::proxy_mode_label(self.config.mode).to_string();
+        let slot = Arc::clone(&self.full_exit_slot);
+        self.status_banner = crate::i18n::t("正在执行全链路出口 IP 与归属地检测...").into();
+        self.tokio_rt.spawn(async move {
+            let rep = run_full_exit_report(
+                proxy_running,
+                egress_port,
+                auth_user,
+                active_node,
+                inbound_label,
+                mode_label,
+            )
+            .await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(rep);
+            }
+        });
+    }
+
+    pub fn run_split_matrix_check(&mut self) {
+        if self.split_matrix_running {
+            return;
+        }
+        self.split_matrix_running = true;
+        let mixed_port = self.config.proxy_enabled.then_some(self.config.mixed_port);
+        let cfg_snap = self.config.clone();
+        let slot = Arc::clone(&self.split_matrix_slot);
+        self.status_banner = crate::i18n::t("正在并发验证国内/海外/AI 分流矩阵...").into();
+        self.tokio_rt.spawn(async move {
+            let res = run_split_route_matrix(mixed_port, cfg_snap).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn run_exit_speed_test(&mut self) {
+        if self.speed_test_running {
+            return;
+        }
+        self.speed_test_running = true;
+        let socks_port = self
+            .config
+            .proxy_enabled
+            .then_some(self.config.mitm.egress_socks_port);
+        let auth_user = if self.config.policy_groups.iter().any(|g| g.tag == "Proxy") {
+            "Proxy".to_string()
+        } else {
+            self.config.default_outbound.clone()
+        };
+        let node_tag = self
+            .live_group_now
+            .get("Proxy")
+            .cloned()
+            .or_else(|| {
+                self.config
+                    .policy_groups
+                    .iter()
+                    .find(|g| g.tag == "Proxy")
+                    .map(|g| g.selected.clone())
+            })
+            .unwrap_or_else(|| self.config.default_outbound.clone());
+        let slot = Arc::clone(&self.speed_test_slot);
+        self.status_banner = crate::i18n::t1("正在对 [{0}] 执行 10MB 下载带宽测速...", &(node_tag));
+        self.tokio_rt.spawn(async move {
+            let res = run_proxy_speed_test(socks_port, auth_user, node_tag).await;
+            if let Ok(mut g) = slot.write() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub fn run_full_exit_lab_suite(&mut self) {
+        self.run_full_exit_check();
+        self.run_split_matrix_check();
+        self.run_unlock_probe();
     }
 
     pub fn export_profile_json(&mut self, cx: &mut Context<Self>) {

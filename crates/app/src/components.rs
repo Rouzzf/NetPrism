@@ -1267,8 +1267,12 @@ pub fn inset_group(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_3()
+                .overflow_hidden()
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_secondary())
@@ -1277,6 +1281,9 @@ pub fn inset_group(
                 .when_el(subtitle.is_some(), |el| {
                     el.child(
                         div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(theme::text_tertiary())
                             .child(subtitle.unwrap_or_default()),
@@ -1330,8 +1337,10 @@ pub fn setting_row(
                 .gap_0p5()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .child(
                     div()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
@@ -1340,6 +1349,8 @@ pub fn setting_row(
                 .when_el(desc.is_some(), |el| {
                     el.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(theme::text_tertiary())
                             .child(desc.unwrap_or_default()),
@@ -1389,6 +1400,7 @@ pub fn button_primary(
         .text_color(theme::text_on_accent())
         .cursor_pointer()
         .flex_shrink_0()
+        .whitespace_nowrap()
         .on_click(on_click)
         .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }
@@ -1421,6 +1433,7 @@ pub fn button_subtle(
         .text_color(theme::text_primary())
         .cursor_pointer()
         .flex_shrink_0()
+        .whitespace_nowrap()
         .on_click(on_click)
         .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }
@@ -1444,6 +1457,7 @@ pub fn button_danger_ghost(
         .text_color(theme::sys_red())
         .cursor_pointer()
         .flex_shrink_0()
+        .whitespace_nowrap()
         .on_click(on_click)
         .child(SharedString::from(crate::i18n::tr(label.into().as_ref())))
 }

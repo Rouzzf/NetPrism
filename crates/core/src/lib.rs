@@ -14,7 +14,7 @@ pub use model::{
     write_file_atomic_with_backup,
 };
 pub use sgmodule::parse_sgmodule;
-pub use singbox::SingBoxCompiler;
+pub use singbox::{SingBoxCompiler, is_node_compilable, node_incompatibility_reason};
 pub use subscription::{
     ParsedSubscription, apply_subscription_pipeline, export_surge_conf,
     extract_clash_proxy_provider_urls, format_node_uri, normalize_subscription_input,

@@ -151,6 +151,24 @@ pub struct ProxyNode {
     #[serde(default)]
     pub ssh_private_key: Option<String>,
     #[serde(default)]
+    pub plugin: Option<String>,
+    #[serde(default)]
+    pub plugin_opts: Option<String>,
+    #[serde(default)]
+    pub client_fingerprint: Option<String>,
+    #[serde(default)]
+    pub ws_max_early_data: Option<u32>,
+    #[serde(default)]
+    pub ws_early_data_header: Option<String>,
+    #[serde(default)]
+    pub udp_over_tcp: bool,
+    #[serde(default)]
+    pub hy2_up_mbps: Option<u32>,
+    #[serde(default)]
+    pub hy2_down_mbps: Option<u32>,
+    #[serde(default)]
+    pub tuic_congestion: Option<String>,
+    #[serde(default)]
     pub ip_type: Option<String>,
     #[serde(default)]
     pub isp_org: Option<String>,
@@ -193,6 +211,15 @@ impl ProxyNode {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            plugin: None,
+            plugin_opts: None,
+            client_fingerprint: None,
+            ws_max_early_data: None,
+            ws_early_data_header: None,
+            udp_over_tcp: false,
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
+            tuic_congestion: None,
             ip_type: None,
             isp_org: None,
             exit_country: None,
@@ -229,6 +256,15 @@ impl ProxyNode {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            plugin: None,
+            plugin_opts: None,
+            client_fingerprint: None,
+            ws_max_early_data: None,
+            ws_early_data_header: None,
+            udp_over_tcp: false,
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
+            tuic_congestion: None,
             ip_type: None,
             isp_org: None,
             exit_country: None,
@@ -1304,6 +1340,7 @@ pub struct SidebarMenuItem {
 pub fn default_sidebar_items() -> Vec<SidebarMenuItem> {
     [
         "overview",
+        "exit_lab",
         "activity",
         "nodes",
         "apps",
@@ -1606,6 +1643,8 @@ pub struct UiConfig {
     pub tray_show_chart: bool,
     #[serde(default = "default_true")]
     pub tray_show_policy: bool,
+    #[serde(default)]
+    pub show_menubar_speed: bool,
 }
 
 fn default_wallpaper_preset() -> String {
@@ -1636,6 +1675,7 @@ impl Default for UiConfig {
             tray_tiles: default_tray_tiles(),
             tray_show_chart: true,
             tray_show_policy: true,
+            show_menubar_speed: false,
         }
     }
 }
@@ -1697,6 +1737,8 @@ pub struct AppConfig {
     pub rule_preset: RulePresetProfile,
     #[serde(default)]
     pub ruleset_last_synced: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_close_connections_on_switch: bool,
     #[serde(default)]
     pub schema_version: u32,
 }
@@ -1897,6 +1939,15 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type: None,
                 isp_org: None,
                 exit_country: None,
@@ -1930,6 +1981,15 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type: None,
                 isp_org: None,
                 exit_country: None,
@@ -1963,6 +2023,15 @@ impl AppConfig {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type: None,
                 isp_org: None,
                 exit_country: None,
@@ -2106,6 +2175,7 @@ impl AppConfig {
             override_script: String::new(),
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
+            auto_close_connections_on_switch: true,
             schema_version: 2,
         }
     }
@@ -2546,6 +2616,7 @@ impl AppConfig {
             override_script: String::new(),
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
+            auto_close_connections_on_switch: true,
             schema_version: 2,
         }
     }
@@ -2854,6 +2925,24 @@ impl AppConfig {
         // Always keep urltest/fallback interval <= idle_timeout safe for sing-box 1.12+.
         for g in &mut config.policy_groups {
             g.interval_secs = g.interval_secs.clamp(30, 1800);
+        }
+        // Ensure new `exit_lab` sidebar item appears right after `overview` for existing configs.
+        if !config.ui.sidebar_items.iter().any(|s| s.key == "exit_lab") {
+            let pos = config
+                .ui
+                .sidebar_items
+                .iter()
+                .position(|s| s.key == "overview")
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            config.ui.sidebar_items.insert(
+                pos,
+                SidebarMenuItem {
+                    key: "exit_lab".to_string(),
+                    visible: true,
+                },
+            );
+            migrated = true;
         }
         if migrated {
             let _ = config.save_to_file(path);

@@ -1,5 +1,6 @@
 use crate::model::{
-    AppConfig, PolicyGroup, PolicyGroupKind, ProxyNode, ProxyProtocol, RouteRule, RuleKind,
+    AppConfig, HostEntry, PolicyGroup, PolicyGroupKind, ProxyNode, ProxyProtocol, RouteRule,
+    RuleKind,
 };
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -17,6 +18,8 @@ pub struct ParsedSubscription {
     pub groups: Vec<PolicyGroup>,
     pub rules: Vec<RouteRule>,
     pub proxy_provider_urls: Vec<String>,
+    pub hosts: Vec<HostEntry>,
+    pub fake_ip_excludes: Vec<String>,
 }
 
 /// Cleans pasted subscription input: trims whitespace/quotes/backticks and unwraps
@@ -148,6 +151,8 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
                 groups,
                 rules,
                 proxy_provider_urls: Vec::new(),
+                hosts: Vec::new(),
+                fake_ip_excludes: Vec::new(),
             });
         }
     }
@@ -167,6 +172,8 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
                     groups: Vec::new(),
                     rules: Vec::new(),
                     proxy_provider_urls: Vec::new(),
+                    hosts: Vec::new(),
+                    fake_ip_excludes: Vec::new(),
                 });
             }
         }
@@ -188,6 +195,8 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
             groups: Vec::new(),
             rules: Vec::new(),
             proxy_provider_urls: Vec::new(),
+            hosts: Vec::new(),
+            fake_ip_excludes: Vec::new(),
         });
     }
 
@@ -328,6 +337,15 @@ fn empty_node(tag: String, protocol: ProxyProtocol, server: String, port: u16) -
         wg_local_address: None,
         wg_mtu: None,
         ssh_private_key: None,
+        plugin: None,
+        plugin_opts: None,
+        client_fingerprint: None,
+        ws_max_early_data: None,
+        ws_early_data_header: None,
+        udp_over_tcp: false,
+        hy2_up_mbps: None,
+        hy2_down_mbps: None,
+        tuic_congestion: None,
         ip_type: None,
         isp_org: None,
         exit_country: None,
@@ -527,6 +545,15 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
             .or_else(|| json_str(ob.get("flow")))
             .unwrap_or_default();
         node.detour = json_str(ob.get("detour"));
+        node.plugin = json_str(ob.get("plugin")).map(|p| normalize_ss_plugin_name(&p));
+        node.plugin_opts = json_str(ob.get("plugin_opts"));
+        node.udp_over_tcp = json_bool(ob.get("udp_over_tcp")).unwrap_or(false)
+            || ob.get("udp_over_tcp")
+                .and_then(|v| json_bool(v.get("enabled")))
+                .unwrap_or(false);
+        node.hy2_up_mbps = ob.get("up_mbps").and_then(|v| v.as_u64()).map(|v| v as u32);
+        node.hy2_down_mbps = ob.get("down_mbps").and_then(|v| v.as_u64()).map(|v| v as u32);
+        node.tuic_congestion = json_str(ob.get("congestion_control"));
         if protocol == ProxyProtocol::Tuic {
             node.password_or_uuid = json_str(ob.get("uuid")).unwrap_or_default();
             node.method_or_flow = json_str(ob.get("password")).unwrap_or_default();
@@ -579,6 +606,11 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
                     node.reality_short_id = json_str(reality.get("short_id"));
                 }
             }
+            if let Some(utls) = tls.get("utls") {
+                if json_bool(utls.get("enabled")).unwrap_or(true) {
+                    node.client_fingerprint = json_str(utls.get("fingerprint"));
+                }
+            }
         }
         if let Some(tr) = ob.get("transport") {
             if let Some(tt) = json_str(tr.get("type")) {
@@ -589,6 +621,11 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
                     .and_then(|h| json_str(h.get("Host")).or_else(|| json_str(h.get("host"))))
                     .or_else(|| json_str(tr.get("host")));
                 node.grpc_service_name = json_str(tr.get("service_name"));
+                node.ws_max_early_data = tr
+                    .get("max_early_data")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                node.ws_early_data_header = json_str(tr.get("early_data_header_name"));
             }
         }
         if let Some(obfs) = ob.get("obfs") {
@@ -682,11 +719,15 @@ fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
         if !nodes.is_empty() || !proxy_provider_urls.is_empty() {
             let groups = extract_clash_groups_from_yaml(&doc, &nodes);
             let rules = extract_clash_rules_from_yaml(&doc);
+            let hosts = extract_clash_hosts_from_yaml(&doc);
+            let fake_ip_excludes = extract_clash_fakeip_filter_from_yaml(&doc);
             return ParsedSubscription {
                 nodes,
                 groups,
                 rules,
                 proxy_provider_urls,
+                hosts,
+                fake_ip_excludes,
             };
         }
     }
@@ -704,14 +745,108 @@ fn parse_clash_yaml_bundle(input: &str) -> ParsedSubscription {
             .and_then(|r_slice| serde_yaml::from_str::<YamlValue>(&r_slice).ok())
             .map(|rdoc| extract_clash_rules_from_yaml(&rdoc))
             .unwrap_or_default();
+        let hosts = extract_yaml_section_block(input, "hosts:")
+            .and_then(|h_slice| serde_yaml::from_str::<YamlValue>(&h_slice).ok())
+            .map(|hdoc| extract_clash_hosts_from_yaml(&hdoc))
+            .unwrap_or_default();
+        let fake_ip_excludes = extract_yaml_section_block(input, "dns:")
+            .and_then(|d_slice| serde_yaml::from_str::<YamlValue>(&d_slice).ok())
+            .map(|ddoc| extract_clash_fakeip_filter_from_yaml(&ddoc))
+            .unwrap_or_default();
         return ParsedSubscription {
             nodes,
             groups,
             rules,
             proxy_provider_urls,
+            hosts,
+            fake_ip_excludes,
         };
     }
     ParsedSubscription::default()
+}
+
+fn normalize_ss_plugin_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "obfs" | "simple-obfs" | "obfs-local" => "obfs-local".to_string(),
+        "v2ray-plugin" => "v2ray-plugin".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_mbps_field(val: Option<&YamlValue>) -> Option<u32> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(n.min(10_000) as u32);
+    }
+    let s = yaml_str(Some(v))?;
+    let digits: String = s
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0).map(|n| n.min(10_000))
+}
+
+fn extract_clash_hosts_from_yaml(doc: &YamlValue) -> Vec<HostEntry> {
+    let Some(map) = doc.get("hosts").and_then(|v| v.as_mapping()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Some(domain) = yaml_str(Some(k)) else {
+            continue;
+        };
+        let d = domain.trim().trim_start_matches("+.").trim_start_matches("*.").to_string();
+        if d.is_empty() || d.contains('*') {
+            continue;
+        }
+        let ip_candidate = yaml_str(Some(v)).or_else(|| {
+            v.as_sequence()
+                .and_then(|seq| seq.iter().find_map(|x| yaml_str(Some(x))))
+        });
+        let Some(ip_str) = ip_candidate else {
+            continue;
+        };
+        if ip_str.trim().parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        out.push(HostEntry {
+            id: format!("host-sub-{}", &Uuid::new_v4().to_string()[..8]),
+            domain: d,
+            ip: ip_str.trim().to_string(),
+            enabled: true,
+        });
+    }
+    out
+}
+
+fn extract_clash_fakeip_filter_from_yaml(doc: &YamlValue) -> Vec<String> {
+    let Some(seq) = doc
+        .get("dns")
+        .and_then(|d| d.get("fake-ip-filter"))
+        .and_then(|v| v.as_sequence())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in seq {
+        let Some(raw) = yaml_str(Some(item)) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("geosite:") || trimmed.starts_with("rule-set:") {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches("+.")
+            .trim_start_matches("*.")
+            .trim_start_matches('.');
+        if !cleaned.is_empty() && !cleaned.contains('*') && seen.insert(cleaned.to_ascii_lowercase()) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
 }
 
 fn parse_subscription_rule_line(line: &str, note: &str) -> Option<RouteRule> {
@@ -1082,6 +1217,65 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
     node.udp = yaml_bool(map_get(map, "udp")).unwrap_or(true);
     node.obfs = yaml_str(map_get(map, "obfs"));
     node.obfs_password = yaml_str(map_get(map, "obfs-password"));
+    node.client_fingerprint = yaml_str(map_get(map, "client-fingerprint"))
+        .or_else(|| yaml_str(map_get(map, "fingerprint")));
+    node.udp_over_tcp = yaml_bool(map_get(map, "udp-over-tcp")).unwrap_or(false)
+        || yaml_bool(map_get(map, "udp_over_tcp")).unwrap_or(false);
+    if protocol == ProxyProtocol::Hysteria2 {
+        node.hy2_up_mbps = parse_mbps_field(map_get(map, "up"))
+            .or_else(|| parse_mbps_field(map_get(map, "up_mbps")));
+        node.hy2_down_mbps = parse_mbps_field(map_get(map, "down"))
+            .or_else(|| parse_mbps_field(map_get(map, "down_mbps")));
+    } else if protocol == ProxyProtocol::Tuic {
+        node.tuic_congestion = yaml_str(map_get(map, "congestion-controller"))
+            .or_else(|| yaml_str(map_get(map, "congestion_control")));
+    }
+    if protocol == ProxyProtocol::Shadowsocks {
+        if let Some(plugin_raw) = yaml_str(map_get(map, "plugin")) {
+            let norm_p = normalize_ss_plugin_name(&plugin_raw);
+            let mut opts_parts = Vec::new();
+            if let Some(po) = map_get(map, "plugin-opts").and_then(|v| v.as_mapping()) {
+                if norm_p == "obfs-local" {
+                    if let Some(mode) = yaml_str(map_get(po, "mode")) {
+                        opts_parts.push(format!("obfs={}", mode));
+                    }
+                    if let Some(host) = yaml_str(map_get(po, "host")) {
+                        opts_parts.push(format!("obfs-host={}", host));
+                    }
+                } else if norm_p == "v2ray-plugin" {
+                    if let Some(mode) = yaml_str(map_get(po, "mode")) {
+                        opts_parts.push(format!("mode={}", mode));
+                    }
+                    if yaml_bool(map_get(po, "tls")).unwrap_or(false) {
+                        opts_parts.push("tls".into());
+                    }
+                    if let Some(host) = yaml_str(map_get(po, "host")) {
+                        opts_parts.push(format!("host={}", host));
+                    }
+                    if let Some(path) = yaml_str(map_get(po, "path")) {
+                        opts_parts.push(format!("path={}", path));
+                    }
+                    if !yaml_bool(map_get(po, "mux")).unwrap_or(true) {
+                        opts_parts.push("mux=0".into());
+                    }
+                }
+            } else if let Some(po_str) = yaml_str(map_get(map, "plugin-opts")) {
+                opts_parts.push(po_str);
+            }
+            node.plugin = Some(norm_p);
+            if !opts_parts.is_empty() {
+                node.plugin_opts = Some(opts_parts.join(";"));
+            }
+        } else if let Some(obfs_mode) = yaml_str(map_get(map, "obfs")) {
+            // Legacy Clash SS top-level `obfs` + `obfs-host` syntax
+            let mut opts_parts = vec![format!("obfs={}", obfs_mode)];
+            if let Some(host) = yaml_str(map_get(map, "obfs-host")) {
+                opts_parts.push(format!("obfs-host={}", host));
+            }
+            node.plugin = Some("obfs-local".into());
+            node.plugin_opts = Some(opts_parts.join(";"));
+        }
+    }
     node.detour = yaml_str(map_get(map, "dialer-proxy"))
         .or_else(|| yaml_str(map_get(map, "detour")))
         .filter(|s| !s.trim().is_empty());
@@ -1116,6 +1310,10 @@ fn parse_single_clash_proxy(item: &YamlValue) -> Option<ProxyNode> {
             node.ws_host =
                 yaml_str(map_get(hdrs, "Host")).or_else(|| yaml_str(map_get(hdrs, "host")));
         }
+        node.ws_max_early_data = map_get(ws_opts, "max-early-data")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32);
+        node.ws_early_data_header = yaml_str(map_get(ws_opts, "early-data-header-name"));
     } else if let Some(ws_path) = yaml_str(map_get(map, "ws-path")) {
         node.network = Some("ws".into());
         node.ws_path = Some(ws_path);
@@ -1327,6 +1525,19 @@ fn parse_single_uri(raw: &str) -> Option<ProxyNode> {
                 node.obfs = (!ov.is_empty() && !ov.eq_ignore_ascii_case("none")).then(|| ov.to_string());
             }
             "obfs-password" => node.obfs_password = (!v.is_empty()).then(|| v.to_string()),
+            "fp" => {
+                if !v.trim().is_empty() {
+                    node.client_fingerprint = Some(v.trim().to_string());
+                }
+            }
+            "ed" => {
+                node.ws_max_early_data = v.trim().parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            "congestion_control" | "cc" => {
+                if protocol == ProxyProtocol::Tuic && !v.trim().is_empty() {
+                    node.tuic_congestion = Some(v.trim().to_ascii_lowercase());
+                }
+            }
             _ => {}
         }
     }
@@ -1388,11 +1599,11 @@ fn parse_ss_uri(raw: &str) -> Option<ProxyNode> {
         Some((b, f)) => (b, Some(f)),
         None => (rest, None),
     };
-    let body = body_and_query
-        .split('?')
-        .next()
-        .unwrap_or(body_and_query)
-        .trim_end_matches('/');
+    let (body_raw, query_opt) = match body_and_query.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (body_and_query, None),
+    };
+    let body = body_raw.trim_end_matches('/');
 
     let (method, password, server, port) = if let Some((userinfo, hostport)) = body.rsplit_once('@') {
         let decoded = if userinfo.contains(':') {
@@ -1420,6 +1631,22 @@ fn parse_ss_uri(raw: &str) -> Option<ProxyNode> {
     node.password_or_uuid = password;
     node.method_or_flow = method;
     node.udp = true;
+    if let Some(qs) = query_opt {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("plugin") {
+                    let decoded = percent_decode_lossy(v);
+                    let mut parts = decoded.splitn(2, ';');
+                    if let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                        node.plugin = Some(normalize_ss_plugin_name(name));
+                        if let Some(opts) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                            node.plugin_opts = Some(opts.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
     Some(node)
 }
 
@@ -2400,5 +2627,89 @@ proxies:
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].tag, "Local-Socks");
         assert_eq!(list[0].protocol, ProxyProtocol::Socks5);
+    }
+
+    #[test]
+    fn parses_flowercloud_ss_obfs_plugin_utls_ws_early_data_and_clash_hosts() {
+        let yaml = r#"
+hosts:
+  "edge.flower.example": "198.51.100.10"
+dns:
+  fake-ip-filter:
+    - "+.lan"
+    - "*.msftconnecttest.com"
+    - "geosite:cn"
+proxies:
+  - name: "HK-Flower-SS"
+    type: ss
+    server: edge.flower.example
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+    udp: true
+    udp-over-tcp: true
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: www.bing.com
+  - name: "JP-Trojan-WS"
+    type: trojan
+    server: jp.flower.example
+    port: 443
+    password: pw
+    sni: cdn.example.com
+    client-fingerprint: chrome
+    network: ws
+    ws-opts:
+      path: /ws
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+      headers:
+        Host: cdn.example.com
+  - name: "SG-HY2"
+    type: hysteria2
+    server: sg.flower.example
+    port: 8443
+    password: pw
+    up: "50 Mbps"
+    down: "300 Mbps"
+  - name: "US-TUIC"
+    type: tuic
+    server: us.flower.example
+    port: 8443
+    uuid: "11111111-1111-1111-1111-111111111111"
+    password: pw
+    congestion-controller: bbr
+"#;
+        let bundle = parse_subscription_bundle(yaml).unwrap();
+        assert_eq!(bundle.nodes.len(), 4);
+        assert_eq!(bundle.hosts.len(), 1);
+        assert_eq!(bundle.hosts[0].domain, "edge.flower.example");
+        assert_eq!(bundle.hosts[0].ip, "198.51.100.10");
+        assert_eq!(bundle.fake_ip_excludes, vec!["lan", "msftconnecttest.com"]);
+
+        let ss = &bundle.nodes[0];
+        assert_eq!(ss.plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(ss.plugin_opts.as_deref(), Some("obfs=tls;obfs-host=www.bing.com"));
+        assert!(ss.udp_over_tcp);
+
+        let tr = &bundle.nodes[1];
+        assert_eq!(tr.client_fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(tr.ws_max_early_data, Some(2048));
+        assert_eq!(tr.ws_early_data_header.as_deref(), Some("Sec-WebSocket-Protocol"));
+
+        let hy = &bundle.nodes[2];
+        assert_eq!(hy.hy2_up_mbps, Some(50));
+        assert_eq!(hy.hy2_down_mbps, Some(300));
+
+        let tuic = &bundle.nodes[3];
+        assert_eq!(tuic.tuic_congestion.as_deref(), Some("bbr"));
+
+        // SIP003 ss:// URI with plugin query parameter
+        let uri = "ss://YWVzLTEyOC1nY206c2VjcmV0@1.2.3.4:443?plugin=obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Dwww.bing.com#HK-SIP003";
+        let sip = parse_subscription(uri).unwrap();
+        assert_eq!(sip.len(), 1);
+        assert_eq!(sip[0].plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(sip[0].plugin_opts.as_deref(), Some("obfs=tls;obfs-host=www.bing.com"));
     }
 }

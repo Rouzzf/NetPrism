@@ -149,6 +149,8 @@ mod macos {
         _target: Retained<NetPrismStatusTarget>,
         has_symbol: bool,
         last_symbol_state: std::cell::Cell<u8>,
+        last_speed_mode: std::cell::Cell<u8>,
+        mono_font_applied: std::cell::Cell<bool>,
     }
 
     impl MenuBarController {
@@ -192,6 +194,8 @@ mod macos {
                 _target: target,
                 has_symbol,
                 last_symbol_state: std::cell::Cell::new(255),
+                last_speed_mode: std::cell::Cell::new(255),
+                mono_font_applied: std::cell::Cell::new(false),
             })
         }
 
@@ -210,9 +214,36 @@ mod macos {
             mitm_on: bool,
             _mode: ProxyMode,
             _light: bool,
+            show_speed: bool,
         ) {
             if let Some(mtm) = MainThreadMarker::new() {
                 if let Some(btn) = self.status_item.button(mtm) {
+                    if !self.mono_font_applied.get() {
+                        if let Some(font_cls) = AnyClass::get(c"NSFont") {
+                            let font: Option<Retained<AnyObject>> = unsafe {
+                                msg_send![
+                                    font_cls,
+                                    monospacedDigitSystemFontOfSize: 11.0_f64,
+                                    weight: 0.0_f64
+                                ]
+                            };
+                            if let Some(ref f) = font {
+                                unsafe {
+                                    let _: () = msg_send![&btn, setFont: &**f];
+                                }
+                            }
+                        }
+                        self.mono_font_applied.set(true);
+                    }
+                    let want_speed = show_speed && proxy_on;
+                    let desired_mode = if want_speed { 1u8 } else { 0u8 };
+                    if self.last_speed_mode.get() != desired_mode {
+                        let target_len: f64 = if want_speed { 132.0 } else { NSVariableStatusItemLength };
+                        unsafe {
+                            let _: () = msg_send![&*self.status_item, setLength: target_len];
+                        }
+                        self.last_speed_mode.set(desired_mode);
+                    }
                     if self.has_symbol {
                         let desired_state = if mitm_on {
                             2u8
@@ -236,13 +267,13 @@ mod macos {
                             }
                             self.last_symbol_state.set(desired_state);
                         }
-                        let label = if compact_speed.is_empty() {
+                        let label = if !want_speed || compact_speed.is_empty() {
                             String::new()
                         } else {
                             format!(" {}", compact_speed)
                         };
                         btn.setTitle(&NSString::from_str(&label));
-                    } else if compact_speed.is_empty() {
+                    } else if !want_speed || compact_speed.is_empty() {
                         btn.setTitle(&NSString::from_str("◈"));
                     } else {
                         btn.setTitle(&NSString::from_str(&format!("◈ {}", compact_speed)));
@@ -660,6 +691,7 @@ mod windows {
             mitm_on: bool,
             mode: ProxyMode,
             _light: bool,
+            _show_speed: bool,
         ) {
             PROXY_ON.store(proxy_on, Ordering::Relaxed);
             MITM_ON.store(mitm_on, Ordering::Relaxed);
@@ -759,6 +791,7 @@ mod stub {
             _mitm_on: bool,
             _mode: ProxyMode,
             _light: bool,
+            _show_speed: bool,
         ) {
         }
     }

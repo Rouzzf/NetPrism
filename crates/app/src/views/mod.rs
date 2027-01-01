@@ -3,6 +3,7 @@ pub mod appearance;
 pub mod apps;
 pub mod capture;
 pub mod dns;
+pub mod exit_lab;
 pub mod logs;
 pub mod modules;
 pub mod nodes;

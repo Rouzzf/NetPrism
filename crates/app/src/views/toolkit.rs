@@ -3,7 +3,8 @@ use crate::components::{
     button_danger_ghost, button_primary, button_subtle, inset_group, mono_font, pill_badge,
     setting_row, toggle_switch,
 };
-use crate::state::{NetPrismApp, ToolkitSubTab};
+use crate::icons::{IconKind, icon};
+use crate::state::{ActiveTab, NetPrismApp, ToolkitSubTab};
 use crate::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -13,144 +14,101 @@ use gpui::{
 pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
     let sub = app.toolkit_sub_tab;
 
+    if sub == ToolkitSubTab::Hub {
+        return render_toolkit_hub(app, cx).into_any_element();
+    }
+
+    let (cur_title, cur_kali, cur_fg, cur_bg) = toolkit_meta(sub);
+    let siblings: Vec<ToolkitSubTab> = match sub {
+        ToolkitSubTab::Radar | ToolkitSubTab::MtrPing | ToolkitSubTab::DnsTls => {
+            vec![ToolkitSubTab::Radar, ToolkitSubTab::MtrPing, ToolkitSubTab::DnsTls]
+        }
+        ToolkitSubTab::ScanPath | ToolkitSubTab::LanWol | ToolkitSubTab::CidrRdap => {
+            vec![ToolkitSubTab::ScanPath, ToolkitSubTab::LanWol, ToolkitSubTab::CidrRdap]
+        }
+        ToolkitSubTab::HttpBench | ToolkitSubTab::WsSse | ToolkitSubTab::SocketFwd => {
+            vec![ToolkitSubTab::HttpBench, ToolkitSubTab::WsSse, ToolkitSubTab::SocketFwd]
+        }
+        ToolkitSubTab::LocalSrv | ToolkitSubTab::DecoderDiff => {
+            vec![ToolkitSubTab::LocalSrv, ToolkitSubTab::DecoderDiff]
+        }
+        ToolkitSubTab::Hub => Vec::new(),
+    };
+
     div()
         .flex()
         .flex_col()
         .gap_4()
-        // Surge-style segmented header bar
+        // Sleek Breadcrumb + Sibling Quick-Switch Bar (replaces cramped 11-item wall)
         .child(
             div()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
                 .flex()
                 .flex_row()
-                .items_start()
+                .flex_wrap()
+                .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_2()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(3.0))
-                        .rounded_lg()
-                        .bg(theme::bg_segmented_track())
-                        .border_1()
-                        .border_color(theme::border_hairline())
                         .flex()
                         .flex_row()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(seg_tab(
-                            "tk-radar",
-                            crate::i18n::t("端口与路由"),
-                            sub == ToolkitSubTab::Radar,
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(button_subtle(
+                            "tk-back-hub",
+                            crate::i18n::t("← 工具总览"),
                             cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::Radar;
-                                if this.listening_ports.is_empty() && !this.radar_loading {
-                                    this.refresh_network_radar();
-                                }
+                                this.toolkit_sub_tab = ToolkitSubTab::Hub;
                                 cx.notify();
                             }),
                         ))
-                        .child(seg_tab(
-                            "tk-dnstls",
-                            crate::i18n::t("DNS 与 TLS"),
-                            sub == ToolkitSubTab::DnsTls,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-scan",
-                            crate::i18n::t("探测与路径"),
-                            sub == ToolkitSubTab::ScanPath,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-sock",
-                            crate::i18n::t("Socket 与转发"),
-                            sub == ToolkitSubTab::SocketFwd,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::SocketFwd;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-dec",
-                            crate::i18n::t("编解码与 Diff"),
-                            sub == ToolkitSubTab::DecoderDiff,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::DecoderDiff;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-mtr",
-                            crate::i18n::t("MTR 与抖动"),
-                            sub == ToolkitSubTab::MtrPing,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::MtrPing;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-bench",
-                            crate::i18n::t("瀑布与压测"),
-                            sub == ToolkitSubTab::HttpBench,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::HttpBench;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-wssse",
-                            "WS / SSE",
-                            sub == ToolkitSubTab::WsSse,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::WsSse;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-localsrv",
-                            crate::i18n::t("Webhook 与文件服"),
-                            sub == ToolkitSubTab::LocalSrv,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::LocalSrv;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-cidrrdap",
-                            crate::i18n::t("CIDR 与 RDAP"),
-                            sub == ToolkitSubTab::CidrRdap,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::CidrRdap;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(seg_tab(
-                            "tk-lanwol",
-                            crate::i18n::t("局域网与唤醒"),
-                            sub == ToolkitSubTab::LanWol,
-                            cx.listener(|this, _, _, cx| {
-                                this.toolkit_sub_tab = ToolkitSubTab::LanWol;
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(cur_title),
+                        )
+                        .child(pill_badge(cur_kali, cur_fg, cur_bg)),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .child(pill_badge(crate::i18n::t("极客网络瑞士军刀 · 11 大原生工具"),
-                            theme::sys_blue(),
-                            theme::tint_blue(),
-                        )),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(siblings.into_iter().map(|s| {
+                            let (lbl, _, _, _) = toolkit_meta(s);
+                            seg_tab(
+                                SharedString::from(format!("tk-sib-{:?}", s)),
+                                lbl,
+                                sub == s,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toolkit_sub_tab = s;
+                                    if s == ToolkitSubTab::Radar
+                                        && this.listening_ports.is_empty()
+                                        && !this.radar_loading
+                                    {
+                                        this.refresh_network_radar();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                        })),
                 ),
         )
         .child(match sub {
+            ToolkitSubTab::Hub => div().into_any_element(),
             ToolkitSubTab::Radar => render_radar_pane(app, cx).into_any_element(),
             ToolkitSubTab::DnsTls => render_dns_tls_pane(app, cx).into_any_element(),
             ToolkitSubTab::ScanPath => render_scan_path_pane(app, cx).into_any_element(),
@@ -163,6 +121,487 @@ pub fn render_toolkit(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
             ToolkitSubTab::CidrRdap => crate::views::toolkit_ext::render_cidr_rdap_pane(app, cx).into_any_element(),
             ToolkitSubTab::LanWol => crate::views::toolkit_ext::render_lan_wol_pane(app, cx).into_any_element(),
         })
+        .into_any_element()
+}
+
+fn toolkit_meta(sub: ToolkitSubTab) -> (&'static str, &'static str, gpui::Rgba, gpui::Rgba) {
+    match sub {
+        ToolkitSubTab::Hub => (crate::i18n::t("极客工具总览"), "Kali Suite", theme::sys_blue(), theme::tint_blue()),
+        ToolkitSubTab::Radar => (crate::i18n::t("端口与路由"), "ss / lsof", theme::sys_blue(), theme::tint_blue()),
+        ToolkitSubTab::MtrPing => (crate::i18n::t("MTR 与抖动"), "mtr / ping", theme::sys_blue(), theme::tint_blue()),
+        ToolkitSubTab::DnsTls => (crate::i18n::t("DNS 与 TLS"), "dig / openssl", theme::sys_blue(), theme::tint_blue()),
+        ToolkitSubTab::ScanPath => (crate::i18n::t("探测与路径"), "nmap / traceroute", theme::sys_amber(), theme::tint_amber()),
+        ToolkitSubTab::LanWol => (crate::i18n::t("局域网与唤醒"), "arp-scan / wol", theme::sys_amber(), theme::tint_amber()),
+        ToolkitSubTab::CidrRdap => (crate::i18n::t("CIDR 与 RDAP"), "ipcalc / whois", theme::sys_amber(), theme::tint_amber()),
+        ToolkitSubTab::HttpBench => (crate::i18n::t("瀑布与压测"), "httpstat / wrk", theme::sys_indigo(), theme::tint_indigo()),
+        ToolkitSubTab::WsSse => ("WS / SSE", "websocat", theme::sys_indigo(), theme::tint_indigo()),
+        ToolkitSubTab::SocketFwd => (crate::i18n::t("Socket 与转发"), "nc / socat", theme::sys_indigo(), theme::tint_indigo()),
+        ToolkitSubTab::LocalSrv => (crate::i18n::t("Webhook 与文件服"), "http.server", theme::sys_green(), theme::tint_green()),
+        ToolkitSubTab::DecoderDiff => (crate::i18n::t("编解码与 Diff"), "CyberChef", theme::sys_green(), theme::tint_green()),
+    }
+}
+
+fn render_toolkit_hub(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl IntoElement {
+    let ports_cnt = app.listening_ports.len();
+    let ifaces_cnt = app.net_interfaces.len();
+    let conflict_cnt = app.conflict_checks.iter().filter(|c| !c.ok).count();
+    let lan_cnt = app.lan_devices.len();
+    let scan_open = app.scan_results.iter().filter(|r| r.open).count();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Hero Launchpad Banner with 1-click Geek Scenario Shortcuts
+        .child(
+            div()
+                .p_4()
+                .rounded_2xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(IconKind::Toolkit, 18.0, theme::sys_blue()))
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .child(crate::i18n::t("极客网络瑞士军刀 · 工作台")),
+                                        )
+                                        .child(pill_badge("11 Native Tools", theme::sys_blue(), theme::tint_blue())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_tertiary())
+                                        .child(crate::i18n::t("对标 Kali Linux 常用网络诊断、扫描、压测与协议调试利器，零命令行原生交互")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(button_primary(
+                                    "hub-qa-radar",
+                                    crate::i18n::t("体检本机冲突"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toolkit_sub_tab = ToolkitSubTab::Radar;
+                                        this.refresh_network_radar();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "hub-qa-exitlab",
+                                    crate::i18n::t("全链路出口测速"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ActiveTab::ExitLab;
+                                        this.run_full_exit_check();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "hub-qa-scan",
+                                    crate::i18n::t("快扫本机常用端口"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toolkit_sub_tab = ToolkitSubTab::ScanPath;
+                                        this.scan_host_input.update(cx, |tf, cx| tf.set_value("127.0.0.1", cx));
+                                        this.scan_ports_input.update(cx, |tf, cx| tf.set_value("22,80,443,3306,5432,6379,7890,8080,9090,18888", cx));
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "hub-qa-tls",
+                                    crate::i18n::t("查 Cloudflare TLS"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toolkit_sub_tab = ToolkitSubTab::DnsTls;
+                                        this.tls_host_input.update(cx, |tf, cx| tf.set_value("1.1.1.1:443", cx));
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+        )
+        // Category 1: 网络诊断与质量
+        .child(hub_category_section(
+            crate::i18n::t("网络诊断与质量"),
+            crate::i18n::t("实时掌握本机网络栈、链路丢包抖动与加密 DNS/TLS 健康度"),
+            vec![
+                hub_card(
+                    "hub-c-radar",
+                    IconKind::Activity,
+                    crate::i18n::t("端口与路由雷达"),
+                    "ss / lsof",
+                    crate::i18n::t("TUN 冲突体检、监听端口进程归属、一键终止冲突与路由表"),
+                    if ports_cnt > 0 {
+                        crate::i18n::t2("{0} 端口 · {1} 网卡", &(ports_cnt), &(ifaces_cnt))
+                    } else if conflict_cnt > 0 {
+                        crate::i18n::t1("{0} 警告", &(conflict_cnt))
+                    } else {
+                        crate::i18n::t("点击扫描").into()
+                    },
+                    theme::sys_blue(),
+                    theme::tint_blue(),
+                    ToolkitSubTab::Radar,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-mtr",
+                    IconKind::Zap,
+                    crate::i18n::t("MTR 质量与抖动"),
+                    "mtr / ping",
+                    crate::i18n::t("多轮 TCP 探测 Loss / Avg / Jitter，逐跳定位丢包与高延迟瓶颈"),
+                    app.mtr_report
+                        .as_ref()
+                        .and_then(|r| r.avg_ms)
+                        .map(|v| format!("{:.0} ms", v))
+                        .unwrap_or_else(|| crate::i18n::t("就绪").into()),
+                    theme::sys_blue(),
+                    theme::tint_blue(),
+                    ToolkitSubTab::MtrPing,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-dnstls",
+                    IconKind::Dns,
+                    crate::i18n::t("DNS 与 TLS 透视"),
+                    "dig / openssl",
+                    crate::i18n::t("多上游 DNS 解析对比防污染，检查 TLS 证书链、有效期与 ALPN"),
+                    if app.tls_result.is_some() {
+                        crate::i18n::t("已检测").into()
+                    } else {
+                        crate::i18n::t("就绪").into()
+                    },
+                    theme::sys_blue(),
+                    theme::tint_blue(),
+                    ToolkitSubTab::DnsTls,
+                    cx,
+                ),
+            ],
+        ))
+        // Category 2: 安全扫描与发现
+        .child(hub_category_section(
+            crate::i18n::t("安全扫描与发现"),
+            crate::i18n::t("资产探测、局域网设备扫描、远程唤醒与 IP / ASN 归属查询"),
+            vec![
+                hub_card(
+                    "hub-c-scan",
+                    IconKind::Shield,
+                    crate::i18n::t("端口扫描与路径"),
+                    "nmap / traceroute",
+                    crate::i18n::t("高速并发 TCP 端口扫描、服务识别与逐跳 Traceroute 追踪"),
+                    if scan_open > 0 {
+                        crate::i18n::t1("{0} 开放", &(scan_open))
+                    } else {
+                        crate::i18n::t("就绪").into()
+                    },
+                    theme::sys_amber(),
+                    theme::tint_amber(),
+                    ToolkitSubTab::ScanPath,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-lan",
+                    IconKind::Apps,
+                    crate::i18n::t("局域网设备与唤醒"),
+                    "arp-scan / wol",
+                    crate::i18n::t("ARP 发现局域网活跃设备、MAC 厂商识别与一键 Wake-on-LAN 唤醒"),
+                    if lan_cnt > 0 {
+                        crate::i18n::t1("{0} 台设备", &(lan_cnt))
+                    } else {
+                        crate::i18n::t("待扫描").into()
+                    },
+                    theme::sys_amber(),
+                    theme::tint_amber(),
+                    ToolkitSubTab::LanWol,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-cidr",
+                    IconKind::Rules,
+                    crate::i18n::t("CIDR 与 RDAP"),
+                    "ipcalc / whois",
+                    crate::i18n::t("IPv4/IPv6 子网计算、归属判定及域名/IP 实时 RDAP 情报查询"),
+                    crate::i18n::t("离线+在线").into(),
+                    theme::sys_amber(),
+                    theme::tint_amber(),
+                    ToolkitSubTab::CidrRdap,
+                    cx,
+                ),
+            ],
+        ))
+        // Category 3: 协议调试与压测
+        .child(hub_category_section(
+            crate::i18n::t("协议调试与压测"),
+            crate::i18n::t("从 HTTP 耗时瀑布到并发压测、WebSocket/SSE 与裸 TCP/UDP 发包"),
+            vec![
+                hub_card(
+                    "hub-c-bench",
+                    IconKind::Capture,
+                    crate::i18n::t("HTTP 瀑布与压测"),
+                    "httpstat / wrk",
+                    crate::i18n::t("拆解 DNS/TCP/TLS/TTFB 耗时、安全头评分及并发 QPS/P99 压测"),
+                    app.bench_report
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|b| format!("{:.0} QPS", b.qps))
+                        .unwrap_or_else(|| crate::i18n::t("就绪").into()),
+                    theme::sys_indigo(),
+                    theme::tint_indigo(),
+                    ToolkitSubTab::HttpBench,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-ws",
+                    IconKind::Modules,
+                    crate::i18n::t("WS / SSE 调试台"),
+                    "websocat",
+                    crate::i18n::t("双向收发 WebSocket 文本/JSON/Ping 帧，或订阅 AI SSE 流式响应"),
+                    if app.ws_handle.is_some() || app.sse_handle.is_some() {
+                        crate::i18n::t("已连接").into()
+                    } else {
+                        crate::i18n::t("待连接").into()
+                    },
+                    theme::sys_indigo(),
+                    theme::tint_indigo(),
+                    ToolkitSubTab::WsSse,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-sock",
+                    IconKind::Toolkit,
+                    crate::i18n::t("Socket 与端口转发"),
+                    "nc / socat",
+                    crate::i18n::t("自定义 TCP/UDP 文本/Hex 发包及本地端口转发（支持走代理隧道）"),
+                    if !app.active_forwards.is_empty() {
+                        crate::i18n::t1("{0} 转发中", &(app.active_forwards.len()))
+                    } else {
+                        crate::i18n::t("就绪").into()
+                    },
+                    theme::sys_indigo(),
+                    theme::tint_indigo(),
+                    ToolkitSubTab::SocketFwd,
+                    cx,
+                ),
+            ],
+        ))
+        // Category 4: 开发服务与工具
+        .child(hub_category_section(
+            crate::i18n::t("开发服务与工具"),
+            crate::i18n::t("本地 Mock Webhook、静态文件共享与高频极客编解码/Diff 对比"),
+            vec![
+                hub_card(
+                    "hub-c-srv",
+                    IconKind::Overview,
+                    crate::i18n::t("Webhook 与文件服"),
+                    "http.server",
+                    crate::i18n::t("一键启动本地 Mock Webhook 抓回调请求或局域网静态文件服务器"),
+                    if app.local_srv_handle.is_some() {
+                        crate::i18n::t("运行中").into()
+                    } else {
+                        crate::i18n::t("已停止").into()
+                    },
+                    theme::sys_green(),
+                    theme::tint_green(),
+                    ToolkitSubTab::LocalSrv,
+                    cx,
+                ),
+                hub_card(
+                    "hub-c-dec",
+                    IconKind::Copy,
+                    crate::i18n::t("编解码与文本 Diff"),
+                    "CyberChef",
+                    crate::i18n::t("Base64/URL/Hex/JWT/Hash 互转与抓包响应逐行精准 Diff 对比"),
+                    crate::i18n::t("本地秒开").into(),
+                    theme::sys_green(),
+                    theme::tint_green(),
+                    ToolkitSubTab::DecoderDiff,
+                    cx,
+                ),
+            ],
+        ))
+}
+
+fn hub_category_section(
+    title: &'static str,
+    desc: &'static str,
+    mut cards: Vec<gpui::AnyElement>,
+) -> impl IntoElement {
+    while cards.len() < 3 {
+        cards.push(div().flex_1().min_w_0().into_any_element());
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .px_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_secondary())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::text_tertiary())
+                        .child(desc),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap_3()
+                .children(cards),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hub_card(
+    id: &'static str,
+    ico: IconKind,
+    title: &'static str,
+    kali_tag: &'static str,
+    desc: &'static str,
+    status: String,
+    accent: gpui::Rgba,
+    tint: gpui::Rgba,
+    target: ToolkitSubTab,
+    cx: &mut Context<NetPrismApp>,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p_3p5()
+        .rounded_2xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .hover(|s| s.bg(theme::bg_row_hover()).border_color(accent))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap_2p5()
+        .overflow_hidden()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toolkit_sub_tab = target;
+            if target == ToolkitSubTab::Radar
+                && this.listening_ports.is_empty()
+                && !this.radar_loading
+            {
+                this.refresh_network_radar();
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .flex_shrink_0()
+                                .rounded_lg()
+                                .bg(tint)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(ico, 15.0, accent)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        ),
+                )
+                .child(pill_badge(kali_tag, accent, tint)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(desc),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(mono_font())
+                        .text_color(theme::text_tertiary())
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(accent)
+                        .child(crate::i18n::t("打开 →")),
+                ),
+        )
+        .into_any_element()
 }
 
 // =========================================================================
@@ -173,11 +612,40 @@ fn render_radar_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
     let checks = app.conflict_checks.clone();
     let ports = app.listening_ports.clone();
     let ifaces = app.net_interfaces.clone();
+    let warn_cnt = checks.iter().filter(|c| !c.ok).count();
 
     div()
         .flex()
         .flex_col()
         .gap_4()
+        // 4-KPI Health Summary Strip
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap_3()
+                .child(radar_kpi(crate::i18n::t("活跃网卡"), ifaces.len().to_string(), theme::sys_blue()))
+                .child(radar_kpi(crate::i18n::t("监听端口"), ports.len().to_string(), theme::sys_teal()))
+                .child(radar_kpi(
+                    crate::i18n::t("潜在冲突"),
+                    warn_cnt.to_string(),
+                    if warn_cnt > 0 { theme::sys_amber() } else { theme::sys_green() },
+                ))
+                .child(radar_kpi(
+                    "CA / Helper",
+                    format!(
+                        "{} / {}",
+                        if app.ca_trusted { "✓" } else { "!" },
+                        if app.daemon_installed { "✓" } else { "!" }
+                    ),
+                    if app.ca_trusted && app.daemon_installed {
+                        theme::sys_green()
+                    } else {
+                        theme::sys_amber()
+                    },
+                )),
+        )
         // Conflict & Health Shield
         .child(inset_group(
             crate::i18n::t("TUN / VPN 冲突自检护盾"),
@@ -1082,13 +1550,13 @@ fn render_decoder_diff_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
 }
 
 fn seg_tab(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: &'static str,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .id(id)
+        .id(id.into())
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -1168,18 +1636,57 @@ fn kv_info(k: &str, v: &str) -> impl IntoElement {
         .flex_row()
         .gap_2()
         .text_xs()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             div()
                 .w(px(90.0))
                 .flex_shrink_0()
+                .whitespace_nowrap()
+                .truncate()
                 .text_color(theme::text_tertiary())
                 .child(k.to_string()),
         )
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .truncate()
                 .font_family(mono_font())
                 .text_color(theme::text_primary())
                 .child(v.to_string()),
+        )
+}
+
+fn radar_kpi(label: &'static str, value: String, color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .p_3()
+        .rounded_xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .truncate()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(theme::text_tertiary())
+                .child(label),
+        )
+        .child(
+            div()
+                .truncate()
+                .whitespace_nowrap()
+                .font_family(mono_font())
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(value),
         )
 }

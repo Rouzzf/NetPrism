@@ -118,16 +118,54 @@ pub fn render_mtr_ping_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) ->
                                         .child(crate::i18n::t1("采样序列 ({0} 轮)", &(rep.samples.len()))),
                                 )
                                 .children(rep.samples.into_iter().map(|s| {
+                                    let bar_ratio = s
+                                        .rtt_ms
+                                        .map(|m| (m as f32 / 300.0).clamp(0.04, 1.0))
+                                        .unwrap_or(0.0);
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .justify_between()
+                                        .gap_2()
                                         .font_family(mono_font())
                                         .text_xs()
-                                        .child(div().text_color(theme::text_secondary()).child(format!("#{}  {}", s.seq, s.detail)))
+                                        .overflow_hidden()
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("#{}  {}", s.seq, s.detail)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.0))
+                                                .h(px(5.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(theme::bg_input())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .w(gpui::relative(bar_ratio))
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .bg(match s.rtt_ms {
+                                                            Some(m) if m < 80 => theme::sys_green(),
+                                                            Some(m) if m < 180 => theme::sys_amber(),
+                                                            Some(_) => theme::sys_red(),
+                                                            None => theme::sys_red(),
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(64.0))
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .text_right()
                                                 .text_color(if s.rtt_ms.is_some() { theme::sys_green() } else { theme::sys_red() })
                                                 .child(s.rtt_ms.map(|m| format!("{} ms", m)).unwrap_or_else(|| "TIMEOUT".into())),
                                         )
@@ -263,11 +301,38 @@ pub fn render_http_bench_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) 
                                             .text_color(theme::text_primary())
                                             .child(format!("{} HTTP {} · {} · {} ms", r.http_version, r.status, format_bytes(r.body_bytes as u64), r.total_ms)),
                                     )
-                                    .child(pill_badge(
-                                        crate::i18n::t1("安全评分 {0} / 100", &(r.security_score)),
-                                        if r.security_score >= 70 { theme::sys_green() } else { theme::sys_amber() },
-                                        if r.security_score >= 70 { theme::tint_green() } else { theme::tint_amber() },
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .child({
+                                                let grade = if r.security_score >= 85 {
+                                                    "A"
+                                                } else if r.security_score >= 70 {
+                                                    "B"
+                                                } else if r.security_score >= 50 {
+                                                    "C"
+                                                } else {
+                                                    "D"
+                                                };
+                                                let (gfg, gbg) = if r.security_score >= 70 {
+                                                    (theme::sys_green(), theme::tint_green())
+                                                } else if r.security_score >= 50 {
+                                                    (theme::sys_amber(), theme::tint_amber())
+                                                } else {
+                                                    (theme::sys_red(), theme::tint_red())
+                                                };
+                                                pill_badge(format!("Grade {}", grade), gfg, gbg)
+                                            })
+                                            .child(pill_badge(
+                                                crate::i18n::t1("安全评分 {0} / 100", &(r.security_score)),
+                                                if r.security_score >= 70 { theme::sys_green() } else { theme::sys_amber() },
+                                                if r.security_score >= 70 { theme::tint_green() } else { theme::tint_amber() },
+                                            )),
+                                    ),
                             )
                             .child(wf_bar("DNS", r.dns_ms, denom, theme::sys_blue()))
                             .child(wf_bar("TCP", r.tcp_ms, denom, theme::sys_indigo()))

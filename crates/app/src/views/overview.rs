@@ -671,14 +671,30 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                 ),
                                         ),
                                 )
-                                .child(button_subtle(
-                                    "ov-btn-check-ip",
-                                    if app.checking_exit_ip { crate::i18n::t("检测中...") } else { crate::i18n::t("检测") },
-                                    cx.listener(|this, _, _, cx| {
-                                        this.run_exit_ip_check();
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .child(button_subtle(
+                                            "ov-btn-check-ip",
+                                            if app.checking_exit_ip { crate::i18n::t("检测中...") } else { crate::i18n::t("检测") },
+                                            cx.listener(|this, _, _, cx| {
+                                                this.run_exit_ip_check();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(button_subtle(
+                                            "ov-btn-open-exit-lab",
+                                            crate::i18n::t("完整测速 →"),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.active_tab = ActiveTab::ExitLab;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
                         )),
                 )
                 .child({
@@ -786,19 +802,26 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
 
 fn speed_stat(label: &'static str, value: String, color: gpui::Rgba) -> impl IntoElement {
     div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_0p5()
         .child(
             div()
+                .truncate()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(theme::text_tertiary())
                 .child(label),
         )
         .child(
             div()
+                .truncate()
+                .whitespace_nowrap()
                 .font_family(mono_font())
-                .text_xl()
+                .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
                 .child(value),

@@ -10,7 +10,8 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use netprism_core::{
-    ProxyNode, ProxyProtocol, infer_node_region, is_info_dummy_node,
+    AppConfig, ProxyNode, ProxyProtocol, infer_node_region, is_info_dummy_node,
+    node_incompatibility_reason,
 };
 use std::collections::HashMap;
 
@@ -236,12 +237,12 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                 );
 
             if !is_collapsed {
-                sec = sec.child(render_3col_node_grid(&rnodes, &selected_proxy_tag, cx));
+                sec = sec.child(render_3col_node_grid(&rnodes, &selected_proxy_tag, &app.config, cx));
             }
             grid_sections.push(sec.into_any_element());
         }
     } else if !nodes.is_empty() {
-        grid_sections.push(render_3col_node_grid(&nodes, &selected_proxy_tag, cx).into_any_element());
+        grid_sections.push(render_3col_node_grid(&nodes, &selected_proxy_tag, &app.config, cx).into_any_element());
     }
 
     div()
@@ -1022,6 +1023,7 @@ fn sub_filter_chip(
 fn render_3col_node_grid(
     nodes: &[ProxyNode],
     selected_proxy_tag: &str,
+    config: &AppConfig,
     cx: &mut Context<NetPrismApp>,
 ) -> impl IntoElement {
     let mut rows = Vec::new();
@@ -1034,6 +1036,9 @@ fn render_3col_node_grid(
             .gap_3();
         for n in chunk {
             let is_sel = n.tag == selected_proxy_tag;
+            let incompat = node_incompatibility_reason(config, n);
+            let has_plugin = n.plugin.is_some();
+            let has_utls = n.client_fingerprint.is_some();
             let tag_click = n.tag.clone();
             let nid_edit = n.id.clone();
             let nid_del = n.id.clone();
@@ -1160,7 +1165,20 @@ fn render_3col_node_grid(
                                         theme::text_tertiary(),
                                         theme::bg_input(),
                                     ))
-                                    .children(line_badge.map(|(txt, fg, bg)| {
+                                    .children(incompat.map(|reason| {
+                                        pill_badge(
+                                            crate::i18n::t1("不支持: {0}", &(reason)),
+                                            theme::sys_amber(),
+                                            theme::tint_amber(),
+                                        )
+                                    }))
+                                    .children((incompat.is_none() && has_plugin).then(|| {
+                                        pill_badge("OBFS", theme::sys_teal(), theme::tint_teal())
+                                    }))
+                                    .children((incompat.is_none() && has_utls).then(|| {
+                                        pill_badge("uTLS", theme::sys_indigo(), theme::tint_indigo())
+                                    }))
+                                    .children(incompat.is_none().then_some(line_badge).flatten().map(|(txt, fg, bg)| {
                                         pill_badge(txt, fg, bg)
                                     })),
                             )

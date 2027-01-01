@@ -9,7 +9,6 @@ mod state;
 mod theme;
 mod views;
 
-use clash_api::format_rate;
 use components::{
     button_danger_ghost, button_primary, button_subtle, mono_font, outbound_selector_pill,
 };
@@ -145,6 +144,7 @@ impl Render for NetPrismApp {
         let profile_name = self.profile_store.active_name().to_string();
         let page_title = match active {
             ActiveTab::Overview => i18n::t("概览"),
+            ActiveTab::ExitLab => i18n::t("出口与测速"),
             ActiveTab::Activity => i18n::t("活动连接"),
             ActiveTab::Nodes => i18n::t("策略与节点"),
             ActiveTab::Apps => i18n::t("应用与游戏"),
@@ -171,6 +171,7 @@ impl Render for NetPrismApp {
         {
             let tab = match it.key.as_str() {
                 "overview" => ActiveTab::Overview,
+                "exit_lab" => ActiveTab::ExitLab,
                 "activity" => ActiveTab::Activity,
                 "nodes" => ActiveTab::Nodes,
                 "apps" => ActiveTab::Apps,
@@ -564,6 +565,9 @@ impl Render for NetPrismApp {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -577,6 +581,7 @@ impl Render for NetPrismApp {
                                                 div()
                                                     .w(px(6.0))
                                                     .h(px(6.0))
+                                                    .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(if proxy_on {
                                                         theme::sys_green()
@@ -586,6 +591,8 @@ impl Render for NetPrismApp {
                                             )
                                             .child(
                                                 div()
+                                                    .truncate()
+                                                    .whitespace_nowrap()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_primary())
@@ -594,24 +601,26 @@ impl Render for NetPrismApp {
                                     )
                                     .child(
                                         div()
+                                            .truncate()
+                                            .whitespace_nowrap()
                                             .font_family(mono_font())
                                             .text_xs()
                                             .text_color(theme::text_tertiary())
                                             .child(format!(
-                                                "↓ {}  ↑ {}",
-                                                format_rate(self.down_speed_bps),
-                                                format_rate(self.up_speed_bps)
+                                                "↓{} ↑{}",
+                                                crate::clash_api::format_compact_rate(self.down_speed_bps),
+                                                crate::clash_api::format_compact_rate(self.up_speed_bps)
                                             )),
                                     ),
                             )
-                            .child(components::toggle_switch(
+                            .child(div().flex_shrink_0().child(components::toggle_switch(
                                 "sidebar-master-switch",
                                 proxy_on,
                                 cx.listener(|this, _, _, cx| {
                                     this.toggle_proxy();
                                     cx.notify();
                                 }),
-                            ))
+                            )))
                             .into_any_element()
                     }),
             )
@@ -849,6 +858,9 @@ impl Render for NetPrismApp {
                                 ActiveTab::Overview => {
                                     views::overview::render_overview(self, cx).into_any_element()
                                 }
+                                ActiveTab::ExitLab => {
+                                    views::exit_lab::render_exit_lab(self, cx).into_any_element()
+                                }
                                 ActiveTab::Activity => {
                                     views::activity::render_activity(self, cx).into_any_element()
                                 }
@@ -902,10 +914,12 @@ impl Render for NetPrismApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_3()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .child(format!(
-                                        "↑ {}  ↓ {}",
-                                        format_rate(self.up_speed_bps),
-                                        format_rate(self.down_speed_bps)
+                                        "↑{}  ↓{}",
+                                        crate::clash_api::format_compact_rate(self.up_speed_bps),
+                                        crate::clash_api::format_compact_rate(self.down_speed_bps)
                                     ))
                                     .child(crate::i18n::t1("连接 {0}", &(active_conns)))
                                     .child(format!("MITM :{}", self.config.mitm.listen_port))
@@ -913,8 +927,11 @@ impl Render for NetPrismApp {
                             )
                             .child(
                                 div()
-                                    .max_w(px(520.0))
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
+                                    .whitespace_nowrap()
+                                    .text_right()
                                     .text_color(theme::text_secondary())
                                     .child(i18n::tr(&self.status_banner)),
                             ),

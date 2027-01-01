@@ -35,6 +35,7 @@ pub fn render_capture(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -379,14 +380,15 @@ fn render_packets_wireshark_pane(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_secondary())
-                        .child(div().w(px(46.0)).flex_shrink_0().child("No."))
-                        .child(div().w(px(80.0)).flex_shrink_0().child(crate::i18n::t("时间")))
-                        .child(div().w(px(124.0)).flex_shrink_0().child(crate::i18n::t("应用 (App)")))
-                        .child(div().w(px(138.0)).flex_shrink_0().child(crate::i18n::t("源地址 (Src)")))
-                        .child(div().w(px(210.0)).flex_shrink_0().child(crate::i18n::t("目标域名 / IP (Dst)")))
-                        .child(div().w(px(58.0)).flex_shrink_0().child(crate::i18n::t("协议")))
-                        .child(div().w(px(62.0)).flex_shrink_0().child(crate::i18n::t("长度")))
-                        .child(div().flex_1().child(crate::i18n::t("出站链路 / 摘要 (Info)"))),
+                        .overflow_hidden()
+                        .child(div().w(px(46.0)).flex_shrink_0().whitespace_nowrap().child("No."))
+                        .child(div().w(px(98.0)).flex_shrink_0().whitespace_nowrap().child(crate::i18n::t("时间")))
+                        .child(div().w(px(120.0)).flex_shrink_0().whitespace_nowrap().truncate().child(crate::i18n::t("应用 (App)")))
+                        .child(div().w(px(132.0)).flex_shrink_0().whitespace_nowrap().truncate().child(crate::i18n::t("源地址 (Src)")))
+                        .child(div().w(px(195.0)).flex_shrink_0().whitespace_nowrap().truncate().child(crate::i18n::t("目标域名 / IP (Dst)")))
+                        .child(div().w(px(62.0)).flex_shrink_0().whitespace_nowrap().child(crate::i18n::t("协议")))
+                        .child(div().w(px(66.0)).flex_shrink_0().whitespace_nowrap().child(crate::i18n::t("长度")))
+                        .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(crate::i18n::t("出站链路 / 摘要 (Info)"))),
                 )
                 .child(if filtered_arc.is_empty() {
                     div()
@@ -466,6 +468,7 @@ fn render_packets_wireshark_pane(
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .on_click(move |_, _, cx| {
                                         ent_click.update(cx, |this, cx| {
@@ -491,22 +494,27 @@ fn render_packets_wireshark_pane(
                                         div()
                                             .w(px(46.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .font_family(mono_font())
                                             .text_color(theme::text_tertiary())
                                             .child(pkt.id.to_string()),
                                     )
                                     .child(
                                         div()
-                                            .w(px(80.0))
+                                            .w(px(98.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .font_family(mono_font())
                                             .text_color(theme::text_secondary())
                                             .child(ts_str),
                                     )
                                     .child(
                                         div()
-                                            .w(px(124.0))
+                                            .w(px(120.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::text_primary())
@@ -514,8 +522,9 @@ fn render_packets_wireshark_pane(
                                     )
                                     .child(
                                         div()
-                                            .w(px(138.0))
+                                            .w(px(132.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .truncate()
                                             .font_family(mono_font())
                                             .text_color(theme::text_secondary())
@@ -523,8 +532,9 @@ fn render_packets_wireshark_pane(
                                     )
                                     .child(
                                         div()
-                                            .w(px(210.0))
+                                            .w(px(195.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .truncate()
                                             .font_family(mono_font())
                                             .font_weight(FontWeight::MEDIUM)
@@ -533,8 +543,9 @@ fn render_packets_wireshark_pane(
                                     )
                                     .child(
                                         div()
-                                            .w(px(58.0))
+                                            .w(px(62.0))
                                             .flex_shrink_0()
+                                            .overflow_hidden()
                                             .child(pill_badge(
                                                 pkt.app_proto.clone(),
                                                 proto_fg,
@@ -543,8 +554,9 @@ fn render_packets_wireshark_pane(
                                     )
                                     .child(
                                         div()
-                                            .w(px(62.0))
+                                            .w(px(66.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(mono_font())
                                             .text_color(theme::text_secondary())
                                             .child(format!("{} B", pkt.length)),
@@ -552,6 +564,8 @@ fn render_packets_wireshark_pane(
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
                                             .truncate()
                                             .font_family(mono_font())
                                             .text_color(if pkt.is_error {
@@ -580,7 +594,8 @@ fn render_packets_wireshark_pane(
                 // Bottom-Left: Protocol Dissection Tree
                 .child(
                     div()
-                        .w(relative(0.52))
+                        .flex_1()
+                        .min_w_0()
                         .h_full()
                         .rounded_xl()
                         .bg(theme::bg_group())
@@ -694,7 +709,8 @@ fn render_packets_wireshark_pane(
                 // Bottom-Right: Wireshark 16-Byte Hex + ASCII Dump
                 .child(
                     div()
-                        .w(relative(0.48))
+                        .flex_1()
+                        .min_w_0()
                         .h_full()
                         .rounded_xl()
                         .bg(theme::bg_group())
@@ -1286,14 +1302,16 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
-                                .child(sort_hdr("#", px(34.0), CaptureSortColumn::Id, sort_col, sort_asc, cx))
-                                .child(sort_hdr(crate::i18n::t("方法"), px(54.0), CaptureSortColumn::Method, sort_col, sort_asc, cx))
-                                .child(sort_hdr(crate::i18n::t("状态"), px(46.0), CaptureSortColumn::Status, sort_col, sort_asc, cx))
+                                .child(sort_hdr("#", px(36.0), CaptureSortColumn::Id, sort_col, sort_asc, cx))
+                                .child(sort_hdr(crate::i18n::t("方法"), px(56.0), CaptureSortColumn::Method, sort_col, sort_asc, cx))
+                                .child(sort_hdr(crate::i18n::t("状态"), px(52.0), CaptureSortColumn::Status, sort_col, sort_asc, cx))
                                 .child(
                                     div()
                                         .id("sort-host")
                                         .flex_1()
                                         .min_w(px(100.0))
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_capture_sort(CaptureSortColumn::Host);
@@ -1304,9 +1322,9 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             sort_arrow(CaptureSortColumn::Host, sort_col, sort_asc)
                                         )),
                                 )
-                                .child(sort_hdr(crate::i18n::t("进程"), px(68.0), CaptureSortColumn::Process, sort_col, sort_asc, cx))
-                                .child(sort_hdr(crate::i18n::t("体积"), px(52.0), CaptureSortColumn::Size, sort_col, sort_asc, cx))
-                                .child(sort_hdr(crate::i18n::t("耗时"), px(50.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
+                                .child(sort_hdr(crate::i18n::t("进程"), px(72.0), CaptureSortColumn::Process, sort_col, sort_asc, cx))
+                                .child(sort_hdr(crate::i18n::t("体积"), px(60.0), CaptureSortColumn::Size, sort_col, sort_asc, cx))
+                                .child(sort_hdr(crate::i18n::t("耗时"), px(58.0), CaptureSortColumn::Duration, sort_col, sort_asc, cx)),
                         )
                         // Virtualized scrollable rows (all retained entries)
                         .child(if entries_arc.is_empty() {
@@ -1438,21 +1456,24 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(34.0))
+                                                    .w(px(36.0))
                                                     .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .text_color(theme::text_tertiary())
                                                     .child(format!("{}", item.id)),
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(54.0))
+                                                    .w(px(56.0))
                                                     .flex_shrink_0()
+                                                    .overflow_hidden()
                                                     .child(pill_badge(proto_label, p_fg, p_bg)),
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(46.0))
+                                                    .w(px(52.0))
                                                     .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(st_color)
                                                     .child(status_display),
@@ -1461,6 +1482,7 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                                 div()
                                                     .flex_1()
                                                     .min_w(px(100.0))
+                                                    .whitespace_nowrap()
                                                     .overflow_hidden()
                                                     .truncate()
                                                     .text_color(theme::text_primary())
@@ -1468,8 +1490,9 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(68.0))
+                                                    .w(px(72.0))
                                                     .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .overflow_hidden()
                                                     .truncate()
                                                     .text_color(theme::text_tertiary())
@@ -1477,20 +1500,22 @@ fn render_flows_pane(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl I
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(52.0))
+                                                    .w(px(60.0))
                                                     .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .text_color(theme::text_secondary())
                                                     .child(size_txt),
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(50.0))
+                                                    .w(px(58.0))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_0p5()
                                                     .child(
                                                         div()
+                                                            .whitespace_nowrap()
                                                             .text_color(theme::text_tertiary())
                                                             .child(format!("{}ms", item.duration_ms)),
                                                     )
@@ -3353,10 +3378,14 @@ fn kv_line(k: &str, v: String) -> impl IntoElement {
         .flex_row()
         .gap_2()
         .text_xs()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             div()
                 .w(px(120.0))
                 .flex_shrink_0()
+                .whitespace_nowrap()
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_secondary())
                 .child(k.to_string()),
@@ -3364,6 +3393,9 @@ fn kv_line(k: &str, v: String) -> impl IntoElement {
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
                 .font_family(mono_font())
                 .text_color(theme::text_primary())
                 .child(v),
@@ -3401,6 +3433,7 @@ fn sort_hdr(
             this.toggle_capture_sort(col);
             cx.notify();
         }))
+        .whitespace_nowrap()
         .child(format!("{}{}", label, sort_arrow(col, active, asc)))
 }
 

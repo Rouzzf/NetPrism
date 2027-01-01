@@ -189,10 +189,12 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                             .gap_2()
                             .font_family(mono_font())
                             .text_xs()
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .w(px(86.0))
+                                    .w(px(98.0))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_color(theme::text_tertiary())
                                     .child(ts),
                             )
@@ -201,6 +203,8 @@ pub fn render_logs(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .text_color(theme::text_primary())
                                     .child(e.message),
                             )

@@ -707,6 +707,8 @@ fn render_rank_card(
 fn metric(label: &str, value: String, color: gpui::Rgba) -> impl IntoElement {
     div()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .p_3()
         .rounded_xl()
         .bg(theme::bg_group())
@@ -717,12 +719,16 @@ fn metric(label: &str, value: String, color: gpui::Rgba) -> impl IntoElement {
         .gap_1()
         .child(
             div()
+                .truncate()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(theme::text_secondary())
                 .child(label.to_string()),
         )
         .child(
             div()
+                .truncate()
+                .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)

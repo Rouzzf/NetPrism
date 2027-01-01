@@ -217,20 +217,23 @@ fn is_valid_dns_domain(raw: &str) -> bool {
     })
 }
 
-/// Validates whether a single `ProxyNode` can be compiled cleanly into `sing-box`.
-pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
+/// Explains why a `ProxyNode` cannot be compiled into `sing-box` (or `None` if valid).
+pub fn node_incompatibility_reason(config: &AppConfig, node: &ProxyNode) -> Option<&'static str> {
     if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
-        return true;
+        return None;
     }
-    if !config.is_node_source_enabled(node) || is_info_dummy_node(&node.tag) {
-        return false;
+    if !config.is_node_source_enabled(node) {
+        return Some("订阅已停用");
+    }
+    if is_info_dummy_node(&node.tag) {
+        return Some("信息占位节点");
     }
     if node.server.trim().is_empty() || node.port == 0 {
-        return false;
+        return Some("服务器或端口无效");
     }
     if let Some(pbk) = node.reality_public_key.as_deref().filter(|s| !s.trim().is_empty()) {
         if normalize_curve25519_key(pbk, true).is_none() {
-            return false;
+            return Some("Reality public_key 无效");
         }
     }
     match node.protocol {
@@ -241,8 +244,11 @@ pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
                 .unwrap_or("");
-            normalize_curve25519_key(&node.password_or_uuid, false).is_some()
-                && normalize_curve25519_key(pk, false).is_some()
+            if normalize_curve25519_key(&node.password_or_uuid, false).is_none()
+                || normalize_curve25519_key(pk, false).is_none()
+            {
+                return Some("WireGuard 密钥无效");
+            }
         }
         ProxyProtocol::Shadowsocks => {
             let cipher = if node.method_or_flow.trim().is_empty() {
@@ -250,15 +256,29 @@ pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
             } else {
                 node.method_or_flow.trim()
             };
-            !node.password_or_uuid.is_empty()
-                && is_supported_ss_cipher(cipher)
-                && is_valid_ss2022_password(cipher, &node.password_or_uuid)
+            if node.password_or_uuid.is_empty() {
+                return Some("SS 密码为空");
+            }
+            if !is_supported_ss_cipher(cipher) {
+                return Some("不支持的 SS 加密算法");
+            }
+            if !is_valid_ss2022_password(cipher, &node.password_or_uuid) {
+                return Some("SS2022 密钥长度无效");
+            }
         }
         ProxyProtocol::Vless | ProxyProtocol::Vmess | ProxyProtocol::Tuic => {
-            Uuid::parse_str(node.password_or_uuid.trim()).is_ok()
+            if Uuid::parse_str(node.password_or_uuid.trim()).is_err() {
+                return Some("UUID 格式无效");
+            }
         }
-        _ => true,
+        _ => {}
     }
+    None
+}
+
+/// Validates whether a single `ProxyNode` can be compiled cleanly into `sing-box`.
+pub fn is_node_compilable(config: &AppConfig, node: &ProxyNode) -> bool {
+    node_incompatibility_reason(config, node).is_none()
 }
 
 /// Outbound tags excluding virtual action target `BLOCK` and uncompilable nodes.
@@ -307,29 +327,34 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
         None
     };
 
-    let local_needs_bootstrap = is_dns_hostname(&config.dns.local_dns);
+    let local_is_system = config.dns.local_dns.trim().is_empty()
+        || config.dns.local_dns.trim().eq_ignore_ascii_case("local")
+        || config.dns.local_dns.trim().eq_ignore_ascii_case("system");
+    let local_needs_bootstrap = !local_is_system && is_dns_hostname(&config.dns.local_dns);
     let remote_needs_bootstrap = is_dns_hostname(&config.dns.remote_dns)
         || is_dns_hostname(&config.dns.fallback_dns);
     let mut servers = Vec::new();
-    if local_needs_bootstrap || remote_needs_bootstrap {
-        servers.push(json!({
-            "tag": "dns-bootstrap",
-            "type": "local"
-        }));
-    }
-    let local_resolver = if local_needs_bootstrap || remote_needs_bootstrap {
+    servers.push(json!({
+        "tag": "dns-bootstrap",
+        "type": "local"
+    }));
+    let local_resolver = if local_is_system || local_needs_bootstrap || remote_needs_bootstrap {
         "dns-bootstrap"
     } else {
         "dns-local"
     };
     let use_fakeip = config.dns.fake_ip_enabled
         && matches!(config.inbound_mode, InboundMode::Tun | InboundMode::Mixed);
-    servers.push(parse_dns_server(
-        "dns-local",
-        &config.dns.local_dns,
-        Some(local_detour),
-        local_resolver,
-    ));
+    servers.push(if local_is_system {
+        json!({ "tag": "dns-local", "type": "local" })
+    } else {
+        parse_dns_server(
+            "dns-local",
+            &config.dns.local_dns,
+            Some(local_detour),
+            local_resolver,
+        )
+    });
     servers.push(parse_dns_server(
         "dns-remote",
         &config.dns.remote_dns,
@@ -613,17 +638,14 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
         inbounds.push(Value::Object(tun));
     }
 
-    if matches!(
-        config.inbound_mode,
-        InboundMode::SystemProxy | InboundMode::Mixed
-    ) {
-        inbounds.push(json!({
-            "type": "mixed",
-            "tag": "mixed-in",
-            "listen": if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
-            "listen_port": config.mixed_port
-        }));
-    }
+    // Always expose local `mixed-in` so terminal vars, self-checks, and Exit Lab probes
+    // work seamlessly even when InboundMode is pure TUN.
+    inbounds.push(json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": if config.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen_port": config.mixed_port
+    }));
 
     let users: Vec<Value> = valid_outbounds
         .iter()
@@ -952,14 +974,30 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             } else {
                 node.method_or_flow.trim()
             };
-            json!({
-                "type": "shadowsocks",
-                "tag": node.tag,
-                "server": node.server,
-                "server_port": node.port,
-                "method": method,
-                "password": node.password_or_uuid
-            })
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("shadowsocks"));
+            obj.insert("tag".into(), json!(node.tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("method".into(), json!(method));
+            obj.insert("password".into(), json!(node.password_or_uuid));
+            if let Some(plugin) = node.plugin.as_deref().map(str::trim) {
+                let norm = match plugin.to_ascii_lowercase().as_str() {
+                    "obfs" | "simple-obfs" | "obfs-local" => Some("obfs-local"),
+                    "v2ray-plugin" => Some("v2ray-plugin"),
+                    _ => None,
+                };
+                if let Some(p) = norm {
+                    obj.insert("plugin".into(), json!(p));
+                    if let Some(po) = node.plugin_opts.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("plugin_opts".into(), json!(po));
+                    }
+                }
+            }
+            if node.udp_over_tcp {
+                obj.insert("udp_over_tcp".into(), json!(true));
+            }
+            Value::Object(obj)
         }
         ProxyProtocol::Trojan => {
             let mut obj = Map::new();
@@ -969,7 +1007,7 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.password_or_uuid));
             if node.tls {
-                obj.insert("tls".into(), build_tls_object(node));
+                obj.insert("tls".into(), build_tls_object(node, true));
             }
             if let Some(tr) = build_transport_object(node) {
                 obj.insert("transport".into(), tr);
@@ -987,7 +1025,7 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
                 obj.insert("flow".into(), json!("xtls-rprx-vision"));
             }
             if node.tls {
-                obj.insert("tls".into(), build_tls_object(node));
+                obj.insert("tls".into(), build_tls_object(node, true));
             }
             if let Some(tr) = build_transport_object(node) {
                 obj.insert("transport".into(), tr);
@@ -1005,7 +1043,7 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("security".into(), json!(security));
             obj.insert("alter_id".into(), json!(node.alter_id));
             if node.tls {
-                obj.insert("tls".into(), build_tls_object(node));
+                obj.insert("tls".into(), build_tls_object(node, true));
             }
             if let Some(tr) = build_transport_object(node) {
                 obj.insert("transport".into(), tr);
@@ -1019,6 +1057,12 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.password_or_uuid));
+            if let Some(up) = node.hy2_up_mbps.filter(|&v| v > 0) {
+                obj.insert("up_mbps".into(), json!(up));
+            }
+            if let Some(down) = node.hy2_down_mbps.filter(|&v| v > 0) {
+                obj.insert("down_mbps".into(), json!(down));
+            }
             if let Some(obfs_type) = node.obfs.as_deref().map(str::trim) {
                 if obfs_type.eq_ignore_ascii_case("salamander") {
                     if let Some(pw) = node.obfs_password.as_deref().filter(|s| !s.is_empty()) {
@@ -1029,18 +1073,31 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
                     }
                 }
             }
-            obj.insert("tls".into(), build_tls_object(node));
+            obj.insert("tls".into(), build_tls_object(node, false));
             Value::Object(obj)
         }
-        ProxyProtocol::Tuic => json!({
-            "type": "tuic",
-            "tag": node.tag,
-            "server": node.server,
-            "server_port": node.port,
-            "uuid": node.password_or_uuid,
-            "password": node.method_or_flow,
-            "tls": build_tls_object(node)
-        }),
+        ProxyProtocol::Tuic => {
+            let cc = match node
+                .tuic_congestion
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("cubic") => "cubic",
+                Some("new_reno") | Some("newreno") => "new_reno",
+                _ => "bbr",
+            };
+            json!({
+                "type": "tuic",
+                "tag": node.tag,
+                "server": node.server,
+                "server_port": node.port,
+                "uuid": node.password_or_uuid,
+                "password": node.method_or_flow,
+                "congestion_control": cc,
+                "tls": build_tls_object(node, false)
+            })
+        }
         ProxyProtocol::Socks5 => {
             let mut obj = Map::new();
             obj.insert("type".into(), json!("socks"));
@@ -1069,7 +1126,7 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
                 obj.insert("password".into(), json!(node.password_or_uuid));
             }
             if node.tls {
-                obj.insert("tls".into(), build_tls_object(node));
+                obj.insert("tls".into(), build_tls_object(node, true));
             }
             Value::Object(obj)
         }
@@ -1117,6 +1174,16 @@ fn build_transport_object(node: &ProxyNode) -> Option<Value> {
             if let Some(host) = node.ws_host.as_deref().filter(|s| !s.is_empty()) {
                 tr.insert("headers".into(), json!({ "Host": host }));
             }
+            if let Some(ed) = node.ws_max_early_data.filter(|&v| v > 0) {
+                tr.insert("max_early_data".into(), json!(ed));
+                let hdr = node
+                    .ws_early_data_header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Sec-WebSocket-Protocol");
+                tr.insert("early_data_header_name".into(), json!(hdr));
+            }
             Some(Value::Object(tr))
         }
         "grpc" => {
@@ -1153,10 +1220,37 @@ fn build_transport_object(node: &ProxyNode) -> Option<Value> {
     }
 }
 
-fn build_tls_object(node: &ProxyNode) -> Value {
+fn normalize_utls_fingerprint(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" => Some("chrome"),
+        "firefox" => Some("firefox"),
+        "safari" => Some("safari"),
+        "ios" => Some("ios"),
+        "android" => Some("android"),
+        "edge" => Some("edge"),
+        "360" => Some("360"),
+        "qq" => Some("qq"),
+        "random" => Some("random"),
+        "randomized" => Some("randomized"),
+        _ => None,
+    }
+}
+
+fn build_tls_object(node: &ProxyNode, allow_utls: bool) -> Value {
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
-    if let Some(sni) = node.sni.as_deref().filter(|s| !s.trim().is_empty()) {
+    let sni_opt = node
+        .sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            node.ws_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_err())
+        });
+    if let Some(sni) = sni_opt {
         tls.insert("server_name".into(), json!(sni));
     }
     if node.skip_cert_verify {
@@ -1165,8 +1259,10 @@ fn build_tls_object(node: &ProxyNode) -> Value {
     if !node.alpn.is_empty() {
         tls.insert("alpn".into(), json!(node.alpn));
     }
+    let mut has_reality = false;
     if let Some(pbk_raw) = node.reality_public_key.as_deref() {
         if let Some(pbk) = normalize_curve25519_key(pbk_raw, true) {
+            has_reality = true;
             let mut reality = Map::new();
             reality.insert("enabled".into(), json!(true));
             reality.insert("public_key".into(), json!(pbk));
@@ -1174,12 +1270,19 @@ fn build_tls_object(node: &ProxyNode) -> Value {
                 reality.insert("short_id".into(), json!(sid));
             }
             tls.insert("reality".into(), Value::Object(reality));
-            // sing-box requires uTLS enabled for Reality clients.
+        }
+    }
+    if allow_utls {
+        let fp = node
+            .client_fingerprint
+            .as_deref()
+            .and_then(normalize_utls_fingerprint);
+        if let Some(fp_val) = fp.or_else(|| has_reality.then_some("chrome")) {
             tls.insert(
                 "utls".into(),
                 json!({
                     "enabled": true,
-                    "fingerprint": "chrome"
+                    "fingerprint": fp_val
                 }),
             );
         }
@@ -1282,7 +1385,7 @@ fn build_route_rules(
     }
 
     let active_user_inbounds: Vec<&str> = match config.inbound_mode {
-        InboundMode::Tun => vec!["tun-in"],
+        InboundMode::Tun => vec!["tun-in", "mixed-in"],
         InboundMode::SystemProxy => vec!["mixed-in"],
         InboundMode::Mixed => vec!["tun-in", "mixed-in"],
     };
@@ -1905,6 +2008,15 @@ mod tests {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            plugin: None,
+            plugin_opts: None,
+            client_fingerprint: None,
+            ws_max_early_data: None,
+            ws_early_data_header: None,
+            udp_over_tcp: false,
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
+            tuic_congestion: None,
             ip_type: None,
             isp_org: None,
             exit_country: None,
@@ -2161,6 +2273,15 @@ mod tests {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            plugin: None,
+            plugin_opts: None,
+            client_fingerprint: None,
+            ws_max_early_data: None,
+            ws_early_data_header: None,
+            udp_over_tcp: false,
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
+            tuic_congestion: None,
             ip_type: None,
             isp_org: None,
             exit_country: None,
@@ -2194,6 +2315,15 @@ mod tests {
             wg_local_address: None,
             wg_mtu: None,
             ssh_private_key: None,
+            plugin: None,
+            plugin_opts: None,
+            client_fingerprint: None,
+            ws_max_early_data: None,
+            ws_early_data_header: None,
+            udp_over_tcp: false,
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
+            tuic_congestion: None,
             ip_type: None,
             isp_org: None,
             exit_country: None,
@@ -2508,6 +2638,15 @@ mod tests {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type: None,
                 isp_org: None,
                 exit_country: None,
@@ -2780,6 +2919,15 @@ mod tests {
                 wg_local_address: None,
                 wg_mtu: None,
                 ssh_private_key: None,
+                plugin: None,
+                plugin_opts: None,
+                client_fingerprint: None,
+                ws_max_early_data: None,
+                ws_early_data_header: None,
+                udp_over_tcp: false,
+                hy2_up_mbps: None,
+                hy2_down_mbps: None,
+                tuic_congestion: None,
                 ip_type: None,
                 isp_org: None,
                 exit_country: None,
@@ -3035,5 +3183,107 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn live_singbox_check_flowercloud_ss_obfs_utls_ws_hy2_tuic_and_tun_mixed() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.inbound_mode = InboundMode::Tun;
+        cfg.dns.local_dns = "local".into();
+
+        let mut ss_obfs = ProxyNode::direct();
+        ss_obfs.id = "ss-obfs".into();
+        ss_obfs.tag = "HK-SS-Obfs".into();
+        ss_obfs.protocol = ProxyProtocol::Shadowsocks;
+        ss_obfs.server = "hk.flower.example".into();
+        ss_obfs.port = 443;
+        ss_obfs.method_or_flow = "aes-128-gcm".into();
+        ss_obfs.password_or_uuid = "secret".into();
+        ss_obfs.plugin = Some("obfs-local".into());
+        ss_obfs.plugin_opts = Some("obfs=tls;obfs-host=www.bing.com".into());
+        ss_obfs.udp_over_tcp = true;
+
+        let mut tr_ws = ProxyNode::direct();
+        tr_ws.id = "tr-ws".into();
+        tr_ws.tag = "JP-Trojan-WS".into();
+        tr_ws.protocol = ProxyProtocol::Trojan;
+        tr_ws.server = "jp.flower.example".into();
+        tr_ws.port = 443;
+        tr_ws.password_or_uuid = "pw".into();
+        tr_ws.tls = true;
+        tr_ws.ws_host = Some("cdn.flower.example".into());
+        tr_ws.network = Some("ws".into());
+        tr_ws.ws_path = Some("/ws".into());
+        tr_ws.ws_max_early_data = Some(2048);
+        tr_ws.client_fingerprint = Some("chrome".into());
+
+        let mut hy2 = ProxyNode::direct();
+        hy2.id = "hy2-mbps".into();
+        hy2.tag = "SG-HY2".into();
+        hy2.protocol = ProxyProtocol::Hysteria2;
+        hy2.server = "sg.flower.example".into();
+        hy2.port = 8443;
+        hy2.password_or_uuid = "pw".into();
+        hy2.tls = true;
+        hy2.client_fingerprint = Some("chrome".into()); // MUST be omitted for QUIC!
+        hy2.hy2_up_mbps = Some(50);
+        hy2.hy2_down_mbps = Some(300);
+
+        let mut tuic = ProxyNode::direct();
+        tuic.id = "tuic-bbr".into();
+        tuic.tag = "US-TUIC".into();
+        tuic.protocol = ProxyProtocol::Tuic;
+        tuic.server = "us.flower.example".into();
+        tuic.port = 8443;
+        tuic.password_or_uuid = "11111111-1111-1111-1111-111111111111".into();
+        tuic.method_or_flow = "pw".into();
+        tuic.tls = true;
+        tuic.client_fingerprint = Some("safari".into()); // MUST be omitted for QUIC!
+        tuic.tuic_congestion = Some("bbr".into());
+
+        cfg.nodes.extend([ss_obfs, tr_ws, hy2, tuic]);
+        let compiled = SingBoxCompiler::compile(&cfg);
+
+        // Verify `mixed-in` is always emitted even in pure TUN mode.
+        let inbounds = compiled["inbounds"].as_array().unwrap();
+        assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in" && i["type"] == "mixed"));
+
+        let obs = compiled["outbounds"].as_array().unwrap();
+        let ss_j = obs.iter().find(|o| o["tag"] == "HK-SS-Obfs").unwrap();
+        assert_eq!(ss_j["plugin"], "obfs-local");
+        assert_eq!(ss_j["plugin_opts"], "obfs=tls;obfs-host=www.bing.com");
+        assert_eq!(ss_j["udp_over_tcp"], true);
+
+        let tr_j = obs.iter().find(|o| o["tag"] == "JP-Trojan-WS").unwrap();
+        assert_eq!(tr_j["tls"]["server_name"], "cdn.flower.example"); // fallback to ws_host
+        assert_eq!(tr_j["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(tr_j["transport"]["max_early_data"], 2048);
+
+        let hy_j = obs.iter().find(|o| o["tag"] == "SG-HY2").unwrap();
+        assert_eq!(hy_j["up_mbps"], 50);
+        assert_eq!(hy_j["down_mbps"], 300);
+        assert!(hy_j["tls"].get("utls").is_none());
+
+        let tuic_j = obs.iter().find(|o| o["tag"] == "US-TUIC").unwrap();
+        assert_eq!(tuic_j["congestion_control"], "bbr");
+        assert!(tuic_j["tls"].get("utls").is_none());
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sing-box");
+        if !bin.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("netprism-flower-check-{}.json", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&tmp)
+            .output()
+            .expect("run sing-box check");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "sing-box check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
