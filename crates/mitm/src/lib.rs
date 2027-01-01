@@ -39,7 +39,10 @@ pub use toolkit::{
     compute_line_diff, decode_transform, inspect_tls_endpoint, md5_hex, raw_socket_exchange,
     run_dns_lab, scan_tcp_ports, send_repeater_request, sha256_hex,
 };
-pub use unlock::{ServiceUnlockResult, UnlockReport, UnlockStatus, probe_service_unlocks};
+pub use unlock::{
+    ServiceUnlockResult, UnlockReport, UnlockStatus, probe_service_unlocks,
+    probe_service_unlocks_via_socks5,
+};
 pub use js_engine::{
     JsOutcome, JsRequestInput, JsResponseInput, apply_profile_override_script, run_surge_js_cron,
     run_surge_js_request, run_surge_js_request_with_kv, run_surge_js_response,

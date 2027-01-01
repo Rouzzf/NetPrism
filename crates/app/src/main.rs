@@ -2136,6 +2136,184 @@ fn render_modal_sheet(
                 ActiveModal::EditSubscription(sub_id),
             )
         }
+        ActiveModal::ViewEditSubscriptionFile(sub_id) => {
+            let sub_name = app
+                .config
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| crate::i18n::t("订阅源码").into());
+            let sid_open = sub_id.clone();
+            let sid_rev = sub_id.clone();
+            let sid_reload = sub_id.clone();
+            let raw_full = app.sub_raw_preview_text.clone();
+            let path_display = if app.sub_raw_file_path.is_empty() {
+                "—".to_string()
+            } else {
+                app.sub_raw_file_path.clone()
+            };
+            let trunc_notice = app.sub_raw_truncated_notice.clone();
+            let preview_lines: Vec<(usize, String)> = raw_full
+                .lines()
+                .take(400)
+                .enumerate()
+                .map(|(i, l)| (i + 1, l.to_string()))
+                .collect();
+            let total_lines = raw_full.lines().count();
+            (
+                crate::i18n::t("订阅原始配置"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_tertiary())
+                                    .child(format!("{} · {}", sub_name, path_display)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(button_subtle(
+                                        "btn-sub-raw-open",
+                                        crate::i18n::t("外部编辑器打开"),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_subscription_in_editor(&sid_open);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        "btn-sub-raw-reveal",
+                                        crate::i18n::t("定位文件"),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.reveal_subscription_file(&sid_rev);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        "btn-sub-raw-copy",
+                                        crate::i18n::t("复制全文"),
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                this.sub_raw_preview_text.clone(),
+                                            ));
+                                            this.push_toast(
+                                                crate::state::ToastLevel::Success,
+                                                crate::i18n::t("已复制订阅源码到剪贴板"),
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        "btn-sub-raw-reload",
+                                        crate::i18n::t("重载文件"),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.reload_subscription_raw_file(&sid_reload, cx);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .children(trunc_notice.map(|msg| {
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme::tint_amber())
+                            .border_1()
+                            .border_color(theme::sys_amber())
+                            .text_xs()
+                            .text_color(theme::sys_amber())
+                            .child(msg)
+                    }))
+                    .child(
+                        div()
+                            .id("sub-raw-code-scroll")
+                            .w_full()
+                            .h(px(290.0))
+                            .p_2()
+                            .rounded_lg()
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .children(preview_lines.into_iter().map(|(ln, txt)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme::text_tertiary())
+                                            .child(format!("{:>4}", ln)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(theme::text_primary())
+                                            .child(txt),
+                                    )
+                            }))
+                            .children((total_lines > 400).then(|| {
+                                div()
+                                    .pt_2()
+                                    .text_color(theme::text_tertiary())
+                                    .child(crate::i18n::t1(
+                                        "... 共 {0} 行，完整内容请点击「外部编辑器打开」查看或编辑",
+                                        &(total_lines),
+                                    ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(crate::i18n::t("粘贴替换配置（可直接粘贴新 YAML / Surge / JSON 后保存并重新解析节点）")),
+                            )
+                            .child(app.sub_raw_editor_input.clone()),
+                    )
+                    .into_any_element(),
+                crate::i18n::t("保存并重新解析"),
+                ActiveModal::ViewEditSubscriptionFile(sub_id),
+            )
+        }
+    };
+
+    let modal_w = if matches!(modal_action, ActiveModal::ViewEditSubscriptionFile(_)) {
+        760.0
+    } else {
+        560.0
     };
 
     div()
@@ -2152,7 +2330,7 @@ fn render_modal_sheet(
         .child(
             div()
                 .id("surge-modal-sheet")
-                .w(px(560.0))
+                .w(px(modal_w))
                 .max_h(px(680.0))
                 .p_4()
                 .rounded_xl()
@@ -2242,6 +2420,9 @@ fn render_modal_sheet(
                                     }
                                     ActiveModal::EditSubscription(id) => {
                                         this.save_edited_subscription(id, cx)
+                                    }
+                                    ActiveModal::ViewEditSubscriptionFile(id) => {
+                                        this.save_subscription_raw_file(id, cx)
                                     }
                                 };
                                 if should_close {
@@ -2888,6 +3069,7 @@ fn render_context_menu(
                 let nid_del = node.id.clone();
                 let tag_sel = node.tag.clone();
                 let tag_intel = node.tag.clone();
+                let tag_unlock = node.tag.clone();
                 let node_edit = node.clone();
                 vec![
                     (
@@ -2917,6 +3099,11 @@ fn render_context_menu(
                         "cm-node-intel",
                         crate::i18n::t("检测家宽 / IDC 出口 IP").into(),
                         Box::new(move |app, _| app.probe_node_ip_intel(tag_intel.clone())),
+                    ),
+                    (
+                        "cm-node-unlock",
+                        crate::i18n::t("检测流媒体与 AI 解锁").into(),
+                        Box::new(move |app, _| app.run_unlock_probe_for_node(tag_unlock.clone())),
                     ),
                     (
                         "cm-node-copy",

@@ -4,6 +4,7 @@ use crate::clash_api::{
     SplitRouteTargetResult, check_exit_ip, close_connection, fetch_connections,
     fetch_proxy_group_now, format_compact_rate, run_full_exit_report,
     run_proxy_speed_test, run_split_route_matrix, select_proxy_group_member, test_proxy_delay,
+    test_proxy_unified_delay,
 };
 use crate::components::TextField;
 use crate::menubar::{MenuBarAction, MenuBarController};
@@ -36,7 +37,8 @@ use netprism_mitm::{
     discover_lan_hosts, dissect_raw_packet, enrich_packet_attribution, export_har,
     fetch_subscription_full, fetch_subscription_url, format_curl, import_har,
     inspect_http_waterfall, inspect_tls_endpoint, lookup_rdap, probe_exit_ip_intel,
-    probe_service_unlocks, raw_socket_exchange, replay_exchange, run_dns_lab, run_http_benchmark,
+    probe_service_unlocks, probe_service_unlocks_via_socks5, raw_socket_exchange, replay_exchange,
+    run_dns_lab, run_http_benchmark,
     run_mtr_and_ping, run_surge_js_cron, scan_tcp_ports, send_repeater_request, send_wake_on_lan,
     start_dns_capture_server, start_local_http_server, start_mitm_server, start_ponte_server,
     sync_github_rulesets,
@@ -49,7 +51,7 @@ use netprism_platform::{
     is_ca_trusted, is_daemon_installed, is_ip_forwarding_enabled, is_launch_at_login_enabled,
     is_system_proxy_enabled_for, kill_process_by_pid, list_lan_devices, list_listening_ports,
     list_network_interfaces, list_running_apps, locate_sing_box, locate_wallpapers_dir,
-    pick_directory_native, pick_image_file_native, pick_text_file_native,
+    open_in_default_editor, pick_directory_native, pick_image_file_native, pick_text_file_native,
     reveal_in_file_manager, run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
     set_gateway_mode_interactive, set_launch_at_login,
 };
@@ -242,6 +244,7 @@ pub enum ActiveModal {
     AddCronScript,
     AttachExtraMatcher(String),
     EditSubscription(String),
+    ViewEditSubscriptionFile(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +424,10 @@ pub struct NetPrismApp {
     pub sub_edit_name_input: Entity<TextField>,
     pub sub_edit_url_input: Entity<TextField>,
     pub sub_edit_interval_input: Entity<TextField>,
+    pub sub_raw_editor_input: Entity<TextField>,
+    pub sub_raw_preview_text: String,
+    pub sub_raw_file_path: String,
+    pub sub_raw_truncated_notice: Option<String>,
     pub show_rule_quick_presets: bool,
     pub sub_filter_include: String,
     pub sub_filter_exclude: String,
@@ -1113,6 +1120,10 @@ impl NetPrismApp {
         let sub_edit_name_input = cx.new(|cx| TextField::new("订阅名称", "", cx));
         let sub_edit_url_input = cx.new(|cx| TextField::new("订阅链接或本地文件路径", "", cx));
         let sub_edit_interval_input = cx.new(|cx| TextField::new("自动更新间隔（小时，0 为手动）", "0", cx));
+        let sub_raw_editor_input = cx.new(|cx| {
+            TextField::new("粘贴完整订阅配置 (YAML / Surge / JSON / Base64) 以替换保存", "", cx)
+                .multiline_paste(true)
+        });
         let rw_req_hdr_input = cx.new(|cx| TextField::new("新增请求头 (K: V; K2: V2)", "", cx));
         let rw_resp_hdr_input = cx.new(|cx| TextField::new("新增响应头 (K: V; K2: V2)", "", cx));
         let rw_url_regex_input = cx.new(|cx| TextField::new("URL 正则匹配 (可选, 用于 302/拦截)", "", cx));
@@ -1357,6 +1368,10 @@ impl NetPrismApp {
             sub_edit_name_input,
             sub_edit_url_input,
             sub_edit_interval_input,
+            sub_raw_editor_input,
+            sub_raw_preview_text: String::new(),
+            sub_raw_file_path: String::new(),
+            sub_raw_truncated_notice: None,
             show_rule_quick_presets: false,
             sub_filter_include: String::new(),
             sub_filter_exclude: String::new(),
@@ -3559,6 +3574,10 @@ impl NetPrismApp {
                 }
                 Some(self.sub_edit_name_input.read(cx).focus_handle(cx))
             }
+            ActiveModal::ViewEditSubscriptionFile(sid) => {
+                self.load_subscription_raw_preview(sid, cx);
+                Some(self.sub_raw_editor_input.read(cx).focus_handle(cx))
+            }
         };
         if let Some(fh) = focus_target {
             window.focus(&fh, cx);
@@ -4606,6 +4625,17 @@ hostname = %APPEND% api.example.com, -*.apple.com
         }
     }
 
+    pub fn toggle_unified_delay(&mut self) {
+        self.config.unified_delay = !self.config.unified_delay;
+        let msg = if self.config.unified_delay {
+            crate::i18n::t("已开启统一延迟 (Unified Delay)：剔除首次握手开销，测速更贴近真实 RTT")
+        } else {
+            crate::i18n::t("已关闭统一延迟：使用 Clash API 原始 URL-Test 延迟")
+        };
+        self.push_toast(ToastLevel::Info, msg);
+        self.recompile_inner(false);
+    }
+
     pub fn toggle_auto_close_connections_on_switch(&mut self) {
         self.config.auto_close_connections_on_switch = !self.config.auto_close_connections_on_switch;
         let msg = if self.config.auto_close_connections_on_switch {
@@ -4649,7 +4679,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn toggle_proxy(&mut self) {
-        self.toggle_proxy_inner(true);
+        // Starting in pure TUN mode must NEVER silently turn on OS system proxy.
+        let apply_os_proxy = self.config.inbound_mode != InboundMode::Tun;
+        self.toggle_proxy_inner(apply_os_proxy);
     }
 
     fn toggle_proxy_inner(&mut self, sync_system_proxy: bool) {
@@ -4804,14 +4836,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
 
     pub fn toggle_system_proxy_os(&mut self) {
         let next = !self.system_proxy_applied;
-        if next && self.config.inbound_mode == InboundMode::Tun {
-            self.config.inbound_mode = InboundMode::Mixed;
-            self.recompile();
-        }
         if next && !self.config.proxy_enabled {
-            // Core start path will enable OS system proxy strictly after sing-box succeeds.
+            // Never auto-enable TUN when the user only clicked System Proxy!
+            self.config.inbound_mode = InboundMode::SystemProxy;
             self.toggle_proxy_inner(true);
             return;
+        }
+        if next && self.config.proxy_enabled && self.config.inbound_mode == InboundMode::Tun {
+            self.config.inbound_mode = InboundMode::Mixed;
+            self.recompile();
         }
         let port = self.config.mixed_port;
         let bypass = self.config.system_proxy_bypass.clone();
@@ -4820,6 +4853,11 @@ hostname = %APPEND% api.example.com, -*.apple.com
             Ok(ok) => {
                 self.system_proxy_applied = next;
                 sync_sys_proxy_lockfile(&data_dir, next, port);
+                if !next && self.config.inbound_mode == InboundMode::Mixed {
+                    // Turning off System Proxy while in Mixed keeps pure TUN intact.
+                    self.config.inbound_mode = InboundMode::Tun;
+                    self.recompile();
+                }
                 self.status_banner = ok.clone();
                 self.log_hub.push("System", LogLevel::Info, ok);
             }
@@ -4939,8 +4977,21 @@ hostname = %APPEND% api.example.com, -*.apple.com
             InboundMode::Tun | InboundMode::Mixed
         );
         if currently_tun {
-            self.set_inbound_mode(InboundMode::SystemProxy);
-            self.push_toast(ToastLevel::Info, crate::i18n::t("已切换为系统代理模式（已关闭 TUN 虚拟网卡）"));
+            if self.system_proxy_applied {
+                self.set_inbound_mode(InboundMode::SystemProxy);
+                self.push_toast(
+                    ToastLevel::Info,
+                    crate::i18n::t("已关闭 TUN 虚拟网卡，保持系统代理运行"),
+                );
+            } else {
+                self.config.inbound_mode = InboundMode::SystemProxy;
+                if self.config.proxy_enabled {
+                    self.toggle_proxy_inner(false);
+                } else {
+                    self.recompile();
+                }
+                self.push_toast(ToastLevel::Info, crate::i18n::t("已关闭 TUN 虚拟网卡"));
+            }
             return;
         }
         #[cfg(target_os = "macos")]
@@ -4955,11 +5006,24 @@ hostname = %APPEND% api.example.com, -*.apple.com
                 return;
             }
         }
-        self.set_inbound_mode(InboundMode::Mixed);
-        self.push_toast(ToastLevel::Success, crate::i18n::t("已开启 TUN + 系统代理混合接管模式"));
+        let target_mode = if self.system_proxy_applied {
+            InboundMode::Mixed
+        } else {
+            InboundMode::Tun
+        };
         if !self.config.proxy_enabled {
-            self.toggle_proxy();
+            self.config.inbound_mode = target_mode;
+            // CRITICAL: never touch OS system proxy when starting pure TUN!
+            self.toggle_proxy_inner(false);
+        } else {
+            self.set_inbound_mode(target_mode);
         }
+        let msg = if target_mode == InboundMode::Mixed {
+            crate::i18n::t("已开启 TUN + 系统代理混合接管模式")
+        } else {
+            crate::i18n::t("已开启纯 TUN 虚拟网卡接管模式（未修改系统代理）")
+        };
+        self.push_toast(ToastLevel::Success, msg);
     }
 
     pub fn run_proxy_self_check(&mut self) {
@@ -5908,11 +5972,17 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         }
         let use_clash_api = self.config.proxy_enabled;
+        let use_unified = self.config.unified_delay;
+        let egress_port = self.config.mitm.egress_socks_port;
         let controller_addr = self.clash_controller_addr();
         let test_url = self.config.url_test_url.clone();
         self.testing_latency = true;
         self.status_banner = if use_clash_api {
-            crate::i18n::t("正在通过 Clash API 并发 URL-Test 真实延迟...").into()
+            if use_unified {
+                crate::i18n::t("正在通过统一延迟 (Unified Delay) 并发真实测速...").into()
+            } else {
+                crate::i18n::t("正在通过 Clash API 并发 URL-Test 真实延迟...").into()
+            }
         } else {
             crate::i18n::t("核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...").into()
         };
@@ -5960,17 +6030,30 @@ hostname = %APPEND% api.example.com, -*.apple.com
                     let lat = match proto {
                         ProxyProtocol::Direct => Some(1),
                         ProxyProtocol::Block => None,
-                        _ if use_clash_api => match test_proxy_delay(&c_addr, &tag, &t_url, 4500).await {
-                            Ok(ms) => Some(ms),
-                            Err(_) => {
-                                let fallback = "http://cp.cloudflare.com/generate_204";
-                                if t_url != fallback {
-                                    test_proxy_delay(&c_addr, &tag, fallback, 4500).await.ok()
-                                } else {
-                                    None
+                        _ if use_clash_api => {
+                            let unified = if use_unified {
+                                test_proxy_unified_delay(egress_port, &tag, &t_url, 4500)
+                                    .await
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if let Some(ms) = unified {
+                                Some(ms)
+                            } else {
+                                match test_proxy_delay(&c_addr, &tag, &t_url, 4500).await {
+                                    Ok(ms) => Some(ms),
+                                    Err(_) => {
+                                        let fallback = "http://cp.cloudflare.com/generate_204";
+                                        if t_url != fallback {
+                                            test_proxy_delay(&c_addr, &tag, fallback, 4500).await.ok()
+                                        } else {
+                                            None
+                                        }
+                                    }
                                 }
                             }
-                        },
+                        }
                         _ if host.is_empty() || port == 0 => None,
                         _ => {
                             let start = Instant::now();
@@ -6123,9 +6206,196 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id) else {
             return;
         };
-        if let Err(e) = reveal_in_file_manager(&sub.url) {
+        let target = sub
+            .raw_file_path
+            .as_deref()
+            .filter(|p| Path::new(p).exists())
+            .unwrap_or(&sub.url);
+        if let Err(e) = reveal_in_file_manager(target) {
             self.push_toast(ToastLevel::Error, e);
         }
+    }
+
+    fn resolve_sub_raw_path(&self, sub: &SubscriptionSource) -> Option<String> {
+        if let Some(ref p) = sub.raw_file_path {
+            if !p.trim().is_empty() && Path::new(p).exists() {
+                return Some(p.clone());
+            }
+        }
+        if sub.is_local {
+            if let Some(p) = resolve_local_file_path(&sub.url) {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+        let fallback = self
+            .data_dir
+            .join("subscriptions")
+            .join(format!("{}.yaml", sub.id));
+        fallback.exists().then(|| fallback.to_string_lossy().to_string())
+    }
+
+    pub fn load_subscription_raw_preview(&mut self, sub_id: &str, cx: &mut Context<Self>) {
+        self.sub_raw_editor_input.update(cx, |tf, cx| tf.clear(cx));
+        self.sub_raw_truncated_notice = None;
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            self.sub_raw_file_path.clear();
+            self.sub_raw_preview_text = crate::i18n::t("未找到该订阅记录").into();
+            return;
+        };
+        if let Some(path) = self.resolve_sub_raw_path(&sub) {
+            self.sub_raw_file_path = path.clone();
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let max_bytes = 64 * 1024;
+                    if content.len() > max_bytes {
+                        let mut end = max_bytes;
+                        while end > 0 && !content.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        self.sub_raw_preview_text = content[..end].to_string();
+                        self.sub_raw_truncated_notice = Some(crate::i18n::t1(
+                            "文件较大（{0} KB），仅预览前 64 KB；建议使用外部编辑器打开后点「重载文件」",
+                            &(content.len() / 1024),
+                        ));
+                    } else {
+                        self.sub_raw_preview_text = content;
+                    }
+                }
+                Err(e) => {
+                    self.sub_raw_preview_text = crate::i18n::t1("读取文件失败: {0}", &(e));
+                }
+            }
+        } else {
+            self.sub_raw_file_path = self
+                .data_dir
+                .join("subscriptions")
+                .join(format!("{}.yaml", sub.id))
+                .to_string_lossy()
+                .to_string();
+            let node_lines: Vec<String> = self
+                .config
+                .nodes
+                .iter()
+                .filter(|n| n.source_id.as_deref() == Some(sub.id.as_str()))
+                .map(|n| format!("# {} | {} | {}:{}", n.tag, n.protocol.short_label(), n.server, n.port))
+                .collect();
+            self.sub_raw_preview_text = format!(
+                "# {}\n# {}\n{}",
+                crate::i18n::t("尚未缓存该订阅的原始文件（点击「更新」后会自动保存到本地）"),
+                sub.url,
+                node_lines.join("\n")
+            );
+            self.sub_raw_truncated_notice = Some(
+                crate::i18n::t("当前为旧版订阅摘要，点击「更新」或粘贴完整配置保存即可生成本地源码文件")
+                    .into(),
+            );
+        }
+    }
+
+    pub fn open_subscription_in_editor(&mut self, sub_id: &str) {
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            return;
+        };
+        let Some(path) = self.resolve_sub_raw_path(&sub) else {
+            self.push_toast(
+                ToastLevel::Warn,
+                crate::i18n::t("尚未缓存原始文件，请先点击「更新」或保存一份内容"),
+            );
+            return;
+        };
+        match open_in_default_editor(&path) {
+            Ok(()) => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    crate::i18n::t("已在外部编辑器打开，修改保存后请回到此处点「重载文件」"),
+                );
+            }
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, e);
+            }
+        }
+    }
+
+    pub fn reload_subscription_raw_file(&mut self, sub_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            return false;
+        };
+        let Some(path) = self.resolve_sub_raw_path(&sub) else {
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("未找到本地缓存的订阅源码文件"));
+            return false;
+        };
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, crate::i18n::t1("读取文件失败: {0}", &(e)));
+                return false;
+            }
+        };
+        let meta = FetchedSubscription {
+            body: content.clone(),
+            filename: Some(sub.name.clone()),
+            upload_bytes: (sub.upload_bytes > 0).then_some(sub.upload_bytes),
+            download_bytes: (sub.download_bytes > 0).then_some(sub.download_bytes),
+            total_bytes: (sub.total_bytes > 0).then_some(sub.total_bytes),
+            expire_unix: (sub.expire_unix > 0).then_some(sub.expire_unix),
+            update_interval_hours: (sub.update_interval_hours > 0)
+                .then_some(sub.update_interval_hours),
+            home_url: sub.home_url.clone(),
+            provider_payloads: Vec::new(),
+        };
+        let ok = self.merge_subscription_payload_inner(&content, Some((sub.url, meta)), sub.is_local);
+        if ok {
+            self.load_subscription_raw_preview(sub_id, cx);
+        }
+        ok
+    }
+
+    pub fn save_subscription_raw_file(&mut self, sub_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            return false;
+        };
+        let pasted = self.sub_raw_editor_input.read(cx).value().to_string();
+        if pasted.trim().is_empty() {
+            self.push_toast(
+                ToastLevel::Warn,
+                crate::i18n::t("请在底部粘贴完整配置内容后再保存，或使用外部编辑器修改并点「重载文件」"),
+            );
+            return false;
+        }
+        let target_path = if let Some(p) = self.resolve_sub_raw_path(&sub) {
+            PathBuf::from(p)
+        } else {
+            let dir = self.data_dir.join("subscriptions");
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join(format!("{}.yaml", sub.id))
+        };
+        if let Some(parent) = target_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&target_path, &pasted) {
+            self.push_toast(ToastLevel::Error, crate::i18n::t1("写入订阅文件失败: {0}", &(e)));
+            return false;
+        }
+        let meta = FetchedSubscription {
+            body: pasted.clone(),
+            filename: Some(sub.name.clone()),
+            upload_bytes: (sub.upload_bytes > 0).then_some(sub.upload_bytes),
+            download_bytes: (sub.download_bytes > 0).then_some(sub.download_bytes),
+            total_bytes: (sub.total_bytes > 0).then_some(sub.total_bytes),
+            expire_unix: (sub.expire_unix > 0).then_some(sub.expire_unix),
+            update_interval_hours: (sub.update_interval_hours > 0)
+                .then_some(sub.update_interval_hours),
+            home_url: sub.home_url.clone(),
+            provider_payloads: Vec::new(),
+        };
+        let ok = self.merge_subscription_payload_inner(&pasted, Some((sub.url, meta)), sub.is_local);
+        if ok {
+            self.push_toast(
+                ToastLevel::Success,
+                crate::i18n::t("已保存订阅源码并重新解析节点"),
+            );
+        }
+        ok
     }
 
     pub fn save_edited_subscription(&mut self, sub_id: &str, cx: &mut Context<Self>) -> bool {
@@ -6440,6 +6710,16 @@ hostname = %APPEND% api.example.com, -*.apple.com
                                 .and_then(|u| u.host_str().map(str::to_string))
                         })
                         .unwrap_or_else(|| crate::i18n::t("远程订阅").into());
+                    let cached_raw_path = if is_local && Path::new(&url).is_file() {
+                        Some(url.clone())
+                    } else {
+                        let dir = self.data_dir.join("subscriptions");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let dest = dir.join(format!("{}.yaml", sid));
+                        std::fs::write(&dest, payload)
+                            .ok()
+                            .map(|_| dest.to_string_lossy().to_string())
+                    };
                     if let Some(existing) =
                         self.config.subscriptions.iter_mut().find(|s| s.url == url)
                     {
@@ -6448,6 +6728,9 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         existing.last_updated_unix = now_unix;
                         existing.node_count = total_parsed;
                         existing.is_local = is_local;
+                        if cached_raw_path.is_some() {
+                            existing.raw_file_path = cached_raw_path;
+                        }
                         if let Some(u) = meta.upload_bytes {
                             existing.upload_bytes = u;
                         }
@@ -6486,6 +6769,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                             rename_to: None,
                             enabled: true,
                             is_local,
+                            raw_file_path: cached_raw_path,
                         });
                     }
                 }
@@ -7662,6 +7946,36 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         });
     }
 
+    /// Follows `live_group_now` / policy groups from `start_tag` to find the actual leaf `ProxyNode`.
+    pub fn resolve_active_leaf_node(&self, start_tag: &str) -> Option<&ProxyNode> {
+        let mut cur = start_tag.to_string();
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..8 {
+            if !visited.insert(cur.clone()) {
+                return None;
+            }
+            if let Some(node) = self.config.nodes.iter().find(|n| n.tag == cur) {
+                return if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+                    None
+                } else {
+                    Some(node)
+                };
+            }
+            if let Some(next) = self.live_group_now.get(&cur) {
+                cur = next.clone();
+                continue;
+            }
+            if let Some(grp) = self.config.policy_groups.iter().find(|g| g.tag == cur) {
+                if !grp.selected.is_empty() && grp.selected != cur {
+                    cur = grp.selected.clone();
+                    continue;
+                }
+            }
+            break;
+        }
+        None
+    }
+
     pub fn run_full_exit_check(&mut self) {
         if self.full_exit_running {
             return;
@@ -7669,7 +7983,7 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         self.full_exit_running = true;
         let proxy_running = self.config.proxy_enabled;
         let egress_port = self.config.mitm.egress_socks_port;
-        let active_node = self
+        let top_node = self
             .live_group_now
             .get("Proxy")
             .cloned()
@@ -7681,6 +7995,11 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
                     .map(|g| g.selected.clone())
             })
             .unwrap_or_else(|| self.config.default_outbound.clone());
+        let leaf_node = self.resolve_active_leaf_node(&top_node);
+        let active_node = leaf_node
+            .map(|n| n.tag.clone())
+            .unwrap_or_else(|| top_node.clone());
+        let entry_target = leaf_node.map(|n| (n.server.clone(), n.port));
         let auth_user = if self.config.policy_groups.iter().any(|g| g.tag == "Proxy") {
             "Proxy".to_string()
         } else {
@@ -7689,13 +8008,14 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
         let inbound_label = self.config.inbound_mode.label().to_string();
         let mode_label = crate::i18n::proxy_mode_label(self.config.mode).to_string();
         let slot = Arc::clone(&self.full_exit_slot);
-        self.status_banner = crate::i18n::t("正在执行全链路出口 IP 与归属地检测...").into();
+        self.status_banner = crate::i18n::t("正在执行直连 / 入口 / 出口三段式全链路检测...").into();
         self.tokio_rt.spawn(async move {
             let rep = run_full_exit_report(
                 proxy_running,
                 egress_port,
                 auth_user,
                 active_node,
+                entry_target,
                 inbound_label,
                 mode_label,
             )
@@ -7967,19 +8287,65 @@ HK-Edge-HY2 = hysteria2, hk-edge.example.net, 8443, password=demo-password, sni=
             return;
         }
         self.unlock_running = true;
-        let proxy_addr = self
-            .config
-            .proxy_enabled
-            .then(|| format!("127.0.0.1:{}", self.config.mixed_port).parse().ok())
-            .flatten();
         let slot = Arc::clone(&self.unlock_slot);
-        self.status_banner = if proxy_addr.is_some() {
-            crate::i18n::t("正在经当前代理并发检测 AI 与流媒体解锁...").into()
+        if self.config.proxy_enabled {
+            let egress_port = self.config.mitm.egress_socks_port;
+            let auth_user = if self.config.policy_groups.iter().any(|g| g.tag == "Proxy") {
+                "Proxy".to_string()
+            } else {
+                self.config.default_outbound.clone()
+            };
+            let target_label = self
+                .resolve_active_leaf_node(&auth_user)
+                .map(|n| n.tag.clone())
+                .unwrap_or_else(|| auth_user.clone());
+            self.status_banner = crate::i18n::t1(
+                "正在经 [{0}] 并发检测 8 项 AI 与流媒体解锁...",
+                &(target_label),
+            );
+            self.tokio_rt.spawn(async move {
+                let report =
+                    probe_service_unlocks_via_socks5(egress_port, &auth_user, Some(target_label))
+                        .await;
+                if let Ok(mut g) = slot.write() {
+                    *g = Some(report);
+                }
+            });
         } else {
-            crate::i18n::t("正在直连并发检测 AI 与流媒体解锁...").into()
-        };
+            self.status_banner = crate::i18n::t("正在直连并发检测 8 项 AI 与流媒体解锁...").into();
+            self.tokio_rt.spawn(async move {
+                let report = probe_service_unlocks(None).await;
+                if let Ok(mut g) = slot.write() {
+                    *g = Some(report);
+                }
+            });
+        }
+    }
+
+    pub fn run_unlock_probe_for_node(&mut self, node_tag: String) {
+        if !self.config.proxy_enabled {
+            self.push_toast(
+                ToastLevel::Warn,
+                crate::i18n::t("请先启动代理核心再检测单节点解锁"),
+            );
+            return;
+        }
+        if self.unlock_running {
+            return;
+        }
+        self.unlock_running = true;
+        self.context_menu = None;
+        self.active_tab = ActiveTab::ExitLab;
+        let egress_port = self.config.mitm.egress_socks_port;
+        let slot = Arc::clone(&self.unlock_slot);
+        self.status_banner = crate::i18n::t1(
+            "正在检测节点 [{0}] 的 8 项流媒体与 AI 解锁...",
+            &(node_tag),
+        );
         self.tokio_rt.spawn(async move {
-            let report = probe_service_unlocks(proxy_addr).await;
+            let report =
+                probe_service_unlocks_via_socks5(egress_port, &node_tag, Some(node_tag.clone()))
+                    .await;
             if let Ok(mut g) = slot.write() {
                 *g = Some(report);
             }

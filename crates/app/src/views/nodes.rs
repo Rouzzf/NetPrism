@@ -3,7 +3,7 @@ use crate::components::{
     button_danger_ghost, button_primary, button_subtle, mono_font, pill_badge, toggle_switch,
 };
 use crate::icons::{IconKind, icon};
-use crate::state::{ActiveModal, ContextMenuTarget, NetPrismApp, NodeSortMode};
+use crate::state::{ActiveModal, ActiveTab, ContextMenuTarget, NetPrismApp, NodeSortMode};
 use crate::theme;
 use gpui::{
     Context, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -269,6 +269,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             let sid_sw = s.id.clone();
                             let sid_p = s.id.clone();
                             let sid_edit = s.id.clone();
+                            let sid_raw = s.id.clone();
                             let sid_rev = s.id.clone();
                             let is_local = s.is_local;
                             let is_filtered = sub_filter.as_deref() == Some(s.id.as_str());
@@ -491,6 +492,21 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     )
                                                     .into_any_element()
                                                 })
+                                                .child(button_subtle(
+                                                    SharedString::from(format!("sub-raw-{}", s.id)),
+                                                    crate::i18n::t("源码"),
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_modal(
+                                                            ActiveModal::ViewEditSubscriptionFile(
+                                                                sid_raw.clone(),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ))
                                                 .child(button_subtle(
                                                     SharedString::from(format!("sub-edit-{}", s.id)),
                                                     crate::i18n::t("编辑"),
@@ -870,6 +886,27 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     NodeSortMode::LatencyAsc => NodeSortMode::NameAsc,
                                     NodeSortMode::NameAsc => NodeSortMode::Default,
                                 };
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-node-unified-delay",
+                            if app.config.unified_delay {
+                                crate::i18n::t("✓ 统一延迟")
+                            } else {
+                                crate::i18n::t("统一延迟")
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_unified_delay();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
+                            "btn-node-unlock-check",
+                            crate::i18n::t("解锁检测"),
+                            cx.listener(|this, _, _, cx| {
+                                this.active_tab = ActiveTab::ExitLab;
+                                this.run_unlock_probe();
                                 cx.notify();
                             }),
                         ))

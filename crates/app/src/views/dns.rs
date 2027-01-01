@@ -190,6 +190,19 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                     true,
                 ))
                 .child(setting_row(
+                    crate::i18n::t("统一延迟测试 (Unified Delay)"),
+                    Some(crate::i18n::t("类似 Clash/Mihomo：剔除首次握手开销，测量复用连接真实 RTT").into()),
+                    toggle_switch(
+                        "sw-unified-delay",
+                        app.config.unified_delay,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_unified_delay();
+                            cx.notify();
+                        }),
+                    ),
+                    true,
+                ))
+                .child(setting_row(
                     crate::i18n::t("顶部菜单栏显示实时网速"),
                     Some(crate::i18n::t("默认关闭保持图标简洁；开启后采用固定等宽数字显示，0B 时不闪烁不跳动").into()),
                     toggle_switch(
@@ -565,7 +578,7 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                 .flex_col()
                 .child(setting_row(
                     crate::i18n::t("国内 DNS (Local)"),
-                    Some(crate::i18n::t("直连域名与 GeoSite:cn 优先使用（受限网络推荐切换为系统 DNS）").into()),
+                    Some(crate::i18n::t("代理服务器域名始终通过本机系统 DNS 解析（保障花云等智能调度专线准确命中本地入口）；此处控制国内直连域名解析").into()),
                     div()
                         .flex()
                         .flex_col()
@@ -580,10 +593,11 @@ pub fn render_dns_settings(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> 
                                 .gap_1()
                                 .children(
                                     [
-                                        ("dns-p-sys", crate::i18n::t("系统 DNS"), "local"),
-                                        ("dns-p-ali", "223.5.5.5", "223.5.5.5"),
-                                        ("dns-p-tx", "119.29.29.29", "119.29.29.29"),
+                                        ("dns-p-sys", crate::i18n::t("系统 DNS (推荐)"), "local"),
+                                        ("dns-p-txdot", crate::i18n::t("腾讯 DoT"), "tls://119.29.29.29"),
+                                        ("dns-p-alidot", crate::i18n::t("阿里 DoT"), "tls://223.5.5.5"),
                                         ("dns-p-alidoh", crate::i18n::t("阿里 DoH"), "https://223.5.5.5/dns-query"),
+                                        ("dns-p-ali", "223.5.5.5", "223.5.5.5"),
                                     ]
                                     .into_iter()
                                     .map(|(id, lbl, val)| {

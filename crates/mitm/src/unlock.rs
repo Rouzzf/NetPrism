@@ -41,6 +41,8 @@ pub struct ServiceUnlockResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnlockReport {
     pub via_proxy: bool,
+    #[serde(default)]
+    pub target_node: Option<String>,
     pub checked_at: String,
     pub results: Vec<ServiceUnlockResult>,
 }
@@ -174,6 +176,70 @@ pub fn classify_disney_status(status: u16, location: &str) -> (UnlockStatus, Str
     }
 }
 
+pub fn classify_tiktok_status(status: u16, location: &str, body: &str) -> (UnlockStatus, String, String) {
+    let region = extract_quoted_region(body, "\"region\":\"")
+        .or_else(|| extract_quoted_region(body, "\"countryCode\":\""))
+        .unwrap_or_default();
+    let lower_loc = location.to_ascii_lowercase();
+    let lower_body = body.to_ascii_lowercase();
+    if status == 403
+        || status == 451
+        || lower_loc.contains("unavailable")
+        || lower_body.contains("currently unavailable")
+    {
+        return (UnlockStatus::Blocked, region, "当前地区不可用或 IP 被拦截".into());
+    }
+    if matches!(region.as_str(), "CN" | "HK") {
+        return (
+            UnlockStatus::Blocked,
+            region.clone(),
+            format!("{} 地区不可用", region),
+        );
+    }
+    if (200..400).contains(&status) {
+        let msg = if region.is_empty() {
+            "区域可访问".into()
+        } else {
+            format!("{} 地区可用", region)
+        };
+        (UnlockStatus::Unlocked, region, msg)
+    } else {
+        (UnlockStatus::Error, region, format!("HTTP {}", status))
+    }
+}
+
+pub fn classify_spotify_status(status: u16, location: &str, body: &str) -> (UnlockStatus, String, String) {
+    let region = extract_quoted_region(body, "\"country\":\"")
+        .or_else(|| {
+            let trimmed = location.trim_matches('/');
+            let first = trimmed.split('/').next().unwrap_or("");
+            if first.len() == 2 && first.bytes().all(|b| b.is_ascii_alphabetic()) {
+                Some(first.to_ascii_uppercase())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let lower_loc = location.to_ascii_lowercase();
+    if status == 403
+        || status == 451
+        || lower_loc.contains("not-available")
+        || body.contains("Spotify is currently not available in your country")
+    {
+        return (UnlockStatus::Blocked, region, "当前地区未开放 Spotify".into());
+    }
+    if (200..400).contains(&status) {
+        let msg = if region.is_empty() {
+            "区域可访问".into()
+        } else {
+            format!("{} 地区可用", region)
+        };
+        (UnlockStatus::Unlocked, region, msg)
+    } else {
+        (UnlockStatus::Error, region, format!("HTTP {}", status))
+    }
+}
+
 fn extract_quoted_region(text: &str, marker: &str) -> Option<String> {
     let pos = text.find(marker)?;
     let rest = &text[pos + marker.len()..];
@@ -267,31 +333,123 @@ async fn send_get_and_read<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((status, location, body))
 }
 
+async fn socks5_connect_for_unlock(
+    socks_port: u16,
+    auth_user: &str,
+    target_host: &str,
+    target_port: u16,
+) -> anyhow::Result<TcpStream> {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).await?;
+        stream.write_all(&[0x05, 0x01, 0x02]).await?;
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await?;
+        if greeting[0] != 0x05 || greeting[1] != 0x02 {
+            anyhow::bail!("SOCKS5 auth rejected");
+        }
+        let user_b = auth_user.as_bytes();
+        let pass_b = b"np";
+        if user_b.len() > 255 {
+            anyhow::bail!("SOCKS5 username too long");
+        }
+        let mut auth = Vec::with_capacity(3 + user_b.len() + pass_b.len());
+        auth.push(0x01);
+        auth.push(user_b.len() as u8);
+        auth.extend_from_slice(user_b);
+        auth.push(pass_b.len() as u8);
+        auth.extend_from_slice(pass_b);
+        stream.write_all(&auth).await?;
+        let mut auth_resp = [0u8; 2];
+        stream.read_exact(&mut auth_resp).await?;
+        if auth_resp[1] != 0x00 {
+            anyhow::bail!("SOCKS5 auth failed");
+        }
+        let host_b = target_host.as_bytes();
+        let mut req = Vec::with_capacity(7 + host_b.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_b.len() as u8]);
+        req.extend_from_slice(host_b);
+        req.extend_from_slice(&target_port.to_be_bytes());
+        stream.write_all(&req).await?;
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).await?;
+        if head[1] != 0x00 {
+            anyhow::bail!("SOCKS5 connect error {}", head[1]);
+        }
+        match head[3] {
+            0x01 => {
+                let mut rest = [0u8; 6];
+                stream.read_exact(&mut rest).await?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await?;
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                stream.read_exact(&mut rest).await?;
+            }
+            0x04 => {
+                let mut rest = [0u8; 18];
+                stream.read_exact(&mut rest).await?;
+            }
+            _ => {}
+        }
+        Ok(stream)
+    })
+    .await?
+}
+
+async fn https_get_via_socks5(
+    connector: &TlsConnector,
+    socks_port: u16,
+    auth_user: &str,
+    host: &str,
+    path: &str,
+) -> anyhow::Result<(u16, String, String, u64)> {
+    let started = Instant::now();
+    let stream = socks5_connect_for_unlock(socks_port, auth_user, host, 443).await?;
+    let sni = ServerName::try_from(host.to_string())?;
+    let mut tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(sni, stream)).await??;
+    let resp = send_get_and_read(&mut tls, host, path).await?;
+    Ok((resp.0, resp.1, resp.2, started.elapsed().as_millis() as u64))
+}
+
+const UNLOCK_TARGETS: [(&str, &str, &str); 8] = [
+    ("ChatGPT", "chatgpt.com", "/cdn-cgi/trace"),
+    ("Claude", "claude.ai", "/cdn-cgi/trace"),
+    ("Gemini", "gemini.google.com", "/"),
+    ("YouTube", "www.youtube.com", "/premium"),
+    ("Netflix", "www.netflix.com", "/title/81280792"),
+    ("Disney+", "www.disneyplus.com", "/"),
+    ("TikTok", "www.tiktok.com", "/"),
+    ("Spotify", "open.spotify.com", "/"),
+];
+
+fn classify_service_response(
+    svc: &str,
+    status: u16,
+    location: &str,
+    body: &str,
+) -> (UnlockStatus, String, String) {
+    match svc {
+        "ChatGPT" | "Claude" => classify_cf_trace(svc, status, body),
+        "Netflix" => classify_netflix_status(status, body),
+        "YouTube" => classify_youtube_status(status, body, location),
+        "Gemini" => classify_gemini_status(status, location, body),
+        "Disney+" => classify_disney_status(status, location),
+        "TikTok" => classify_tiktok_status(status, location, body),
+        "Spotify" => classify_spotify_status(status, location, body),
+        _ => (UnlockStatus::Error, String::new(), "unknown".into()),
+    }
+}
+
 pub async fn probe_service_unlocks(proxy_addr: Option<SocketAddr>) -> UnlockReport {
     let connector = build_tls_connector();
-    let targets = [
-        ("ChatGPT", "chatgpt.com", "/cdn-cgi/trace"),
-        ("Claude", "claude.ai", "/cdn-cgi/trace"),
-        ("Gemini", "gemini.google.com", "/"),
-        ("YouTube", "www.youtube.com", "/premium"),
-        ("Netflix", "www.netflix.com", "/title/81280792"),
-        ("Disney+", "www.disneyplus.com", "/"),
-    ];
-
-    let mut handles = Vec::with_capacity(targets.len());
-    for (svc, host, path) in targets {
+    let mut handles = Vec::with_capacity(UNLOCK_TARGETS.len());
+    for (svc, host, path) in UNLOCK_TARGETS {
         let conn = Arc::clone(&connector);
         handles.push(tokio::spawn(async move {
             match https_get_simple(&conn, proxy_addr, host, path).await {
                 Ok((status, location, body, latency_ms)) => {
-                    let (st, region, detail) = match svc {
-                        "ChatGPT" | "Claude" => classify_cf_trace(svc, status, &body),
-                        "Netflix" => classify_netflix_status(status, &body),
-                        "YouTube" => classify_youtube_status(status, &body, &location),
-                        "Gemini" => classify_gemini_status(status, &location, &body),
-                        "Disney+" => classify_disney_status(status, &location),
-                        _ => (UnlockStatus::Error, String::new(), "unknown".into()),
-                    };
+                    let (st, region, detail) = classify_service_response(svc, status, &location, &body);
                     ServiceUnlockResult {
                         service: svc.into(),
                         status: st,
@@ -320,6 +478,56 @@ pub async fn probe_service_unlocks(proxy_addr: Option<SocketAddr>) -> UnlockRepo
 
     UnlockReport {
         via_proxy: proxy_addr.is_some(),
+        target_node: None,
+        checked_at: Local::now().format("%H:%M:%S").to_string(),
+        results,
+    }
+}
+
+/// Probes all 8 AI & streaming services through a specific outbound tag on `mitm-egress-in` SOCKS5.
+pub async fn probe_service_unlocks_via_socks5(
+    socks_port: u16,
+    auth_user: &str,
+    target_label: Option<String>,
+) -> UnlockReport {
+    let connector = build_tls_connector();
+    let mut handles = Vec::with_capacity(UNLOCK_TARGETS.len());
+    for (svc, host, path) in UNLOCK_TARGETS {
+        let conn = Arc::clone(&connector);
+        let user = auth_user.to_string();
+        handles.push(tokio::spawn(async move {
+            match https_get_via_socks5(&conn, socks_port, &user, host, path).await {
+                Ok((status, location, body, latency_ms)) => {
+                    let (st, region, detail) = classify_service_response(svc, status, &location, &body);
+                    ServiceUnlockResult {
+                        service: svc.into(),
+                        status: st,
+                        region,
+                        latency_ms,
+                        detail,
+                    }
+                }
+                Err(e) => ServiceUnlockResult {
+                    service: svc.into(),
+                    status: UnlockStatus::Error,
+                    region: String::new(),
+                    latency_ms: 0,
+                    detail: e.to_string(),
+                },
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            results.push(r);
+        }
+    }
+
+    UnlockReport {
+        via_proxy: true,
+        target_node: target_label,
         checked_at: Local::now().format("%H:%M:%S").to_string(),
         results,
     }
@@ -354,6 +562,20 @@ mod tests {
         );
         assert_eq!(
             classify_disney_status(302, "https://www.disneyplus.com/unavailable").0,
+            UnlockStatus::Blocked
+        );
+        let (tt_st, tt_loc, _) = classify_tiktok_status(200, "", r#"{"region":"JP"}"#);
+        assert_eq!(tt_st, UnlockStatus::Unlocked);
+        assert_eq!(tt_loc, "JP");
+        assert_eq!(
+            classify_tiktok_status(200, "", r#"{"region":"HK"}"#).0,
+            UnlockStatus::Blocked
+        );
+        let (sp_st, sp_loc, _) = classify_spotify_status(200, "", r#"{"country":"SG"}"#);
+        assert_eq!(sp_st, UnlockStatus::Unlocked);
+        assert_eq!(sp_loc, "SG");
+        assert_eq!(
+            classify_spotify_status(302, "https://www.spotify.com/not-available", "").0,
             UnlockStatus::Blocked
         );
     }

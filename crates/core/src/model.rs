@@ -649,6 +649,7 @@ fn default_fakeip_exclude() -> Vec<String> {
     vec![
         "localhost".into(),
         "local".into(),
+        "localdomain".into(),
         "lan".into(),
         "internal".into(),
         "orb.local".into(),
@@ -656,13 +657,19 @@ fn default_fakeip_exclude() -> Vec<String> {
         "home.arpa".into(),
         "ntp.apple.com".into(),
         "time.apple.com".into(),
+        "pool.ntp.org".into(),
+        "msftconnecttest.com".into(),
+        "msftncsi.com".into(),
+        "music.163.com".into(),
+        "y.qq.com".into(),
+        "bilibili.com".into(),
     ]
 }
 
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
-            local_dns: "223.5.5.5".into(),
+            local_dns: "local".into(),
             remote_dns: "https://1.1.1.1/dns-query".into(),
             fallback_dns: "tls://8.8.8.8".into(),
             strategy: DnsStrategy::PreferIpv4,
@@ -799,6 +806,8 @@ pub struct SubscriptionSource {
     pub enabled: bool,
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default)]
+    pub raw_file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1739,6 +1748,8 @@ pub struct AppConfig {
     pub ruleset_last_synced: Option<String>,
     #[serde(default = "default_true")]
     pub auto_close_connections_on_switch: bool,
+    #[serde(default = "default_true")]
+    pub unified_delay: bool,
     #[serde(default)]
     pub schema_version: u32,
 }
@@ -2176,6 +2187,7 @@ impl AppConfig {
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
             auto_close_connections_on_switch: true,
+            unified_delay: true,
             schema_version: 2,
         }
     }
@@ -2617,6 +2629,7 @@ impl AppConfig {
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
             auto_close_connections_on_switch: true,
+            unified_delay: true,
             schema_version: 2,
         }
     }

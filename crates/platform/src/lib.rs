@@ -2022,6 +2022,51 @@ pub fn run_traceroute(host: &str) -> String {
     }
 }
 
+/// Opens a file on disk in the OS default text editor (no shell interpolation).
+pub fn open_in_default_editor(path: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(format!("文件不存在: {}", path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .args(["-t", path])
+            .status()
+            .map_err(|e| format!("无法拉起默认文本编辑器: {}", e))?;
+        if status.success() {
+            return Ok(());
+        }
+        let fallback = std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|e| format!("无法打开文件: {}", e))?;
+        if fallback.success() {
+            Ok(())
+        } else {
+            Err("系统编辑器返回异常退出码".into())
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("notepad.exe")
+            .arg(path)
+            .creation_flags(0x08000000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动 notepad.exe: {}", e))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动默认编辑器: {}", e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

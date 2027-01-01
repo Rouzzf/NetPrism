@@ -57,7 +57,7 @@ impl SingBoxCompiler {
             build_route_rules(config, &valid_outbounds, &final_outbound, ruleset_dir);
 
         let mut route = Map::new();
-        route.insert("default_domain_resolver".into(), json!("dns-local"));
+        route.insert("default_domain_resolver".into(), json!("dns-bootstrap"));
         route.insert("auto_detect_interface".into(), json!(true));
         if !rule_sets.is_empty() {
             route.insert("rule_set".into(), json!(rule_sets));
@@ -419,12 +419,11 @@ fn build_dns(config: &AppConfig, final_outbound: &str) -> Value {
     }
 
     if use_fakeip {
-        let excludes: Vec<&str> = config
+        let excludes: Vec<String> = config
             .dns
             .fake_ip_exclude
             .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+            .filter_map(|s| sanitize_fakeip_exclude_suffix(s))
             .collect();
         if !excludes.is_empty() {
             dns_rules.push(json!({
@@ -454,6 +453,33 @@ fn is_valid_fakeip_ipv4_cidr(raw: &str) -> bool {
     };
     ip_s.trim().parse::<std::net::Ipv4Addr>().is_ok()
         && pfx_s.trim().parse::<u8>().map(|p| p <= 30).unwrap_or(false)
+}
+
+/// Converts Clash-style `fake-ip-filter` entries (e.g. `+.msftconnecttest.com`, `*.lan`)
+/// into safe `sing-box` `domain_suffix` values, dropping unsupported wildcards.
+fn sanitize_fakeip_exclude_suffix(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("+.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("*.") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('.') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    let s = s.trim_end_matches('.');
+    if s.is_empty()
+        || s.contains('*')
+        || s.contains('?')
+        || s.contains('/')
+        || s.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 fn normalize_cidr(raw: &str) -> Option<String> {
@@ -997,6 +1023,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             if node.udp_over_tcp {
                 obj.insert("udp_over_tcp".into(), json!(true));
             }
+            if !node.udp {
+                obj.insert("network".into(), json!("tcp"));
+            }
             Value::Object(obj)
         }
         ProxyProtocol::Trojan => {
@@ -1006,6 +1035,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.password_or_uuid));
+            if !node.udp {
+                obj.insert("network".into(), json!("tcp"));
+            }
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node, true));
             }
@@ -1023,6 +1055,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             obj.insert("uuid".into(), json!(node.password_or_uuid.trim()));
             if node.method_or_flow.trim() == "xtls-rprx-vision" {
                 obj.insert("flow".into(), json!("xtls-rprx-vision"));
+            }
+            if !node.udp {
+                obj.insert("network".into(), json!("tcp"));
             }
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node, true));
@@ -1042,6 +1077,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             let security = normalize_vmess_security(&node.method_or_flow);
             obj.insert("security".into(), json!(security));
             obj.insert("alter_id".into(), json!(node.alter_id));
+            if !node.udp {
+                obj.insert("network".into(), json!("tcp"));
+            }
             if node.tls {
                 obj.insert("tls".into(), build_tls_object(node, true));
             }
@@ -1110,6 +1148,9 @@ fn compile_node(node: &ProxyNode, detour_tag: Option<&str>) -> Value {
             }
             if !node.password_or_uuid.is_empty() {
                 obj.insert("password".into(), json!(node.password_or_uuid));
+            }
+            if !node.udp {
+                obj.insert("network".into(), json!("tcp"));
             }
             Value::Object(obj)
         }
@@ -1839,7 +1880,7 @@ mod tests {
 
         assert_eq!(compiled["dns"]["strategy"], "prefer_ipv4");
         assert_eq!(compiled["dns"]["final"], "dns-remote");
-        assert_eq!(compiled["route"]["default_domain_resolver"], "dns-local");
+        assert_eq!(compiled["route"]["default_domain_resolver"], "dns-bootstrap");
 
         let dns_servers = compiled["dns"]["servers"].as_array().unwrap();
         assert!(
@@ -3273,6 +3314,82 @@ mod tests {
             return;
         }
         let tmp = std::env::temp_dir().join(format!("netprism-flower-check-{}.json", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&tmp)
+            .output()
+            .expect("run sing-box check");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "sing-box check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn live_singbox_check_udp_false_network_tcp_and_sanitized_fakeip_filter() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.inbound_mode = InboundMode::Mixed;
+        cfg.dns.fake_ip_enabled = true;
+        cfg.dns.fake_ip_exclude.extend([
+            "+.msftconnecttest.com".into(),
+            "*.lan".into(),
+            "time.*.com".into(),
+            ".apple.com".into(),
+        ]);
+
+        let mut ss_tcp_only = ProxyNode::direct();
+        ss_tcp_only.id = "ss-tcp-only".into();
+        ss_tcp_only.tag = "IEPL-HK-01".into();
+        ss_tcp_only.protocol = ProxyProtocol::Shadowsocks;
+        ss_tcp_only.server = "relay.example.org".into();
+        ss_tcp_only.port = 10086;
+        ss_tcp_only.method_or_flow = "aes-128-gcm".into();
+        ss_tcp_only.password_or_uuid = "synthetic-test-secret".into();
+        ss_tcp_only.plugin = Some("obfs".into());
+        ss_tcp_only.plugin_opts = Some("obfs=http;obfs-host=example.com".into());
+        ss_tcp_only.udp = false;
+
+        cfg.nodes.push(ss_tcp_only);
+        let compiled = SingBoxCompiler::compile(&cfg);
+
+        // Smart-DNS / GeoDNS protection: proxy servers ALWAYS resolve via system ISP DNS
+        assert_eq!(compiled["route"]["default_domain_resolver"], "dns-bootstrap");
+        let ss = compiled["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "IEPL-HK-01")
+            .unwrap();
+        assert_eq!(ss["plugin"], "obfs-local");
+        assert_eq!(ss["network"], "tcp");
+
+        // Verify fake-ip-filter wildcards are sanitized cleanly
+        let dns_rules = compiled["dns"]["rules"].as_array().unwrap();
+        let excl_rule = dns_rules
+            .iter()
+            .find(|r| r.get("domain_suffix").is_some() && r["inbound"] == json!(["tun-in"]))
+            .unwrap();
+        let suffixes: Vec<&str> = excl_rule["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(suffixes.contains(&"msftconnecttest.com"));
+        assert!(suffixes.contains(&"apple.com"));
+        assert!(suffixes.iter().all(|s| !s.contains('*') && !s.starts_with('+')));
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sing-box");
+        if !bin.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "netprism-v24-check-{}.json",
+            std::process::id()
+        ));
         std::fs::write(&tmp, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
         let out = std::process::Command::new(&bin)
             .args(["check", "-c"])

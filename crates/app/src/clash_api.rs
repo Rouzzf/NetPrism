@@ -205,6 +205,158 @@ fn percent_encode_component(input: &str) -> String {
         .collect()
 }
 
+/// Parses host, port, and path from an `http://` URL for keep-alive Unified Delay testing.
+fn parse_unified_delay_target(test_url: &str) -> (String, u16, String) {
+    let trimmed = test_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let (hostport, path) = match rest.split_once('/') {
+            Some((hp, p)) => (hp, format!("/{}", p)),
+            None => (rest, "/generate_204".to_string()),
+        };
+        let (host, port) = if let Some((h, p)) = hostport.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                (h.trim_matches(['[', ']']).to_string(), port)
+            } else {
+                (hostport.trim_matches(['[', ']']).to_string(), 80)
+            }
+        } else {
+            (hostport.trim_matches(['[', ']']).to_string(), 80)
+        };
+        if !host.is_empty() {
+            return (host, port, path);
+        }
+    }
+    ("www.gstatic.com".to_string(), 80, "/generate_204".to_string())
+}
+
+/// Measures true Clash/Mihomo-style **Unified Delay** over a single keep-alive HTTP/1.1 stream
+/// routed through `mitm-egress-in` SOCKS5 with `auth_user = proxy_tag`.
+/// Sends Request #1 to complete TCP + proxy protocol handshake, then times Request #2 on the
+/// exact same tunnel so cold handshake overhead is eliminated.
+pub async fn test_proxy_unified_delay(
+    egress_socks_port: u16,
+    proxy_tag: &str,
+    test_url: &str,
+    timeout_ms: u32,
+) -> Result<u32> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if proxy_tag.len() > 255 {
+        anyhow::bail!("proxy tag exceeds SOCKS5 username limit");
+    }
+    let (host, port, path) = parse_unified_delay_target(test_url);
+    let total_timeout = Duration::from_millis(timeout_ms.max(1500) as u64);
+
+    tokio::time::timeout(total_timeout, async move {
+        let mut stream =
+            socks5_connect_with_auth(egress_socks_port, proxy_tag, &host, port, total_timeout)
+                .await?;
+
+        let req1 = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: keep-alive\r\n\r\n",
+            path, host
+        );
+        let t1 = std::time::Instant::now();
+        stream.write_all(req1.as_bytes()).await?;
+
+        let mut buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                anyhow::bail!("EOF during unified-delay warmup");
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 16384 {
+                anyhow::bail!("warmup response header too large");
+            }
+        };
+        let req1_ms = t1.elapsed().as_millis().max(1) as u32;
+        let head1 = String::from_utf8_lossy(&buf[..header_end]);
+        let status1 = head1
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status1 == 0 || status1 >= 500 {
+            anyhow::bail!("warmup HTTP {}", status1);
+        }
+        let server_close = head1.lines().any(|l| {
+            l.split_once(':')
+                .map(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("connection")
+                        && v.trim().eq_ignore_ascii_case("close")
+                })
+                .unwrap_or(false)
+        });
+        if server_close {
+            return Ok(req1_ms);
+        }
+        let content_len = head1
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        if content_len > 65536 {
+            return Ok(req1_ms);
+        }
+        let already = buf.len().saturating_sub(header_end);
+        let mut remaining = content_len.saturating_sub(already);
+        while remaining > 0 {
+            let to_read = remaining.min(tmp.len());
+            let n = stream.read(&mut tmp[..to_read]).await?;
+            if n == 0 {
+                return Ok(req1_ms);
+            }
+            remaining -= n;
+        }
+
+        // Request #2 on the exact same warm keep-alive tunnel = true Unified Delay RTT.
+        let req2 = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: close\r\n\r\n",
+            path, host
+        );
+        let t2 = std::time::Instant::now();
+        stream.write_all(req2.as_bytes()).await?;
+
+        let mut buf2 = Vec::with_capacity(1024);
+        let head2_end = loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                anyhow::bail!("EOF during unified-delay probe");
+            }
+            buf2.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf2.len() > 16384 {
+                anyhow::bail!("probe response header too large");
+            }
+        };
+        let rtt_ms = t2.elapsed().as_millis().max(1) as u32;
+        let head2 = String::from_utf8_lossy(&buf2[..head2_end]);
+        let status2 = head2
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status2 == 0 || status2 >= 500 {
+            anyhow::bail!("probe HTTP {}", status2);
+        }
+        Ok(rtt_ms)
+    })
+    .await?
+}
+
 /// Runs a real end-to-end HTTP URL-Test delay check via `sing-box` Clash API
 /// (`GET /proxies/{tag}/delay?url=...&timeout=...`). Works accurately for HY2/TUIC/WS/Reality.
 pub async fn test_proxy_delay(
@@ -418,6 +570,7 @@ pub async fn check_exit_ip(proxy_port: Option<u16>) -> ExitIpInfo {
 pub struct EndpointExitDetail {
     pub ip: String,
     pub country: String,
+    pub country_code: String,
     pub city: String,
     pub asn_org: String,
     pub ip_type: String,
@@ -425,14 +578,57 @@ pub struct EndpointExitDetail {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct EntryNodeDetail {
+    pub server_host: String,
+    pub server_port: u16,
+    pub resolved_ip: String,
+    pub country: String,
+    pub country_code: String,
+    pub city: String,
+    pub isp_org: String,
+    pub tcp_rtt_ms: Option<u32>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FullExitReport {
     pub direct: EndpointExitDetail,
+    pub entry: Option<EntryNodeDetail>,
     pub proxy: EndpointExitDetail,
+    pub route_archetype: String,
     pub checked_at: String,
     pub active_node: String,
     pub inbound_label: String,
     pub mode_label: String,
+}
+
+/// Classifies whether the active node is a domestic transit/IEPL relay, multi-hop relay, or direct exit.
+pub fn classify_route_archetype(
+    entry: Option<&EntryNodeDetail>,
+    proxy: &EndpointExitDetail,
+) -> String {
+    let Some(e) = entry else {
+        return "未知路径".to_string();
+    };
+    if e.error.is_some()
+        || e.resolved_ip.is_empty()
+        || proxy.error.is_some()
+        || proxy.ip.is_empty()
+        || proxy.ip == "-"
+    {
+        return "未知路径".to_string();
+    }
+    if e.resolved_ip == proxy.ip {
+        return "直连落地 (Direct)".to_string();
+    }
+    if e.country_code.eq_ignore_ascii_case("CN")
+        && !proxy.country_code.is_empty()
+        && !proxy.country_code.eq_ignore_ascii_case("CN")
+    {
+        return "专线 / 中转 (IEPL/BGP)".to_string();
+    }
+    "多跳中转 (Multi-Hop)".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -569,13 +765,13 @@ async fn probe_endpoint_exit_detail(
     socks_port: Option<u16>,
     auth_user: &str,
 ) -> EndpointExitDetail {
-    // Primary: ip-api.com (returns IP, country, city, ISP, ASN, hosting flag)
+    // Primary: ip-api.com (returns IP, country, countryCode, city, ISP, ASN, hosting flag)
     if let Ok((200, bytes, rtt)) = socks5_http_get_bytes(
         socks_port,
         auth_user,
         "ip-api.com",
         80,
-        "/json/?fields=status,country,city,isp,org,as,hosting,query",
+        "/json/?fields=status,country,countryCode,city,isp,org,as,hosting,query",
         Duration::from_secs(5),
     )
     .await
@@ -584,6 +780,7 @@ async fn probe_endpoint_exit_detail(
             if v["status"].as_str() == Some("success") {
                 let ip = v["query"].as_str().unwrap_or("-").to_string();
                 let country = v["country"].as_str().unwrap_or("").to_string();
+                let country_code = v["countryCode"].as_str().unwrap_or("").to_string();
                 let city = v["city"].as_str().unwrap_or("").to_string();
                 let isp = v["isp"].as_str().unwrap_or("");
                 let asn = v["as"].as_str().unwrap_or("");
@@ -604,6 +801,7 @@ async fn probe_endpoint_exit_detail(
                 return EndpointExitDetail {
                     ip,
                     country,
+                    country_code,
                     city,
                     asn_org,
                     ip_type,
@@ -630,6 +828,7 @@ async fn probe_endpoint_exit_detail(
                 return EndpointExitDetail {
                     ip,
                     country: String::new(),
+                    country_code: String::new(),
                     city: String::new(),
                     asn_org: String::new(),
                     ip_type: "未知".to_string(),
@@ -654,20 +853,111 @@ async fn probe_endpoint_exit_detail(
     }
 }
 
-/// Runs a full side-by-side Direct vs Proxy exit diagnostic using `mitm-egress-in` SOCKS5 auth
+async fn probe_entry_node_detail(
+    server_host: String,
+    server_port: u16,
+    socks_port_direct: Option<u16>,
+) -> EntryNodeDetail {
+    let mut detail = EntryNodeDetail {
+        server_host: server_host.clone(),
+        server_port,
+        ..Default::default()
+    };
+    let addr = match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((server_host.as_str(), server_port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => {
+            let collected: Vec<std::net::SocketAddr> = addrs.collect();
+            collected
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv4())
+                .or_else(|| collected.first().copied())
+        }
+        Ok(Err(e)) => {
+            detail.error = Some(e.to_string());
+            return detail;
+        }
+        Err(_) => {
+            detail.error = Some("DNS 解析超时".into());
+            return detail;
+        }
+    };
+    let Some(sock_addr) = addr else {
+        detail.error = Some("未解析到入口 IP".into());
+        return detail;
+    };
+    detail.resolved_ip = sock_addr.ip().to_string();
+
+    let tcp_start = std::time::Instant::now();
+    if let Ok(Ok(_)) =
+        tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(sock_addr)).await
+    {
+        detail.tcp_rtt_ms = Some(tcp_start.elapsed().as_millis().max(1) as u32);
+    }
+
+    let path = format!(
+        "/json/{}?fields=status,country,countryCode,city,isp,org,as,hosting,query",
+        detail.resolved_ip
+    );
+    if let Ok((200, bytes, _)) = socks5_http_get_bytes(
+        socks_port_direct,
+        "DIRECT",
+        "ip-api.com",
+        80,
+        &path,
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            if v["status"].as_str() == Some("success") {
+                detail.country = v["country"].as_str().unwrap_or("").to_string();
+                detail.country_code = v["countryCode"].as_str().unwrap_or("").to_string();
+                detail.city = v["city"].as_str().unwrap_or("").to_string();
+                let isp = v["isp"].as_str().unwrap_or("");
+                let org = v["org"].as_str().unwrap_or("");
+                let asn = v["as"].as_str().unwrap_or("");
+                detail.isp_org = if !isp.is_empty() {
+                    isp.to_string()
+                } else if !org.is_empty() {
+                    org.to_string()
+                } else {
+                    asn.to_string()
+                };
+            }
+        }
+    }
+    detail
+}
+
+/// Runs a full 3-stage Direct / Entry (Ingress) / Proxy Exit diagnostic using `mitm-egress-in` SOCKS5 auth
 /// so Direct truly bypasses even TUN + Global mode!
 pub async fn run_full_exit_report(
     proxy_running: bool,
     egress_socks_port: u16,
     proxy_auth_user: String,
     active_node: String,
+    entry_target: Option<(String, u16)>,
     inbound_label: String,
     mode_label: String,
 ) -> FullExitReport {
+    let direct_socks = proxy_running.then_some(egress_socks_port);
     let direct_fut = if proxy_running {
         probe_endpoint_exit_detail(Some(egress_socks_port), "DIRECT")
     } else {
         probe_endpoint_exit_detail(None, "")
+    };
+    let entry_fut = async {
+        match entry_target {
+            Some((host, port)) if !host.trim().is_empty() && port > 0 => {
+                Some(probe_entry_node_detail(host, port, direct_socks).await)
+            }
+            _ => None,
+        }
     };
     let proxy_fut = async {
         if proxy_running {
@@ -680,10 +970,13 @@ pub async fn run_full_exit_report(
             }
         }
     };
-    let (direct, proxy) = tokio::join!(direct_fut, proxy_fut);
+    let (direct, entry, proxy) = tokio::join!(direct_fut, entry_fut, proxy_fut);
+    let route_archetype = classify_route_archetype(entry.as_ref(), &proxy);
     FullExitReport {
         direct,
+        entry,
         proxy,
+        route_archetype,
         checked_at: chrono::Local::now().format("%H:%M:%S").to_string(),
         active_node,
         inbound_label,
@@ -891,5 +1184,64 @@ pub async fn run_proxy_speed_test(
         node_tag,
         tested_at: chrono::Local::now().format("%H:%M:%S").to_string(),
         error: Some(last_err.unwrap_or_else(|| crate::i18n::t("测速失败").into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_route_archetypes_correctly() {
+        let cn_entry = EntryNodeDetail {
+            resolved_ip: "58.247.1.1".into(),
+            country_code: "CN".into(),
+            ..Default::default()
+        };
+        let hk_exit = EndpointExitDetail {
+            ip: "103.21.1.2".into(),
+            country_code: "HK".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_route_archetype(Some(&cn_entry), &hk_exit),
+            "专线 / 中转 (IEPL/BGP)"
+        );
+
+        let same_entry = EntryNodeDetail {
+            resolved_ip: "103.21.1.2".into(),
+            country_code: "HK".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_route_archetype(Some(&same_entry), &hk_exit),
+            "直连落地 (Direct)"
+        );
+
+        let jp_entry = EntryNodeDetail {
+            resolved_ip: "45.10.2.3".into(),
+            country_code: "JP".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_route_archetype(Some(&jp_entry), &hk_exit),
+            "多跳中转 (Multi-Hop)"
+        );
+    }
+
+    #[test]
+    fn parses_unified_delay_urls() {
+        assert_eq!(
+            parse_unified_delay_target("http://www.gstatic.com/generate_204"),
+            ("www.gstatic.com".into(), 80, "/generate_204".into())
+        );
+        assert_eq!(
+            parse_unified_delay_target("http://cp.cloudflare.com:8080/test"),
+            ("cp.cloudflare.com".into(), 8080, "/test".into())
+        );
+        assert_eq!(
+            parse_unified_delay_target("https://example.com/204"),
+            ("www.gstatic.com".into(), 80, "/generate_204".into())
+        );
     }
 }

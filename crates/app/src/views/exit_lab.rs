@@ -1,4 +1,4 @@
-use crate::clash_api::{EndpointExitDetail, format_bytes};
+use crate::clash_api::{EndpointExitDetail, EntryNodeDetail, format_bytes};
 use crate::components::{button_primary, button_subtle, inset_group, mono_font, pill_badge};
 use crate::icons::{IconKind, icon};
 use crate::state::NetPrismApp;
@@ -225,7 +225,7 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     theme::tint_teal(),
                 )),
         ))
-        // Section 2: Direct vs Proxy Deep Comparison
+        // Section 2: Direct vs Entry (Ingress) vs Exit Deep 3-Card Comparison
         .child({
             let same_ip = exit_rep
                 .as_ref()
@@ -245,6 +245,13 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         && r.direct.ip != r.proxy.ip
                 })
                 .unwrap_or(false);
+            let archetype_badge = exit_rep.as_ref().map(|r| r.route_archetype.clone());
+            let (arch_fg, arch_bg) = match archetype_badge.as_deref() {
+                Some(a) if a.contains("专线") => (theme::sys_indigo(), theme::tint_indigo()),
+                Some(a) if a.contains("多跳") => (theme::sys_amber(), theme::tint_amber()),
+                Some(a) if a.contains("直连") => (theme::sys_green(), theme::tint_green()),
+                _ => (theme::text_tertiary(), theme::bg_pill()),
+            };
             div()
                 .w_full()
                 .flex()
@@ -254,6 +261,7 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -262,32 +270,43 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
-                                .child(crate::i18n::t("直连出口 vs 代理出口深度比对")),
+                                .child(crate::i18n::t("本机直连 / 节点入口 / 真实出口 三段式比对")),
                         )
-                        .children(exit_rep.as_ref().map(|r| {
-                            if split_ok {
-                                pill_badge(
-                                    crate::i18n::t1("✓ 分流生效 · 检测于 {0}", &(r.checked_at)),
-                                    theme::sys_green(),
-                                    theme::tint_green(),
-                                )
-                                .into_any_element()
-                            } else if same_ip {
-                                pill_badge(
-                                    crate::i18n::t("⚠ 出口 IP 相同（请检查代理模式或断开旧连接）"),
-                                    theme::sys_amber(),
-                                    theme::tint_amber(),
-                                )
-                                .into_any_element()
-                            } else {
-                                pill_badge(
-                                    crate::i18n::t1("上次检测 {0}", &(r.checked_at)),
-                                    theme::text_tertiary(),
-                                    theme::bg_pill(),
-                                )
-                                .into_any_element()
-                            }
-                        })),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .children(archetype_badge.map(|arch| {
+                                    pill_badge(crate::i18n::tr(&arch), arch_fg, arch_bg)
+                                }))
+                                .children(exit_rep.as_ref().map(|r| {
+                                    if split_ok {
+                                        pill_badge(
+                                            crate::i18n::t1("✓ 分流生效 · {0}", &(r.checked_at)),
+                                            theme::sys_green(),
+                                            theme::tint_green(),
+                                        )
+                                        .into_any_element()
+                                    } else if same_ip {
+                                        pill_badge(
+                                            crate::i18n::t("⚠ 出口 IP 相同（请检查代理模式或断开旧连接）"),
+                                            theme::sys_amber(),
+                                            theme::tint_amber(),
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        pill_badge(
+                                            crate::i18n::t1("上次检测 {0}", &(r.checked_at)),
+                                            theme::text_tertiary(),
+                                            theme::bg_pill(),
+                                        )
+                                        .into_any_element()
+                                    }
+                                })),
+                        ),
                 )
                 .child(
                     div()
@@ -297,13 +316,26 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                         .items_stretch()
                         .gap_3()
                         .child(exit_detail_card(
-                            crate::i18n::t("直连宽带出口 (DIRECT)"),
+                            crate::i18n::t("1. 本机宽带直连 (DIRECT)"),
                             exit_rep.as_ref().map(|r| &r.direct),
                             theme::sys_green(),
                             theme::tint_green(),
                         ))
+                        .child(entry_detail_card(
+                            crate::i18n::t("2. 节点入口 / 专线中转 (ENTRY)"),
+                            exit_rep.as_ref().and_then(|r| r.entry.as_ref()),
+                            exit_rep.as_ref().map(|r| r.route_archetype.as_str()),
+                            theme::sys_indigo(),
+                            theme::tint_indigo(),
+                        ))
                         .child(exit_detail_card(
-                            crate::i18n::t1("代理隧道出口 ({0})", &(active_node_tag)),
+                            crate::i18n::t1(
+                                "3. 真实代理出口 ({0})",
+                                &(exit_rep
+                                    .as_ref()
+                                    .map(|r| r.active_node.clone())
+                                    .unwrap_or_else(|| active_node_tag.clone())),
+                            ),
                             exit_rep.as_ref().map(|r| &r.proxy),
                             theme::sys_blue(),
                             theme::tint_blue(),
@@ -611,12 +643,24 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         ))
         // Streaming & AI Unlock Detection
         .child(inset_group(
-            crate::i18n::t("流媒体与 AI 解锁检测"),
+            crate::i18n::t("流媒体与 AI 解锁检测 (8 项)"),
             Some(
                 unlock_rep
                     .as_ref()
-                    .map(|r| crate::i18n::t1("上次检测 {0}", &(r.checked_at)))
-                    .unwrap_or_else(|| crate::i18n::t("检测 ChatGPT / Claude / Netflix / YouTube / Disney+ 等地区解锁状态").into())
+                    .map(|r| match r.target_node.as_deref() {
+                        Some(node) if !node.is_empty() => crate::i18n::t2(
+                            "检测节点: {0} · 上次检测 {1}",
+                            &(node),
+                            &(r.checked_at),
+                        ),
+                        _ => crate::i18n::t1("上次检测 {0}", &(r.checked_at)),
+                    })
+                    .unwrap_or_else(|| {
+                        crate::i18n::t(
+                            "检测 ChatGPT / Claude / Gemini / YouTube / Netflix / Disney+ / TikTok / Spotify 解锁状态",
+                        )
+                        .into()
+                    })
                     .into(),
             ),
             div()
@@ -628,17 +672,36 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
                                 .child(if unlock_rep.is_some() {
-                                    crate::i18n::t("已通过当前出口完成流媒体与 AI 可用性探测")
+                                    crate::i18n::t("已完成 8 项流媒体与 AI 可用性探测")
                                 } else {
-                                    crate::i18n::t("点击右侧按钮开始解锁探测")
-                                }),
+                                    crate::i18n::t("点击右侧按钮或在节点右键菜单中单节点检测")
+                                })
+                                .children(
+                                    unlock_rep
+                                        .as_ref()
+                                        .and_then(|r| r.target_node.clone())
+                                        .map(|node| {
+                                            pill_badge(
+                                                crate::i18n::t1("目标: {0}", &(node)),
+                                                theme::sys_blue(),
+                                                theme::tint_blue(),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(button_subtle(
                             "el-btn-run-unlock",
@@ -667,7 +730,7 @@ pub fn render_exit_lab(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 UnlockStatus::Error => (theme::text_tertiary(), theme::bg_pill()),
                             };
                             div()
-                                .min_w(px(190.0))
+                                .min_w(px(170.0))
                                 .flex_1()
                                 .p_2p5()
                                 .rounded_xl()
@@ -916,6 +979,139 @@ fn exit_detail_card(
                 ),
         )
         .children(detail.and_then(|d| d.error.clone()).map(|e| {
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(theme::sys_red())
+                .child(e)
+        }))
+}
+
+fn entry_detail_card(
+    title: impl Into<SharedString>,
+    entry: Option<&EntryNodeDetail>,
+    archetype: Option<&str>,
+    accent: gpui::Rgba,
+    tint: gpui::Rgba,
+) -> impl IntoElement {
+    let ip_str = entry
+        .filter(|e| !e.resolved_ip.is_empty())
+        .map(|e| e.resolved_ip.clone())
+        .unwrap_or_else(|| crate::i18n::t("未检测").into());
+    let host_line = entry
+        .map(|e| format!("{}:{}", e.server_host, e.server_port))
+        .unwrap_or_else(|| "—".into());
+    let loc_str = entry
+        .map(|e| {
+            let s = format!("{} {}", e.country, e.city).trim().to_string();
+            if s.is_empty() { "—".into() } else { s }
+        })
+        .unwrap_or_else(|| "—".into());
+    let isp_str = entry
+        .map(|e| {
+            if e.isp_org.is_empty() {
+                "—".into()
+            } else {
+                e.isp_org.clone()
+            }
+        })
+        .unwrap_or_else(|| "—".into());
+    let rtt_str = entry
+        .and_then(|e| e.tcp_rtt_ms)
+        .map(|m| format!("TCP {} ms", m))
+        .unwrap_or_else(|| "—".into());
+    let short_badge = archetype.and_then(|a| {
+        if a.contains("专线") {
+            Some((crate::i18n::t("专线/中转"), theme::sys_indigo(), theme::tint_indigo()))
+        } else if a.contains("多跳") {
+            Some((crate::i18n::t("多跳中转"), theme::sys_amber(), theme::tint_amber()))
+        } else if a.contains("直连") {
+            Some((crate::i18n::t("直连落地"), theme::sys_green(), theme::tint_green()))
+        } else {
+            None
+        }
+    });
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .p_3p5()
+        .rounded_2xl()
+        .bg(theme::bg_group())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_secondary())
+                        .child(title.into()),
+                )
+                .children(short_badge.map(|(lbl, fg, bg)| pill_badge(lbl, fg, bg))),
+        )
+        .child(
+            div()
+                .truncate()
+                .whitespace_nowrap()
+                .font_family(mono_font())
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(ip_str),
+        )
+        .child(
+            div()
+                .truncate()
+                .whitespace_nowrap()
+                .font_family(mono_font())
+                .text_xs()
+                .text_color(theme::text_tertiary())
+                .child(host_line),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::text_secondary())
+                        .child(format!("{} · {}", loc_str, isp_str)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(mono_font())
+                        .text_color(accent)
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .bg(tint)
+                        .child(rtt_str),
+                ),
+        )
+        .children(entry.and_then(|e| e.error.clone()).map(|e| {
             div()
                 .truncate()
                 .text_xs()
