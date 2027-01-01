@@ -18,8 +18,8 @@ use netprism_core::{
     SingBoxCompiler, SubscriptionSource, SurgeModule, ThemePreset, UiFontStyle,
     apply_subscription_pipeline, default_sidebar_items, evaluate_route, export_surge_conf,
     format_node_uri, infer_node_line_tags, infer_node_region, is_info_dummy_node,
-    is_node_compilable, normalize_subscription_input, parse_sgmodule, parse_subscription_bundle,
-    strip_ansi_codes,
+    is_node_compilable, is_node_structurally_compilable, normalize_subscription_input,
+    parse_sgmodule, parse_subscription_bundle, strip_ansi_codes,
 };
 use netprism_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, RawCapturedPacket, SingBoxSupervisor, decode_hex,
@@ -5971,23 +5971,14 @@ hostname = %APPEND% api.example.com, -*.apple.com
         if self.testing_latency {
             return;
         }
-        let use_clash_api = self.config.proxy_enabled;
         let use_unified = self.config.unified_delay;
         let egress_port = self.config.mitm.egress_socks_port;
         let controller_addr = self.clash_controller_addr();
         let test_url = self.config.url_test_url.clone();
-        self.testing_latency = true;
-        self.status_banner = if use_clash_api {
-            if use_unified {
-                crate::i18n::t("正在通过统一延迟 (Unified Delay) 并发真实测速...").into()
-            } else {
-                crate::i18n::t("正在通过 Clash API 并发 URL-Test 真实延迟...").into()
-            }
-        } else {
-            crate::i18n::t("核心未启动，正在使用 TCP 握手估算延迟（启动代理后可真测 HY2/VLESS/WS）...").into()
-        };
+        let allow_paused_sub = filter_tags.is_some();
 
-        let mut targets: Vec<(String, String, String, u16, ProxyProtocol)> = Vec::new();
+        let mut targets: Vec<(String, String, ProxyProtocol)> = Vec::new();
+        let mut target_nodes: Vec<ProxyNode> = Vec::new();
         let mut skipped = 0usize;
         for n in &self.config.nodes {
             let in_filter = filter_tags
@@ -5997,20 +5988,50 @@ hostname = %APPEND% api.example.com, -*.apple.com
             if !in_filter {
                 continue;
             }
-            if !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
-                && !is_node_compilable(&self.config, n)
-            {
-                skipped += 1;
-                continue;
+            if !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+                let ok = if allow_paused_sub {
+                    is_node_structurally_compilable(n)
+                } else {
+                    is_node_compilable(&self.config, n)
+                };
+                if !ok {
+                    skipped += 1;
+                    continue;
+                }
+                target_nodes.push(n.clone());
             }
-            targets.push((n.id.clone(), n.tag.clone(), n.server.clone(), n.port, n.protocol));
+            targets.push((n.id.clone(), n.tag.clone(), n.protocol));
         }
         if targets.is_empty() {
             self.testing_latency = false;
             self.status_banner = crate::i18n::t("没有可测速的节点").into();
             return;
         }
-        self.latency_test_ids = targets.iter().map(|(id, _, _, _, _)| id.clone()).collect();
+
+        let can_reuse_live = self.config.proxy_enabled
+            && self.compiled_json == self.last_reloaded_json
+            && target_nodes
+                .iter()
+                .all(|n| self.config.is_node_source_enabled(n));
+        let singbox_bin = self.singbox_path.clone();
+        let cfg_snap = self.config.clone();
+
+        if !can_reuse_live && singbox_bin.is_none() {
+            self.testing_latency = false;
+            self.status_banner =
+                crate::i18n::t("未检测到 sing-box 内核，无法执行真实端到端延迟测速").into();
+            self.push_toast(ToastLevel::Error, self.status_banner.clone());
+            return;
+        }
+
+        self.testing_latency = true;
+        self.status_banner = if use_unified {
+            crate::i18n::t("正在通过真实代理链路执行统一延迟 (Unified Delay) 测速...").into()
+        } else {
+            crate::i18n::t("正在通过 sing-box 核心并发执行真实 URL-Test 延迟测速...").into()
+        };
+
+        self.latency_test_ids = targets.iter().map(|(id, _, _)| id.clone()).collect();
         self.latency_skipped_count = skipped;
         self.latency_done
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6018,55 +6039,137 @@ hostname = %APPEND% api.example.com, -*.apple.com
         let done_flag = Arc::clone(&self.latency_done);
 
         self.tokio_rt.spawn(async move {
+            let live_ready = can_reuse_live
+                && tokio::time::timeout(
+                    Duration::from_millis(400),
+                    TcpStream::connect(("127.0.0.1", egress_port)),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+
+            let (active_socks_port, active_api_addr, ephemeral): (
+                u16,
+                String,
+                Option<(tokio::process::Child, PathBuf)>,
+            ) = if live_ready {
+                (egress_port, controller_addr, None)
+            } else {
+                let Some(bin) = singbox_bin else {
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                let free_socks = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr().map(|a| a.port()))
+                    .ok();
+                let free_api = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr().map(|a| a.port()))
+                    .ok();
+                let (Some(p_socks), Some(p_api)) = (free_socks, free_api) else {
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                let probe_cfg = SingBoxCompiler::compile_latency_probe_config(
+                    &cfg_snap,
+                    &target_nodes,
+                    p_socks,
+                    p_api,
+                );
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let tmp_path = std::env::temp_dir()
+                    .join(format!("netprism-probe-{}-{}.json", std::process::id(), now_ms));
+                let Ok(json_str) = serde_json::to_string(&probe_cfg) else {
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                if std::fs::write(&tmp_path, json_str).is_err() {
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let mut cmd = tokio::process::Command::new(&bin);
+                cmd.args(["run", "-c"])
+                    .arg(&tmp_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    cmd.creation_flags(0x08000000);
+                }
+                let Ok(mut child) = cmd.spawn() else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                let mut ready = false;
+                for _ in 0..50 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    if TcpStream::connect(("127.0.0.1", p_socks)).await.is_ok() {
+                        ready = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !ready {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = std::fs::remove_file(&tmp_path);
+                    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                (p_socks, format!("127.0.0.1:{}", p_api), Some((child, tmp_path)))
+            };
+
             let sem = Arc::new(tokio::sync::Semaphore::new(12));
             let mut handles = Vec::new();
-            for (id, tag, host, port, proto) in targets {
+            for (id, tag, proto) in targets {
                 let res_ref = Arc::clone(&results);
                 let sem_c = Arc::clone(&sem);
-                let c_addr = controller_addr.clone();
+                let c_addr = active_api_addr.clone();
                 let t_url = test_url.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = sem_c.acquire().await;
                     let lat = match proto {
                         ProxyProtocol::Direct => Some(1),
                         ProxyProtocol::Block => None,
-                        _ if use_clash_api => {
-                            let unified = if use_unified {
-                                test_proxy_unified_delay(egress_port, &tag, &t_url, 4500)
-                                    .await
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            if let Some(ms) = unified {
-                                Some(ms)
-                            } else {
-                                match test_proxy_delay(&c_addr, &tag, &t_url, 4500).await {
-                                    Ok(ms) => Some(ms),
-                                    Err(_) => {
-                                        let fallback = "http://cp.cloudflare.com/generate_204";
-                                        if t_url != fallback {
-                                            test_proxy_delay(&c_addr, &tag, fallback, 4500).await.ok()
-                                        } else {
-                                            None
-                                        }
+                        _ if use_unified && tag.len() <= 255 => {
+                            match test_proxy_unified_delay(active_socks_port, &tag, &t_url, 4500)
+                                .await
+                            {
+                                Ok(ms) => Some(ms),
+                                Err(_) => {
+                                    let fallback = "http://cp.cloudflare.com/generate_204";
+                                    if t_url != fallback {
+                                        test_proxy_unified_delay(
+                                            active_socks_port,
+                                            &tag,
+                                            fallback,
+                                            4500,
+                                        )
+                                        .await
+                                        .ok()
+                                    } else {
+                                        None
                                     }
                                 }
                             }
                         }
-                        _ if host.is_empty() || port == 0 => None,
-                        _ => {
-                            let start = Instant::now();
-                            match tokio::time::timeout(
-                                Duration::from_millis(2500),
-                                TcpStream::connect((host.as_str(), port)),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => Some(start.elapsed().as_millis().max(1) as u32),
-                                _ => None,
+                        _ => match test_proxy_delay(&c_addr, &tag, &t_url, 4500).await {
+                            Ok(ms) => Some(ms),
+                            Err(_) => {
+                                let fallback = "http://cp.cloudflare.com/generate_204";
+                                if t_url != fallback {
+                                    test_proxy_delay(&c_addr, &tag, fallback, 4500).await.ok()
+                                } else {
+                                    None
+                                }
                             }
-                        }
+                        },
                     };
                     if let Ok(mut map) = res_ref.write() {
                         map.insert(id, lat);
@@ -6075,6 +6178,11 @@ hostname = %APPEND% api.example.com, -*.apple.com
             }
             for h in handles {
                 let _ = h.await;
+            }
+            if let Some((mut child, tmp_path)) = ephemeral {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = std::fs::remove_file(&tmp_path);
             }
             done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         });

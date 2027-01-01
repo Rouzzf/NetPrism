@@ -2712,4 +2712,40 @@ proxies:
         assert_eq!(sip[0].plugin.as_deref(), Some("obfs-local"));
         assert_eq!(sip[0].plugin_opts.as_deref(), Some("obfs=tls;obfs-host=www.bing.com"));
     }
+
+    #[test]
+    fn parses_synthetic_flowercloud_flow_mapping_proxies_with_obfs_and_udp_false() {
+        let yaml = r#"
+unified-delay: true
+ipv6: false
+dns:
+  enable: true
+  fake-ip-filter:
+    - "*.lan"
+    - "+.msftconnecttest.com"
+    - "+.relay.example.invalid"
+proxies:
+  - {name: 🇭🇰 香港高级 IEPL 专线 1, server: hk.relay.example.invalid, port: 12002, type: ss, cipher: aes-128-gcm, password: synthetic-password, plugin: obfs, plugin-opts: {mode: http, host: fake.example.com}, udp: false}
+  - {name: 🇯🇵 日本高级 IEPL 专线 1, server: jp.relay.example.invalid, port: 12012, type: ss, cipher: aes-128-gcm, password: synthetic-password, plugin: obfs, plugin-opts: {mode: http, host: fake.example.com}, udp: false}
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies:
+      - 🇭🇰 香港高级 IEPL 专线 1
+      - 🇯🇵 日本高级 IEPL 专线 1
+rules:
+  - MATCH,Proxies
+"#;
+        let bundle = parse_subscription_bundle(yaml).unwrap();
+        assert_eq!(bundle.nodes.len(), 2);
+        for n in &bundle.nodes {
+            assert_eq!(n.protocol, ProxyProtocol::Shadowsocks);
+            assert_eq!(n.plugin.as_deref(), Some("obfs-local"));
+            assert_eq!(
+                n.plugin_opts.as_deref(),
+                Some("obfs=http;obfs-host=fake.example.com")
+            );
+            assert!(!n.udp);
+        }
+    }
 }

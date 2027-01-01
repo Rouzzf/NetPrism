@@ -101,6 +101,142 @@ impl SingBoxCompiler {
         root.insert("experimental".into(), Value::Object(experimental));
         Value::Object(root)
     }
+
+    /// Compiles a minimal, ultra-fast `sing-box` 1.14 config strictly for real end-to-end
+    /// latency probing (Unified Delay / URL-Test) — works even when the main proxy is OFF
+    /// or when testing nodes from a currently paused subscription.
+    pub fn compile_latency_probe_config(
+        config: &AppConfig,
+        target_nodes: &[ProxyNode],
+        socks_port: u16,
+        clash_api_port: u16,
+    ) -> Value {
+        let mut probe_nodes: Vec<ProxyNode> = Vec::new();
+        let mut seen_tags: HashSet<String> = HashSet::new();
+
+        for n in target_nodes {
+            if matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+                continue;
+            }
+            if !is_node_structurally_compilable(n) {
+                continue;
+            }
+            if seen_tags.insert(n.tag.clone()) {
+                probe_nodes.push(n.clone());
+            }
+        }
+
+        // Pull in any `detour` target nodes referenced by probe nodes from `config.nodes`.
+        let mut idx = 0usize;
+        while idx < probe_nodes.len() {
+            let detour_opt = probe_nodes[idx]
+                .detour
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "DIRECT" && *s != "BLOCK")
+                .map(str::to_string);
+            idx += 1;
+            if let Some(dt_tag) = detour_opt {
+                if !seen_tags.contains(&dt_tag) {
+                    if let Some(dep) = config.nodes.iter().find(|c| c.tag == dt_tag) {
+                        if !matches!(dep.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                            && is_node_structurally_compilable(dep)
+                            && seen_tags.insert(dep.tag.clone())
+                        {
+                            probe_nodes.push(dep.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let probe_tags: Vec<String> = probe_nodes.iter().map(|n| n.tag.clone()).collect();
+        let mut probe_cfg = config.clone();
+        probe_cfg.nodes = probe_nodes.clone();
+        probe_cfg.policy_groups = Vec::new();
+
+        let mut endpoints: Vec<Value> = Vec::new();
+        let mut outbounds: Vec<Value> = Vec::new();
+        let mut users: Vec<Value> = Vec::new();
+        let mut rules: Vec<Value> = Vec::new();
+        let mut emitted: HashSet<String> = HashSet::new();
+
+        for node in &probe_nodes {
+            if !emitted.insert(node.tag.clone()) {
+                continue;
+            }
+            let detour_tag = valid_detour_for_node(node, &probe_cfg, &probe_tags);
+            if node.protocol == ProxyProtocol::WireGuard {
+                if let Some(ep) = compile_wireguard_endpoint(node, detour_tag) {
+                    endpoints.push(ep);
+                } else {
+                    continue;
+                }
+            } else {
+                outbounds.push(compile_node(node, detour_tag));
+            }
+            users.push(json!({
+                "username": node.tag,
+                "password": "np"
+            }));
+            rules.push(json!({
+                "inbound": ["mitm-egress-in"],
+                "auth_user": [node.tag],
+                "outbound": node.tag
+            }));
+        }
+
+        outbounds.push(json!({ "type": "direct", "tag": "DIRECT" }));
+        users.push(json!({ "username": "DIRECT", "password": "np" }));
+        rules.push(json!({
+            "inbound": ["mitm-egress-in"],
+            "auth_user": ["DIRECT"],
+            "outbound": "DIRECT"
+        }));
+
+        let mut root = Map::new();
+        root.insert("log".into(), json!({ "level": "error" }));
+        root.insert(
+            "dns".into(),
+            json!({
+                "servers": [{ "tag": "dns-bootstrap", "type": "local" }],
+                "final": "dns-bootstrap",
+                "strategy": config.dns.strategy.as_singbox_str()
+            }),
+        );
+        root.insert(
+            "inbounds".into(),
+            json!([{
+                "type": "socks",
+                "tag": "mitm-egress-in",
+                "listen": "127.0.0.1",
+                "listen_port": socks_port,
+                "users": users
+            }]),
+        );
+        if !endpoints.is_empty() {
+            root.insert("endpoints".into(), json!(endpoints));
+        }
+        root.insert("outbounds".into(), json!(outbounds));
+        root.insert(
+            "route".into(),
+            json!({
+                "default_domain_resolver": "dns-bootstrap",
+                "auto_detect_interface": true,
+                "rules": rules,
+                "final": "DIRECT"
+            }),
+        );
+        root.insert(
+            "experimental".into(),
+            json!({
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", clash_api_port)
+                }
+            }),
+        );
+        Value::Object(root)
+    }
 }
 
 /// Validates and normalizes a Curve25519 key (Reality `public_key` or WireGuard keys).
@@ -217,13 +353,11 @@ fn is_valid_dns_domain(raw: &str) -> bool {
     })
 }
 
-/// Explains why a `ProxyNode` cannot be compiled into `sing-box` (or `None` if valid).
-pub fn node_incompatibility_reason(config: &AppConfig, node: &ProxyNode) -> Option<&'static str> {
+/// Validates whether a single `ProxyNode` has valid protocol/key structure for `sing-box`
+/// regardless of whether its subscription is currently toggled on or off.
+pub fn node_structural_incompatibility_reason(node: &ProxyNode) -> Option<&'static str> {
     if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
         return None;
-    }
-    if !config.is_node_source_enabled(node) {
-        return Some("订阅已停用");
     }
     if is_info_dummy_node(&node.tag) {
         return Some("信息占位节点");
@@ -274,6 +408,21 @@ pub fn node_incompatibility_reason(config: &AppConfig, node: &ProxyNode) -> Opti
         _ => {}
     }
     None
+}
+
+pub fn is_node_structurally_compilable(node: &ProxyNode) -> bool {
+    node_structural_incompatibility_reason(node).is_none()
+}
+
+/// Explains why a `ProxyNode` cannot be compiled into `sing-box` (or `None` if valid).
+pub fn node_incompatibility_reason(config: &AppConfig, node: &ProxyNode) -> Option<&'static str> {
+    if matches!(node.protocol, ProxyProtocol::Direct | ProxyProtocol::Block) {
+        return None;
+    }
+    if !config.is_node_source_enabled(node) {
+        return Some("订阅已停用");
+    }
+    node_structural_incompatibility_reason(node)
 }
 
 /// Validates whether a single `ProxyNode` can be compiled cleanly into `sing-box`.
@@ -694,6 +843,56 @@ fn build_inbounds(config: &AppConfig, valid_outbounds: &[String]) -> Vec<Value> 
     inbounds
 }
 
+fn compile_wireguard_endpoint(node: &ProxyNode, detour_tag: Option<&str>) -> Option<Value> {
+    let mut local_addrs: Vec<String> = Vec::new();
+    for raw in node
+        .wg_local_address
+        .as_deref()
+        .unwrap_or("172.16.0.2/32")
+        .split(',')
+    {
+        if let Some(cidr) = normalize_cidr(raw) {
+            if !local_addrs.contains(&cidr) {
+                local_addrs.push(cidr);
+            }
+        }
+    }
+    if local_addrs.is_empty() {
+        local_addrs.push("172.16.0.2/32".to_string());
+    }
+    let peer_pk_raw = node
+        .wg_peer_public_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
+        .unwrap_or("");
+    let (Some(priv_key), Some(peer_pk)) = (
+        normalize_curve25519_key(&node.password_or_uuid, false),
+        normalize_curve25519_key(peer_pk_raw, false),
+    ) else {
+        return None;
+    };
+    let mut ep = Map::new();
+    ep.insert("type".into(), json!("wireguard"));
+    ep.insert("tag".into(), json!(node.tag));
+    ep.insert("address".into(), json!(local_addrs));
+    ep.insert("private_key".into(), json!(priv_key));
+    ep.insert(
+        "peers".into(),
+        json!([{
+            "address": node.server,
+            "port": node.port,
+            "public_key": peer_pk,
+            "allowed_ips": ["0.0.0.0/0", "::/0"]
+        }]),
+    );
+    ep.insert("mtu".into(), json!(node.wg_mtu.unwrap_or(1280).clamp(1280, 1500)));
+    if let Some(dt) = detour_tag {
+        ep.insert("detour".into(), json!(dt));
+    }
+    Some(Value::Object(ep))
+}
+
 fn build_endpoints(
     config: &AppConfig,
     valid_outbounds: &[String],
@@ -707,53 +906,10 @@ fn build_endpoints(
         if !emitted_tags.insert(node.tag.clone()) {
             continue;
         }
-        let mut local_addrs: Vec<String> = Vec::new();
-        for raw in node
-            .wg_local_address
-            .as_deref()
-            .unwrap_or("172.16.0.2/32")
-            .split(',')
-        {
-            if let Some(cidr) = normalize_cidr(raw) {
-                if !local_addrs.contains(&cidr) {
-                    local_addrs.push(cidr);
-                }
-            }
+        let dt = valid_detour_for_node(node, config, valid_outbounds);
+        if let Some(ep) = compile_wireguard_endpoint(node, dt) {
+            endpoints.push(ep);
         }
-        if local_addrs.is_empty() {
-            local_addrs.push("172.16.0.2/32".to_string());
-        }
-        let peer_pk_raw = node
-            .wg_peer_public_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| (!node.method_or_flow.trim().is_empty()).then_some(node.method_or_flow.as_str()))
-            .unwrap_or("");
-        let (Some(priv_key), Some(peer_pk)) = (
-            normalize_curve25519_key(&node.password_or_uuid, false),
-            normalize_curve25519_key(peer_pk_raw, false),
-        ) else {
-            continue;
-        };
-        let mut ep = Map::new();
-        ep.insert("type".into(), json!("wireguard"));
-        ep.insert("tag".into(), json!(node.tag));
-        ep.insert("address".into(), json!(local_addrs));
-        ep.insert("private_key".into(), json!(priv_key));
-        ep.insert(
-            "peers".into(),
-            json!([{
-                "address": node.server,
-                "port": node.port,
-                "public_key": peer_pk,
-                "allowed_ips": ["0.0.0.0/0", "::/0"]
-            }]),
-        );
-        ep.insert("mtu".into(), json!(node.wg_mtu.unwrap_or(1280).clamp(1280, 1500)));
-        if let Some(dt) = valid_detour_for_node(node, config, valid_outbounds) {
-            ep.insert("detour".into(), json!(dt));
-        }
-        endpoints.push(Value::Object(ep));
     }
     endpoints
 }
@@ -3400,6 +3556,74 @@ mod tests {
         assert!(
             out.status.success(),
             "sing-box check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn live_singbox_check_latency_probe_config_includes_disabled_sub_and_independent_cache() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.subscriptions.push(crate::model::SubscriptionSource {
+            id: "sub-paused".into(),
+            name: "Paused Airport".into(),
+            url: "https://sub.example.invalid/clash.yaml".into(),
+            last_updated: "00:00:00".into(),
+            last_updated_unix: 0,
+            node_count: 1,
+            upload_bytes: 0,
+            download_bytes: 0,
+            total_bytes: 0,
+            expire_unix: 0,
+            update_interval_hours: 0,
+            home_url: None,
+            include_regex: None,
+            exclude_regex: None,
+            rename_from: None,
+            rename_to: None,
+            enabled: false, // paused!
+            is_local: false,
+            raw_file_path: None,
+        });
+
+        let mut ss = ProxyNode::direct();
+        ss.id = "ss-probe".into();
+        ss.tag = "🇭🇰 香港测试 IEPL 1".into();
+        ss.protocol = ProxyProtocol::Shadowsocks;
+        ss.server = "relay.example.invalid".into();
+        ss.port = 10011;
+        ss.method_or_flow = "aes-128-gcm".into();
+        ss.password_or_uuid = "synthetic-probe-pass".into();
+        ss.plugin = Some("obfs".into());
+        ss.plugin_opts = Some("obfs=http;obfs-host=fake.example.com".into());
+        ss.udp = false;
+        ss.source_id = Some("sub-paused".into());
+
+        let probe = SingBoxCompiler::compile_latency_probe_config(&cfg, &[ss], 18991, 19991);
+        assert_eq!(probe["route"]["default_domain_resolver"], "dns-bootstrap");
+        let obs = probe["outbounds"].as_array().unwrap();
+        let ss_j = obs.iter().find(|o| o["tag"] == "🇭🇰 香港测试 IEPL 1").unwrap();
+        assert_eq!(ss_j["plugin"], "obfs-local");
+        assert_eq!(ss_j["plugin_opts"], "obfs=http;obfs-host=fake.example.com");
+        assert_eq!(ss_j["network"], "tcp");
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sing-box");
+        if !bin.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "netprism-probe-check-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&probe).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&tmp)
+            .output()
+            .expect("run sing-box check");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "probe sing-box check failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

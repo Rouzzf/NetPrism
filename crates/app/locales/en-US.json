@@ -1602,5 +1602,9 @@
   "读取文件失败: {0}": "Failed to read file: {0}",
   "重载文件": "Reload File",
   "阿里 DoT": "AliDNS DoT",
-  "订阅原始配置": "Subscription Source"
+  "订阅原始配置": "Subscription Source",
+  "未检测到 sing-box 内核，无法执行真实端到端延迟测速": "sing-box core not found; cannot run real end-to-end latency probes",
+  "正在通过 sing-box 核心并发执行真实 URL-Test 延迟测速...": "Running real end-to-end URL-Test latency probes via sing-box...",
+  "正在通过真实代理链路执行统一延迟 (Unified Delay) 测速...": "Running real end-to-end Unified Delay probes through proxy tunnels...",
+  "需重新导入或更新（缺 obfs 插件）": "Re-import or update required (missing obfs plugin)"
 }

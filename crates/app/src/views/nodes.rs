@@ -273,6 +273,13 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             let sid_rev = s.id.clone();
                             let is_local = s.is_local;
                             let is_filtered = sub_filter.as_deref() == Some(s.id.as_str());
+                            let missing_legacy_obfs = s.raw_file_path.is_none()
+                                && app.config.nodes.iter().any(|n| {
+                                    n.source_id.as_deref() == Some(s.id.as_str())
+                                        && n.protocol == ProxyProtocol::Shadowsocks
+                                        && n.plugin.is_none()
+                                        && !n.udp
+                                });
                             let total = s.total_bytes;
                             let used = s.upload_bytes.saturating_add(s.download_bytes);
                             let ratio = if total > 0 {
@@ -369,7 +376,14 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                             } else {
                                                                 theme::tint_blue()
                                                             },
-                                                        )),
+                                                        ))
+                                                        .children(missing_legacy_obfs.then(|| {
+                                                            pill_badge(
+                                                                crate::i18n::t("需重新导入或更新（缺 obfs 插件）"),
+                                                                theme::sys_amber(),
+                                                                theme::tint_amber(),
+                                                            )
+                                                        })),
                                                 )
                                                 .child(
                                                     div()

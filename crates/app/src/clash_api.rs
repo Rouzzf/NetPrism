@@ -205,33 +205,160 @@ fn percent_encode_component(input: &str) -> String {
         .collect()
 }
 
-/// Parses host, port, and path from an `http://` URL for keep-alive Unified Delay testing.
-fn parse_unified_delay_target(test_url: &str) -> (String, u16, String) {
+/// Parses `(is_https, host, port, path)` from an `http://` or `https://` URL for keep-alive Unified Delay testing.
+fn parse_unified_delay_target(test_url: &str) -> (bool, String, u16, String) {
     let trimmed = test_url.trim();
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        let (hostport, path) = match rest.split_once('/') {
-            Some((hp, p)) => (hp, format!("/{}", p)),
-            None => (rest, "/generate_204".to_string()),
-        };
-        let (host, port) = if let Some((h, p)) = hostport.rsplit_once(':') {
-            if let Ok(port) = p.parse::<u16>() {
-                (h.trim_matches(['[', ']']).to_string(), port)
-            } else {
-                (hostport.trim_matches(['[', ']']).to_string(), 80)
-            }
+    let (is_https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return (false, "www.gstatic.com".to_string(), 80, "/generate_204".to_string());
+    };
+    let (hostport, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{}", p)),
+        None => (rest, "/generate_204".to_string()),
+    };
+    let (host, port) = if let Some((h, p)) = hostport.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            (h.trim_matches(['[', ']']).to_string(), port)
         } else {
-            (hostport.trim_matches(['[', ']']).to_string(), 80)
-        };
-        if !host.is_empty() {
-            return (host, port, path);
+            (hostport.trim_matches(['[', ']']).to_string(), default_port)
         }
+    } else {
+        (hostport.trim_matches(['[', ']']).to_string(), default_port)
+    };
+    if !host.is_empty() {
+        (is_https, host, port, path)
+    } else {
+        (false, "www.gstatic.com".to_string(), 80, "/generate_204".to_string())
     }
-    ("www.gstatic.com".to_string(), 80, "/generate_204".to_string())
 }
 
-/// Measures true Clash/Mihomo-style **Unified Delay** over a single keep-alive HTTP/1.1 stream
-/// routed through `mitm-egress-in` SOCKS5 with `auth_user = proxy_tag`.
-/// Sends Request #1 to complete TCP + proxy protocol handshake, then times Request #2 on the
+/// Strictly validates an HTTP status code returned by a latency probe target.
+/// For `/generate_204` endpoints, ONLY `204 No Content` counts as reachable (rejecting
+/// hijack/error pages from domestic relays). Otherwise requires `200..400`.
+fn is_valid_probe_status(path: &str, status: u16) -> bool {
+    if path.contains("204") {
+        status == 204
+    } else {
+        (200..400).contains(&status)
+    }
+}
+
+async fn unified_delay_over_stream<S>(stream: &mut S, host: &str, path: &str) -> Result<u32>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let req1 = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: keep-alive\r\n\r\n",
+        path, host
+    );
+    stream.write_all(req1.as_bytes()).await?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            anyhow::bail!("EOF during unified-delay warmup");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16384 {
+            anyhow::bail!("warmup response header too large");
+        }
+    };
+    let head1 = String::from_utf8_lossy(&buf[..header_end]);
+    let status1 = head1
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !is_valid_probe_status(path, status1) {
+        anyhow::bail!("warmup unexpected HTTP {}", status1);
+    }
+    let server_close = head1.lines().any(|l| {
+        l.split_once(':')
+            .map(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("connection")
+                    && v.trim().eq_ignore_ascii_case("close")
+            })
+            .unwrap_or(false)
+    });
+    if server_close {
+        // Server refused keep-alive; bail so caller retries a keep-alive endpoint
+        // rather than returning a cold-handshake number masquerading as Unified Delay.
+        anyhow::bail!("probe target closed connection on warmup");
+    }
+    let content_len = head1
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if content_len > 65536 {
+        anyhow::bail!("warmup body too large for keep-alive probe");
+    }
+    let already = buf.len().saturating_sub(header_end);
+    let mut remaining = content_len.saturating_sub(already);
+    while remaining > 0 {
+        let to_read = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await?;
+        if n == 0 {
+            anyhow::bail!("EOF draining warmup body");
+        }
+        remaining -= n;
+    }
+
+    // Request #2 on the exact same warm keep-alive tunnel = true Unified Delay RTT.
+    let req2 = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: close\r\n\r\n",
+        path, host
+    );
+    let t2 = std::time::Instant::now();
+    stream.write_all(req2.as_bytes()).await?;
+
+    let mut buf2 = Vec::with_capacity(1024);
+    let head2_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            anyhow::bail!("EOF during unified-delay probe");
+        }
+        buf2.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf2.len() > 16384 {
+            anyhow::bail!("probe response header too large");
+        }
+    };
+    let rtt_ms = t2.elapsed().as_millis().max(1) as u32;
+    let head2 = String::from_utf8_lossy(&buf2[..head2_end]);
+    let status2 = head2
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !is_valid_probe_status(path, status2) {
+        anyhow::bail!("probe unexpected HTTP {}", status2);
+    }
+    Ok(rtt_ms)
+}
+
+/// Measures true Clash/Mihomo-style **Unified Delay** over a single keep-alive HTTP/1.1 or
+/// HTTPS stream routed through `mitm-egress-in` SOCKS5 with `auth_user = proxy_tag`.
+/// Sends Request #1 to complete TCP + proxy (+ TLS) handshake, then times Request #2 on the
 /// exact same tunnel so cold handshake overhead is eliminated.
 pub async fn test_proxy_unified_delay(
     egress_socks_port: u16,
@@ -239,120 +366,24 @@ pub async fn test_proxy_unified_delay(
     test_url: &str,
     timeout_ms: u32,
 ) -> Result<u32> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if proxy_tag.len() > 255 {
         anyhow::bail!("proxy tag exceeds SOCKS5 username limit");
     }
-    let (host, port, path) = parse_unified_delay_target(test_url);
+    let (is_https, host, port, path) = parse_unified_delay_target(test_url);
     let total_timeout = Duration::from_millis(timeout_ms.max(1500) as u64);
 
     tokio::time::timeout(total_timeout, async move {
         let mut stream =
             socks5_connect_with_auth(egress_socks_port, proxy_tag, &host, port, total_timeout)
                 .await?;
-
-        let req1 = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: keep-alive\r\n\r\n",
-            path, host
-        );
-        let t1 = std::time::Instant::now();
-        stream.write_all(req1.as_bytes()).await?;
-
-        let mut buf = Vec::with_capacity(2048);
-        let mut tmp = [0u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                anyhow::bail!("EOF during unified-delay warmup");
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            if buf.len() > 16384 {
-                anyhow::bail!("warmup response header too large");
-            }
-        };
-        let req1_ms = t1.elapsed().as_millis().max(1) as u32;
-        let head1 = String::from_utf8_lossy(&buf[..header_end]);
-        let status1 = head1
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        if status1 == 0 || status1 >= 500 {
-            anyhow::bail!("warmup HTTP {}", status1);
+        if is_https {
+            let connector = netprism_mitm::ca::client_tls_connector();
+            let sni = rustls::pki_types::ServerName::try_from(host.clone())?;
+            let mut tls = connector.connect(sni, stream).await?;
+            unified_delay_over_stream(&mut tls, &host, &path).await
+        } else {
+            unified_delay_over_stream(&mut stream, &host, &path).await
         }
-        let server_close = head1.lines().any(|l| {
-            l.split_once(':')
-                .map(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("connection")
-                        && v.trim().eq_ignore_ascii_case("close")
-                })
-                .unwrap_or(false)
-        });
-        if server_close {
-            return Ok(req1_ms);
-        }
-        let content_len = head1
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        if content_len > 65536 {
-            return Ok(req1_ms);
-        }
-        let already = buf.len().saturating_sub(header_end);
-        let mut remaining = content_len.saturating_sub(already);
-        while remaining > 0 {
-            let to_read = remaining.min(tmp.len());
-            let n = stream.read(&mut tmp[..to_read]).await?;
-            if n == 0 {
-                return Ok(req1_ms);
-            }
-            remaining -= n;
-        }
-
-        // Request #2 on the exact same warm keep-alive tunnel = true Unified Delay RTT.
-        let req2 = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NetPrism/2.4\r\nConnection: close\r\n\r\n",
-            path, host
-        );
-        let t2 = std::time::Instant::now();
-        stream.write_all(req2.as_bytes()).await?;
-
-        let mut buf2 = Vec::with_capacity(1024);
-        let head2_end = loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                anyhow::bail!("EOF during unified-delay probe");
-            }
-            buf2.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            if buf2.len() > 16384 {
-                anyhow::bail!("probe response header too large");
-            }
-        };
-        let rtt_ms = t2.elapsed().as_millis().max(1) as u32;
-        let head2 = String::from_utf8_lossy(&buf2[..head2_end]);
-        let status2 = head2
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        if status2 == 0 || status2 >= 500 {
-            anyhow::bail!("probe HTTP {}", status2);
-        }
-        Ok(rtt_ms)
     })
     .await?
 }
@@ -1233,15 +1264,35 @@ mod tests {
     fn parses_unified_delay_urls() {
         assert_eq!(
             parse_unified_delay_target("http://www.gstatic.com/generate_204"),
-            ("www.gstatic.com".into(), 80, "/generate_204".into())
+            (false, "www.gstatic.com".into(), 80, "/generate_204".into())
         );
         assert_eq!(
             parse_unified_delay_target("http://cp.cloudflare.com:8080/test"),
-            ("cp.cloudflare.com".into(), 8080, "/test".into())
+            (false, "cp.cloudflare.com".into(), 8080, "/test".into())
         );
         assert_eq!(
-            parse_unified_delay_target("https://example.com/204"),
-            ("www.gstatic.com".into(), 80, "/generate_204".into())
+            parse_unified_delay_target("https://www.gstatic.com/generate_204"),
+            (true, "www.gstatic.com".into(), 443, "/generate_204".into())
         );
+        assert_eq!(
+            parse_unified_delay_target(""),
+            (false, "www.gstatic.com".into(), 80, "/generate_204".into())
+        );
+    }
+
+    #[test]
+    fn strictly_validates_probe_http_status_codes() {
+        assert!(is_valid_probe_status("/generate_204", 204));
+        assert!(!is_valid_probe_status("/generate_204", 200));
+        assert!(!is_valid_probe_status("/generate_204", 400));
+        assert!(!is_valid_probe_status("/generate_204", 403));
+        assert!(!is_valid_probe_status("/generate_204", 404));
+        assert!(!is_valid_probe_status("/generate_204", 500));
+        assert!(!is_valid_probe_status("/generate_204", 502));
+        assert!(!is_valid_probe_status("/generate_204", 504));
+        assert!(is_valid_probe_status("/health", 200));
+        assert!(is_valid_probe_status("/health", 302));
+        assert!(!is_valid_probe_status("/health", 403));
+        assert!(!is_valid_probe_status("/health", 502));
     }
 }
