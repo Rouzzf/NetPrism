@@ -1695,6 +1695,8 @@ pub struct AppConfig {
     pub rule_preset: RulePresetProfile,
     #[serde(default)]
     pub ruleset_last_synced: Option<String>,
+    #[serde(default)]
+    pub schema_version: u32,
 }
 
 fn default_ponte_port() -> u16 {
@@ -2102,6 +2104,7 @@ impl AppConfig {
             override_script: String::new(),
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
+            schema_version: 2,
         }
     }
 
@@ -2478,18 +2481,10 @@ impl AppConfig {
         Self::rules_for_preset(RulePresetProfile::FineGrained)
     }
 
-    /// Clean default configuration for real end users (zero fake demo nodes, practical built-in rules).
+    /// Clean default configuration for real end users (zero fake demo nodes/modules/mocks, practical built-in rules).
     pub fn clean_default() -> Self {
         let mut dns = DnsConfig::default();
         dns.hosts.clear();
-
-        let modules: Vec<SurgeModule> = Self::default_modules()
-            .into_iter()
-            .map(|mut m| {
-                m.enabled = false;
-                m
-            })
-            .collect();
 
         Self {
             proxy_enabled: false,
@@ -2536,9 +2531,9 @@ impl AppConfig {
                 },
             ],
             subscriptions: Vec::new(),
-            rewrite_enabled: true,
+            rewrite_enabled: false,
             breakpoint_rules: Vec::new(),
-            modules,
+            modules: Vec::new(),
             theme_light: false,
             allow_lan: false,
             ponte_enabled: false,
@@ -2549,6 +2544,7 @@ impl AppConfig {
             override_script: String::new(),
             rule_preset: RulePresetProfile::FineGrained,
             ruleset_last_synced: None,
+            schema_version: 2,
         }
     }
 
@@ -2740,6 +2736,125 @@ impl AppConfig {
             });
         if is_old_default_rules {
             config.route_rules = Self::builtin_practical_rules();
+        }
+
+        // One-time v1 -> v2 clean migration: strip legacy airport/demo policy groups (e.g. 自动选择,
+        // 故障转移, Game-Lines, Auto-Fastest), dummy info nodes, and pre-filled demo clutter while
+        // preserving real user nodes and subscriptions.
+        let mut migrated = false;
+        if config.schema_version < 2 {
+            let prev_proxy_selected = config
+                .policy_groups
+                .iter()
+                .find(|g| g.tag == "Proxy")
+                .map(|g| g.selected.clone());
+
+            config.nodes.retain(|n| {
+                matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                    || !is_info_dummy_node(&n.tag)
+            });
+
+            let enabled_node_tags: Vec<String> = config
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block)
+                        && config.is_node_source_enabled(n)
+                })
+                .map(|n| n.tag.clone())
+                .collect();
+
+            let mut proxy_members: Vec<String> = vec!["Auto".into()];
+            for (region, _) in config.dynamic_region_groups() {
+                let rt = region.auto_tag.to_string();
+                if !proxy_members.contains(&rt) {
+                    proxy_members.push(rt);
+                }
+            }
+            for nt in &enabled_node_tags {
+                if !proxy_members.contains(nt) {
+                    proxy_members.push(nt.clone());
+                }
+            }
+            proxy_members.push("DIRECT".into());
+
+            let auto_members = if enabled_node_tags.is_empty() {
+                vec!["DIRECT".into()]
+            } else {
+                enabled_node_tags.clone()
+            };
+
+            let proxy_selected = prev_proxy_selected
+                .filter(|s| proxy_members.contains(s))
+                .unwrap_or_else(|| "Auto".into());
+
+            config.policy_groups = vec![
+                PolicyGroup {
+                    id: "grp-proxy".into(),
+                    tag: "Proxy".into(),
+                    kind: PolicyGroupKind::Select,
+                    members: proxy_members,
+                    selected: proxy_selected,
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+                PolicyGroup {
+                    id: "grp-auto".into(),
+                    tag: "Auto".into(),
+                    kind: PolicyGroupKind::UrlTest,
+                    members: auto_members.clone(),
+                    selected: auto_members[0].clone(),
+                    test_url: default_test_url(),
+                    include_filter: None,
+                    exclude_filter: None,
+                    interval_secs: default_group_interval_secs(),
+                    tolerance_ms: default_group_tolerance_ms(),
+                },
+            ];
+
+            config.modules.retain(|m| {
+                !matches!(
+                    m.id.as_str(),
+                    "mod-adblock" | "mod-game-cdn" | "mod-ai" | "mod-dev-headers"
+                )
+            });
+            config.rewrite_rules.retain(|r| {
+                !matches!(r.id.as_str(), "rw-mock-config" | "rw-debug-header" | "rw-resp-hdr")
+                    && r.path_contains != "/mock/config"
+            });
+            config.cron_scripts.retain(|c| c.id != "cron-heartbeat");
+            if config.rewrite_rules.is_empty() {
+                config.rewrite_enabled = false;
+            }
+            config
+                .breakpoint_rules
+                .retain(|b| b.id != "bp-mock-sample");
+            config
+                .app_rules
+                .retain(|a| !matches!(a.id.as_str(), "rule-game-a" | "rule-game-b"));
+            config
+                .dns
+                .hosts
+                .retain(|h| !h.domain.trim().eq_ignore_ascii_case("dev.local"));
+            if config.route_rules.iter().any(|r| r.source_id.is_some())
+                || config.route_rules.len() > 80
+            {
+                config.route_rules = Self::rules_for_preset(config.rule_preset);
+            }
+            config.sanitize_references(None);
+            config.schema_version = 2;
+            migrated = true;
+        }
+
+        // Always keep urltest/fallback interval <= idle_timeout safe for sing-box 1.12+.
+        for g in &mut config.policy_groups {
+            g.interval_secs = g.interval_secs.clamp(30, 1800);
+        }
+        if migrated {
+            let _ = config.save_to_file(path);
         }
         Ok(config)
     }
@@ -3372,6 +3487,76 @@ mod tests {
         assert!(!loaded.policy_groups.iter().any(|g| g.tag == "Game-Lines" || g.tag == "Auto-Fastest"));
         assert!(loaded.policy_groups.iter().any(|g| g.tag == "Proxy"));
         assert!(loaded.policy_groups.iter().any(|g| g.tag == "Auto"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v1_config_stripping_airport_groups_and_demo_clutter() {
+        let mut old = AppConfig::sample_default();
+        old.schema_version = 0;
+        let mut real_node = ProxyNode::direct();
+        real_node.id = "real-hk".into();
+        real_node.tag = "HK-Real-01".into();
+        real_node.protocol = ProxyProtocol::Trojan;
+        real_node.server = "hk.real-airport.org".into();
+        real_node.port = 443;
+        real_node.password_or_uuid = "secret".into();
+        old.nodes.push(real_node);
+        let mut dummy = ProxyNode::direct();
+        dummy.id = "dummy-1".into();
+        dummy.tag = "剩余流量：888GB".into();
+        dummy.protocol = ProxyProtocol::Trojan;
+        dummy.server = "info.real-airport.org".into();
+        dummy.port = 443;
+        old.nodes.push(dummy);
+        old.policy_groups.push(PolicyGroup {
+            id: "grp-air-auto".into(),
+            tag: "自动选择".into(),
+            kind: PolicyGroupKind::UrlTest,
+            members: vec!["HK-Real-01".into()],
+            selected: "HK-Real-01".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 3600,
+            tolerance_ms: 50,
+        });
+        old.policy_groups.push(PolicyGroup {
+            id: "grp-air-fb".into(),
+            tag: "故障转移".into(),
+            kind: PolicyGroupKind::Fallback,
+            members: vec!["HK-Real-01".into()],
+            selected: "HK-Real-01".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 3600,
+            tolerance_ms: 50,
+        });
+        old.rewrite_enabled = true;
+
+        let dir = std::env::temp_dir().join(format!("netprism-v2-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        old.save_to_file(&p).unwrap();
+
+        let loaded = AppConfig::load_from_file(&p).unwrap();
+        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.policy_groups.len(), 2);
+        assert!(loaded.policy_groups.iter().any(|g| g.tag == "Proxy"));
+        assert!(loaded.policy_groups.iter().any(|g| g.tag == "Auto"));
+        assert!(!loaded.policy_groups.iter().any(|g| g.tag == "自动选择" || g.tag == "故障转移"));
+        assert!(loaded.modules.is_empty());
+        assert!(loaded.rewrite_rules.is_empty());
+        assert!(!loaded.rewrite_enabled);
+        assert!(loaded.breakpoint_rules.is_empty());
+        assert!(loaded.dns.hosts.is_empty());
+        assert!(loaded.nodes.iter().any(|n| n.tag == "HK-Real-01"));
+        assert!(!loaded.nodes.iter().any(|n| n.tag.contains("剩余流量")));
+        let proxy_g = loaded.policy_groups.iter().find(|g| g.tag == "Proxy").unwrap();
+        assert!(proxy_g.members.contains(&"HK-Real-01".to_string()));
+        let auto_g = loaded.policy_groups.iter().find(|g| g.tag == "Auto").unwrap();
+        assert!(auto_g.members.contains(&"HK-Real-01".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

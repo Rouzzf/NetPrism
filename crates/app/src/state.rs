@@ -875,7 +875,7 @@ impl NetPrismApp {
         let cron_script_input = cx.new(|cx| {
             TextField::new(
                 "JS 代码 (支持 $persistentStore / $notification.post / console.log)",
-                r#"const n = Number($persistentStore.read("runs") || "0") + 1; $persistentStore.write(String(n), "runs"); console.log("ok #" + n); $done();"#,
+                "",
                 cx,
             )
             .multiline_paste(true)
@@ -894,7 +894,7 @@ impl NetPrismApp {
         });
         let w_dns_lab = cx.entity().downgrade();
         let dns_lab_domain_input = cx.new(|cx| {
-            TextField::new("输入域名，例如 github.com", "github.com", cx).with_submit(
+            TextField::new("输入域名，例如 github.com", "", cx).with_submit(
                 move |_, _, cx| {
                     let _ = w_dns_lab.update(cx, |app, cx| {
                         app.run_dns_lab_now(cx);
@@ -905,7 +905,7 @@ impl NetPrismApp {
         });
         let w_tls = cx.entity().downgrade();
         let tls_host_input = cx.new(|cx| {
-            TextField::new("输入域名或 host:port，例如 github.com:443", "github.com:443", cx)
+            TextField::new("输入域名或 host:port，例如 github.com:443", "", cx)
                 .with_submit(move |_, _, cx| {
                     let _ = w_tls.update(cx, |app, cx| {
                         app.run_tls_inspect_now(cx);
@@ -915,7 +915,7 @@ impl NetPrismApp {
         });
         let w_scan = cx.entity().downgrade();
         let scan_host_input = cx.new(|cx| {
-            TextField::new("目标 IP 或域名，例如 127.0.0.1", "127.0.0.1", cx).with_submit(
+            TextField::new("目标 IP 或域名，例如 127.0.0.1", "", cx).with_submit(
                 move |_, _, cx| {
                     let _ = w_scan.update(cx, |app, cx| {
                         app.run_port_scan_now(cx);
@@ -924,10 +924,10 @@ impl NetPrismApp {
                 },
             )
         });
-        let scan_ports_input = cx.new(|cx| TextField::new("端口列表，如 22,80,443,3306,5432,6379,7890,8080", "22,80,443,3000,3306,5432,6379,7890,8080,8443,9090,18888", cx));
+        let scan_ports_input = cx.new(|cx| TextField::new("端口列表，如 22,80,443,3306,5432,6379,7890,8080", "", cx));
         let w_trace = cx.entity().downgrade();
         let trace_host_input = cx.new(|cx| {
-            TextField::new("路由追踪目标，例如 1.1.1.1", "1.1.1.1", cx).with_submit(
+            TextField::new("路由追踪目标，例如 1.1.1.1", "", cx).with_submit(
                 move |_, _, cx| {
                     let _ = w_trace.update(cx, |app, cx| {
                         app.run_traceroute_now(cx);
@@ -936,10 +936,10 @@ impl NetPrismApp {
                 },
             )
         });
-        let sock_host_input = cx.new(|cx| TextField::new("主机", "127.0.0.1", cx));
-        let sock_port_input = cx.new(|cx| TextField::new("端口", "6379", cx));
-        let sock_payload_input = cx.new(|cx| TextField::new("发送内容 (Text 或 Hex 如 50 49 4e 47)", "PING\\r\\n", cx));
-        let fwd_local_input = cx.new(|cx| TextField::new("本地端口 (如 15432)", "15432", cx));
+        let sock_host_input = cx.new(|cx| TextField::new("主机", "", cx));
+        let sock_port_input = cx.new(|cx| TextField::new("端口", "", cx));
+        let sock_payload_input = cx.new(|cx| TextField::new("发送内容 (Text 或 Hex 如 50 49 4e 47)", "", cx));
+        let fwd_local_input = cx.new(|cx| TextField::new("本地端口 (如 15432)", "", cx));
         let fwd_remote_input = cx.new(|cx| TextField::new("远端 host:port (如 10.0.0.5:5432)", "", cx));
         let decoder_input = cx.new(|cx| TextField::new("粘贴 Base64 / URL / Hex / JWT / JSON 文本...", "", cx));
         let diff_left_input = cx.new(|cx| TextField::new("左侧对比文本 (用 \\n 分行)", "", cx).multiline_paste(true));
@@ -948,7 +948,7 @@ impl NetPrismApp {
         let rep_url_input = cx.new(|cx| {
             TextField::new(
                 "完整 URL (https://api.example.com/v1/test)",
-                "https://httpbin.org/get",
+                "",
                 cx,
             )
             .with_submit(move |_, _, cx| {
@@ -958,7 +958,7 @@ impl NetPrismApp {
                 });
             })
         });
-        let rep_headers_input = cx.new(|cx| TextField::new("Headers (格式 Key: Value; Key2: Value2)", "User-Agent: NetPrism-Repeater/1.0", cx));
+        let rep_headers_input = cx.new(|cx| TextField::new("Headers (格式 Key: Value; Key2: Value2)", "", cx));
         let rep_body_input = cx.new(|cx| TextField::new("请求 Body (JSON / Form / 文本)", "", cx).multiline_paste(true));
         let tun_exclude_input = cx.new(|cx| {
             TextField::new(
@@ -997,7 +997,7 @@ impl NetPrismApp {
         let bp_override_body_input = cx.new(|cx| {
             TextField::new(
                 "伪造响应 JSON (点击「伪造响应 200」时使用)",
-                r#"{"status":"modified_by_breakpoint"}"#,
+                "",
                 cx,
             )
             .multiline_paste(true)
@@ -1022,10 +1022,11 @@ impl NetPrismApp {
             cx.new(|cx| TextField::new("Body 替换为 (如 \"vip\":true)", "", cx));
         let rw_script_input = cx.new(|cx| {
             TextField::new(
-                crate::i18n::t("Surge JS 或 DSL，如 let o=JSON.parse($response.body); o.vip=true; $done({body:JSON.stringify(o)});"),
+                "Surge JS 或 DSL，如 let o=JSON.parse($response.body); o.vip=true; $done({body:JSON.stringify(o)});",
                 "",
                 cx,
             )
+            .multiline_paste(true)
         });
         let dns_local_input =
             cx.new(|cx| TextField::new("国内 DNS", config.dns.local_dns.clone(), cx));
@@ -1041,8 +1042,8 @@ impl NetPrismApp {
         let w_diag = cx.entity().downgrade();
         let diag_host_input = cx.new(|cx| {
             TextField::new(
-                crate::i18n::t("输入域名或 IP，例如 www.google.com 或 1.1.1.1"),
-                "www.apple.com",
+                "输入域名或 IP，例如 www.google.com 或 1.1.1.1",
+                "",
                 cx,
             )
             .with_submit(move |_, _, cx| {
@@ -1091,20 +1092,20 @@ impl NetPrismApp {
         let rw_url_regex_input = cx.new(|cx| TextField::new("URL 正则匹配 (可选, 用于 302/拦截)", "", cx));
         let rw_url_redirect_input = cx.new(|cx| TextField::new("正则重定向目标 URL (可选)", "", cx));
         let rw_map_local_file_input = cx.new(|cx| TextField::new("Map Local 磁盘文件路径 (热更新)", "", cx));
-        let mtr_target_input = cx.new(|cx| TextField::new("目标域名或 IP", "1.1.1.1", cx));
-        let mtr_port_input = cx.new(|cx| TextField::new("端口", "443", cx));
-        let bench_url_input = cx.new(|cx| TextField::new("https://example.com/", "https://www.gstatic.com/generate_204", cx));
+        let mtr_target_input = cx.new(|cx| TextField::new("目标域名或 IP", "", cx));
+        let mtr_port_input = cx.new(|cx| TextField::new("端口", "", cx));
+        let bench_url_input = cx.new(|cx| TextField::new("https://example.com/", "", cx));
         let bench_conc_input = cx.new(|cx| TextField::new("并发", "8", cx));
         let bench_total_input = cx.new(|cx| TextField::new("总请求", "40", cx));
-        let ws_url_input = cx.new(|cx| TextField::new("ws:// 或 wss:// 或 SSE http(s):// URL", "wss://echo.websocket.events", cx));
-        let ws_send_input = cx.new(|cx| TextField::new("输入要发送的 WS 文本 / JSON...", r#"{"ping":"netprism"}"#, cx));
+        let ws_url_input = cx.new(|cx| TextField::new("ws:// 或 wss:// 或 SSE http(s):// URL", "", cx));
+        let ws_send_input = cx.new(|cx| TextField::new("输入要发送的 WS 文本 / JSON...", "", cx));
         let local_srv_port_input = cx.new(|cx| TextField::new("监听端口", "18999", cx));
         let local_srv_dir_input = cx.new(|cx| TextField::new("静态共享目录路径", "", cx));
         let local_srv_status_input = cx.new(|cx| TextField::new("状态码", "200", cx));
-        let local_srv_body_input = cx.new(|cx| TextField::new("Webhook 响应 Body", r#"{"ok":true}"#, cx));
-        let cidr_input = cx.new(|cx| TextField::new("CIDR (IPv4/IPv6)", "192.168.10.0/24", cx));
-        let cidr_check_ip_input = cx.new(|cx| TextField::new("检测 IP 是否归属", "192.168.10.88", cx));
-        let rdap_query_input = cx.new(|cx| TextField::new("IP 或域名 (如 1.1.1.1 / github.com)", "1.1.1.1", cx));
+        let local_srv_body_input = cx.new(|cx| TextField::new("Webhook 响应 Body", "", cx));
+        let cidr_input = cx.new(|cx| TextField::new("CIDR (IPv4/IPv6)", "", cx));
+        let cidr_check_ip_input = cx.new(|cx| TextField::new("检测 IP 是否归属", "", cx));
+        let rdap_query_input = cx.new(|cx| TextField::new("IP 或域名 (如 1.1.1.1 / github.com)", "", cx));
         let wol_mac_input = cx.new(|cx| TextField::new("目标 MAC (AA:BB:CC:DD:EE:FF)", "", cx));
         let wol_bcast_input = cx.new(|cx| TextField::new("广播地址", "255.255.255.255", cx));
         let grp_name_input = cx.new(|cx| TextField::new("策略组名称，例如 Streaming", "", cx));
@@ -1120,6 +1121,7 @@ impl NetPrismApp {
                 config.override_script.clone(),
                 cx,
             )
+            .multiline_paste(true)
         });
         let capture_body_search_input = cx.new(|cx| TextField::new("在 Body 中搜索关键词...", "", cx));
         let rw_del_hdr_input = cx.new(|cx| TextField::new("删除响应 Header (逗号分隔，如 X-Powered-By)", "", cx));

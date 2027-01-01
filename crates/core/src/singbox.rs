@@ -758,6 +758,7 @@ fn build_outbounds(
             "outbounds": region_members,
             "url": test_url,
             "interval": "3m",
+            "idle_timeout": "30m",
             "tolerance": 50
         }));
     }
@@ -905,7 +906,14 @@ fn compile_policy_group(group: &PolicyGroup, safe_members: &[String]) -> Value {
         members[0].clone()
     };
 
-    let interval_str = format!("{}s", group.interval_secs.clamp(30, 86400));
+    let interval_secs = group.interval_secs.clamp(30, 1800);
+    let interval_str = format!("{}s", interval_secs);
+    let idle_timeout_str = format!("{}s", (interval_secs * 2).max(1800));
+    let test_url = if group.test_url.trim().is_empty() {
+        "http://www.gstatic.com/generate_204"
+    } else {
+        group.test_url.trim()
+    };
     match group.kind {
         PolicyGroupKind::Select => json!({
             "type": "selector",
@@ -917,16 +925,18 @@ fn compile_policy_group(group: &PolicyGroup, safe_members: &[String]) -> Value {
             "type": "urltest",
             "tag": group.tag,
             "outbounds": members,
-            "url": group.test_url,
+            "url": test_url,
             "interval": interval_str,
+            "idle_timeout": idle_timeout_str,
             "tolerance": group.tolerance_ms
         }),
         PolicyGroupKind::Fallback => json!({
             "type": "urltest",
             "tag": group.tag,
             "outbounds": members,
-            "url": group.test_url,
+            "url": test_url,
             "interval": interval_str,
+            "idle_timeout": idle_timeout_str,
             "tolerance": group.tolerance_ms.max(5000)
         }),
     }
@@ -2947,5 +2957,83 @@ mod tests {
         let servers = compiled_sys["dns"]["servers"].as_array().unwrap();
         assert!(!servers.iter().any(|s| s["tag"] == "dns-fakeip"));
         assert_eq!(compiled_sys["log"]["level"], "info");
+    }
+
+    #[test]
+    fn live_singbox_run_starts_cleanly_with_large_urltest_interval_and_region_groups() {
+        let mut cfg = AppConfig::clean_default();
+        cfg.inbound_mode = InboundMode::SystemProxy;
+        cfg.mixed_port = 18791;
+        cfg.clash_api_port = 19791;
+        cfg.mitm.egress_socks_port = 18991;
+        let mut sg = ProxyNode::direct();
+        sg.id = "sg-1".into();
+        sg.tag = "SG-Test-Trojan".into();
+        sg.protocol = ProxyProtocol::Trojan;
+        sg.server = "sg.example.org".into();
+        sg.port = 443;
+        sg.password_or_uuid = "secret".into();
+        sg.tls = true;
+        cfg.nodes.push(sg);
+        cfg.policy_groups.push(PolicyGroup {
+            id: "grp-legacy-auto".into(),
+            tag: "自动选择".into(),
+            kind: PolicyGroupKind::UrlTest,
+            members: vec!["SG-Test-Trojan".into()],
+            selected: "SG-Test-Trojan".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 3600,
+            tolerance_ms: 50,
+        });
+        cfg.policy_groups.push(PolicyGroup {
+            id: "grp-legacy-fb".into(),
+            tag: "故障转移".into(),
+            kind: PolicyGroupKind::Fallback,
+            members: vec!["SG-Test-Trojan".into()],
+            selected: "SG-Test-Trojan".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            include_filter: None,
+            exclude_filter: None,
+            interval_secs: 86400,
+            tolerance_ms: 50,
+        });
+        let compiled = SingBoxCompiler::compile(&cfg);
+        let obs = compiled["outbounds"].as_array().unwrap();
+        let auto_g = obs.iter().find(|o| o["tag"] == "自动选择").unwrap();
+        assert_eq!(auto_g["interval"], "1800s");
+        assert_eq!(auto_g["idle_timeout"], "3600s");
+        let fb_g = obs.iter().find(|o| o["tag"] == "故障转移").unwrap();
+        assert_eq!(fb_g["interval"], "1800s");
+        assert_eq!(fb_g["idle_timeout"], "3600s");
+
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sing-box");
+        if !bin.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("netprism-live-urltest-{}.json", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&compiled).unwrap()).unwrap();
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&tmp)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sing-box");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let exited = child.try_wait().expect("try_wait");
+        if exited.is_some() {
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            panic!(
+                "sing-box exited early ({:?}): {}",
+                exited,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&tmp);
     }
 }
