@@ -52,11 +52,23 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         .collect::<Vec<_>>()
         .join("\n");
 
+        let user_node_count = app
+        .config
+        .nodes
+        .iter()
+        .filter(|n| {
+            !matches!(
+                n.protocol,
+                netprism_core::ProxyProtocol::Direct | netprism_core::ProxyProtocol::Block
+            ) && app.config.is_node_source_enabled(n)
+        })
+        .count();
+
     div()
         .flex()
         .flex_col()
         .gap_4()
-        // Row 1: Asymmetric Surge for Mac 5 Bento Grid (56% Telemetry & Mode / 44% 2×2 Control Center)
+        // Row 1: Balanced Bento Grid (Telemetry & Mode / 2×2 Control Center — zero horizontal overflow)
         .child(
             div()
                 .w_full()
@@ -67,7 +79,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 // Left: Live Telemetry & Outbound Mode Card
                 .child(
                     div()
-                        .w(relative(0.56))
+                        .flex_1()
+                        .min_w_0()
                         .p_4()
                         .rounded_2xl()
                         .bg(theme::bg_group())
@@ -113,19 +126,34 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                                 }),
                                         ),
                                 )
-                                .child(outbound_selector_pill(
-                                    "hero-default-out",
-                                    crate::i18n::t1("默认出站: {0}", &(app.config.default_outbound)),
-                                    theme::text_primary(),
-                                    cx.listener(|this, _, window, cx| {
-                                        this.open_picker(
-                                            PickerTarget::DefaultOutbound,
-                                            window,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(outbound_selector_pill(
+                                            "hero-default-out",
+                                            crate::i18n::t1("默认出站: {0}", &(app.config.default_outbound)),
+                                            theme::text_primary(),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_picker(
+                                                    PickerTarget::DefaultOutbound,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_switch(
+                                            "ov-hero-power",
+                                            proxy_on,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_proxy();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
                         )
                         // Big Tabular Telemetry Strip
                         .child(
@@ -171,7 +199,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 // Right: 2×2 Surge 5 Control Center Grid
                 .child(
                     div()
-                        .w(relative(0.44))
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .justify_between()
@@ -263,18 +292,73 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
         // Row 2: Clean Core Policy Summary (ONLY Proxy & Auto — zero clutter!)
         .child(inset_group(
             crate::i18n::t("核心策略"),
-            Some(crate::i18n::t1("{0} 个可用节点", &(app.config.nodes.iter().filter(|n| !matches!(n.protocol, netprism_core::ProxyProtocol::Direct | netprism_core::ProxyProtocol::Block) && app.config.is_node_source_enabled(n)).count())).into()),
+            Some(crate::i18n::t1("{0} 个可用节点", &(user_node_count)).into()),
             div()
                 .p_3p5()
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .children(
+                .children(if user_node_count == 0 {
+                    vec![
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(crate::i18n::t("尚未添加节点 — 支持拖拽本地配置文件或直接导入订阅")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(button_subtle(
+                                        "ov-onboard-local",
+                                        crate::i18n::t("导入本地文件"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.import_local_subscription_file();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        "ov-onboard-clip",
+                                        crate::i18n::t("从剪贴板导入"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.import_subscription_from_clipboard(cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(button_subtle(
+                                        "ov-onboard-nodes",
+                                        crate::i18n::t("前往节点管理"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ActiveTab::Nodes;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .into_any_element(),
+                    ]
+                } else {
                     groups
                         .into_iter()
                         .filter(|g| g.tag == "Proxy" || g.tag == "Auto")
                         .map(|grp| {
                             let gid = grp.id.clone();
+                            let gid_pick = gid.clone();
                             let sel = grp.selected.clone();
                             let lat = latency_map.get(&sel).copied().flatten();
                             let is_auto = grp.tag == "Auto";
@@ -300,8 +384,10 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                         .flex_row()
                                         .items_center()
                                         .gap_2p5()
+                                        .min_w_0()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_primary())
@@ -320,7 +406,11 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                 .child(if is_auto {
                                     button_subtle(
                                         "ov-btn-quick-test",
-                                        crate::i18n::t("测速"),
+                                        if app.testing_latency {
+                                            crate::i18n::t("测速中...")
+                                        } else {
+                                            crate::i18n::t("一键测速")
+                                        },
                                         cx.listener(|this, _, _, cx| {
                                             this.run_latency_test();
                                             cx.notify();
@@ -331,53 +421,21 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                                     button_subtle(
                                         SharedString::from(format!("ov-grp-pick-{}", gid)),
                                         crate::i18n::t("切换节点"),
-                                        cx.listener(|this, _, _, cx| {
-                                            this.active_tab = ActiveTab::Nodes;
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_picker(
+                                                PickerTarget::PolicyGroup(gid_pick.clone()),
+                                                window,
+                                                cx,
+                                            );
                                             cx.notify();
                                         }),
                                     )
                                     .into_any_element()
                                 })
-                        }),
-                )
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(theme::border_subtle())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_tertiary())
-                                .child(crate::i18n::t("切换节点通过 Clash API 零断流生效；支持 Surge / Clash YAML / URI 订阅导入")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(button_subtle(
-                                    "ov-btn-latency",
-                                    if app.testing_latency { crate::i18n::t("测速中...") } else { crate::i18n::t("一键测速") },
-                                    cx.listener(|this, _, _, cx| {
-                                        this.run_latency_test();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(button_subtle(
-                                    "ov-btn-go-nodes",
-                                    crate::i18n::t("节点与订阅"),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.active_tab = ActiveTab::Nodes;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                ),
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                }),
         ))
         // Row 3: Clean 3-Card System Protection & Engine Strip
         .child(
@@ -535,7 +593,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 .gap_4()
                 .child(
                     div()
-                        .w(relative(0.5))
+                        .flex_1()
+                        .min_w_0()
                         .child(inset_group(
                             crate::i18n::t("出口 IP 与分流验证"),
                             Some(
@@ -632,7 +691,8 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                     top_apps.truncate(4);
                     let max_b = top_apps.first().map(|(_, b)| (*b).max(1)).unwrap_or(1);
                     div()
-                        .w(relative(0.5))
+                        .flex_1()
+                        .min_w_0()
                         .child(inset_group(
                             crate::i18n::t("Top 应用实时流量"),
                             Some(
@@ -711,6 +771,9 @@ pub fn render_overview(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl
                 crate::i18n::t("已编译 sing-box 1.14 配置预览"),
                 Some(singbox_status.into()),
                 div()
+                    .id("ov-json-preview-scroll")
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
                     .p_3p5()
                     .bg(theme::bg_input())
                     .font_family(mono_font())

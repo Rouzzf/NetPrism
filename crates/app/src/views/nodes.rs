@@ -3,11 +3,11 @@ use crate::components::{
     button_danger_ghost, button_primary, button_subtle, mono_font, pill_badge, toggle_switch,
 };
 use crate::icons::{IconKind, icon};
-use crate::state::{ActiveModal, NetPrismApp, NodeSortMode};
+use crate::state::{ActiveModal, ContextMenuTarget, NetPrismApp, NodeSortMode};
 use crate::theme;
 use gpui::{
-    Context, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    Context, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use netprism_core::{
     ProxyNode, ProxyProtocol, infer_node_region, is_info_dummy_node,
@@ -157,7 +157,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .items_center()
                                 .gap_2()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.collapsed_regions.remove(code) {
                                         this.collapsed_regions.insert(code.to_string());
                                     }
@@ -207,7 +207,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                             theme::text_secondary()
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(pid) = this
                                                 .config
                                                 .policy_groups
@@ -263,9 +263,14 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .gap_3()
                         .children(subs.iter().map(|s| {
                             let sid = s.id.clone();
+                            let sid_filter = s.id.clone();
                             let sid_del = s.id.clone();
                             let sid_sw = s.id.clone();
                             let sid_p = s.id.clone();
+                            let sid_edit = s.id.clone();
+                            let sid_rev = s.id.clone();
+                            let is_local = s.is_local;
+                            let is_filtered = sub_filter.as_deref() == Some(s.id.as_str());
                             let total = s.total_bytes;
                             let used = s.upload_bytes.saturating_add(s.download_bytes);
                             let ratio = if total > 0 {
@@ -287,17 +292,29 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             };
 
                             div()
-                                .min_w(px(230.0))
+                                .id(SharedString::from(format!("sub-card-{}", s.id)))
+                                .min_w(px(240.0))
                                 .flex_1()
                                 .p_3()
                                 .rounded_xl()
                                 .bg(theme::bg_group())
                                 .border_1()
-                                .border_color(if s.enabled {
+                                .border_color(if is_filtered {
+                                    theme::sys_blue()
+                                } else if s.enabled {
                                     theme::border_hairline()
                                 } else {
                                     theme::border_subtle()
                                 })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.node_sub_filter.as_deref() == Some(sid_filter.as_str()) {
+                                        this.node_sub_filter = None;
+                                    } else {
+                                        this.node_sub_filter = Some(sid_filter.clone());
+                                    }
+                                    cx.notify();
+                                }))
                                 .flex()
                                 .flex_col()
                                 .justify_between()
@@ -314,35 +331,75 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 .flex()
                                                 .flex_col()
                                                 .min_w_0()
+                                                .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if s.enabled {
-                                                            theme::text_primary()
-                                                        } else {
-                                                            theme::text_tertiary()
-                                                        })
-                                                        .child(s.name.clone()),
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if s.enabled {
+                                                                    theme::text_primary()
+                                                                } else {
+                                                                    theme::text_tertiary()
+                                                                })
+                                                                .child(s.name.clone()),
+                                                        )
+                                                        .child(pill_badge(
+                                                            if is_local {
+                                                                crate::i18n::t("本地文件")
+                                                            } else {
+                                                                crate::i18n::t("远程订阅")
+                                                            },
+                                                            if is_local {
+                                                                theme::sys_amber()
+                                                            } else {
+                                                                theme::sys_blue()
+                                                            },
+                                                            if is_local {
+                                                                theme::tint_amber()
+                                                            } else {
+                                                                theme::tint_blue()
+                                                            },
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
+                                                        .truncate()
                                                         .text_xs()
                                                         .text_color(theme::text_tertiary())
-                                                        .child(format!("{} {}", s.node_count, crate::i18n::t("节点"))),
+                                                        .child(format!(
+                                                            "{} {}{}",
+                                                            s.node_count,
+                                                            crate::i18n::t("节点"),
+                                                            if is_filtered {
+                                                                format!(" · {}", crate::i18n::t("已筛选"))
+                                                            } else {
+                                                                String::new()
+                                                            }
+                                                        )),
                                                 ),
                                         )
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!("sub-en-wrap-{}", s.id)))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .flex_shrink_0()
+                                                .on_click(|_, _, cx| cx.stop_propagation())
                                                 .child(toggle_switch(
                                                     SharedString::from(format!("sub-en-{}", s.id)),
                                                     s.enabled,
                                                     cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
                                                         this.toggle_subscription_enabled(&sid_sw);
                                                         cx.notify();
                                                     }),
@@ -379,6 +436,8 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .gap_2()
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(mono_font())
                                                 .text_xs()
                                                 .text_color(theme::text_tertiary())
@@ -394,19 +453,53 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_1()
+                                                .flex_shrink_0()
                                                 .child(button_subtle(
                                                     SharedString::from(format!("sub-upd-{}", s.id)),
-                                                    crate::i18n::t("更新"),
+                                                    if is_local {
+                                                        crate::i18n::t("重载")
+                                                    } else {
+                                                        crate::i18n::t("更新")
+                                                    },
                                                     cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
                                                         this.refresh_subscription(&sid);
                                                         cx.notify();
                                                     }),
                                                 ))
+                                                .child(if is_local {
+                                                    button_subtle(
+                                                        SharedString::from(format!("sub-rev-{}", s.id)),
+                                                        crate::i18n::t("定位"),
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.reveal_subscription_file(&sid_rev);
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    button_subtle(
+                                                        SharedString::from(format!("sub-updp-{}", s.id)),
+                                                        crate::i18n::t("代理"),
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.refresh_subscription_via_proxy(&sid_p);
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .into_any_element()
+                                                })
                                                 .child(button_subtle(
-                                                    SharedString::from(format!("sub-updp-{}", s.id)),
-                                                    crate::i18n::t("代理"),
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.refresh_subscription_via_proxy(&sid_p);
+                                                    SharedString::from(format!("sub-edit-{}", s.id)),
+                                                    crate::i18n::t("编辑"),
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_modal(
+                                                            ActiveModal::EditSubscription(sid_edit.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
                                                         cx.notify();
                                                     }),
                                                 ))
@@ -414,6 +507,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                                     SharedString::from(format!("sub-del-{}", s.id)),
                                                     crate::i18n::t("删"),
                                                     cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
                                                         this.delete_subscription(&sid_del);
                                                         cx.notify();
                                                     }),
@@ -481,9 +575,10 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().child(app.sub_url_input.clone()))
+                                .child(div().flex_1().min_w(px(220.0)).child(app.sub_url_input.clone()))
                                 .child(button_primary(
                                     "btn-sub-import",
                                     if app.fetching_sub {
@@ -493,6 +588,22 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                     },
                                     cx.listener(|this, _, _, cx| {
                                         this.import_subscription_input(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "btn-sub-import-local",
+                                    crate::i18n::t("导入本地文件"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.import_local_subscription_file();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button_subtle(
+                                    "btn-sub-import-clip",
+                                    crate::i18n::t("剪贴板导入"),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.import_subscription_from_clipboard(cx);
                                         cx.notify();
                                     }),
                                 ))
@@ -513,6 +624,12 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                 .gap_2()
                                 .child(div().flex_1().child(app.sub_include_input.clone()))
                                 .child(div().flex_1().child(app.sub_exclude_input.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_tertiary())
+                                .child(crate::i18n::t("支持直接将 .yaml / .yml / .json / .conf / .txt / .sgmodule 文件拖入窗口导入")),
                         )
                         .children(app.sub_last_feedback.as_ref().map(|(msg, is_err)| {
                             div()
@@ -560,7 +677,7 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::text_primary())
-                                        .child("节点选择 (Proxy)"),
+                                        .child(crate::i18n::t("节点选择 (Proxy)")),
                                 )
                                 .child(pill_badge(crate::i18n::t("手动选择"), theme::sys_blue(), theme::tint_blue())),
                         )
@@ -577,13 +694,17 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(match sel_proxy_ms {
-                                            Some(ms) => format!("当前: {} ({}ms)", selected_proxy_tag, ms),
-                                            None => format!("当前: {}", selected_proxy_tag),
+                                            Some(ms) => crate::i18n::t2("当前: {0} ({1}ms)", &(selected_proxy_tag), &(ms)),
+                                            None => crate::i18n::t1("当前: {0}", &(selected_proxy_tag)),
                                         }),
                                 )
                                 .child(button_subtle(
                                     "btn-probe-ip-intel",
-                                    if app.ip_intel_running { "检测中..." } else { "检测家宽/IDC" },
+                                    if app.ip_intel_running {
+                                        crate::i18n::t("检测中...")
+                                    } else {
+                                        crate::i18n::t("检测家宽/IDC")
+                                    },
                                     cx.listener(|this, _, _, cx| {
                                         this.probe_active_exit_node_intel();
                                         cx.notify();
@@ -632,9 +753,9 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::text_primary())
-                                        .child("自动测速 (Auto)"),
+                                        .child(crate::i18n::t("自动测速 (Auto)")),
                                 )
-                                .child(pill_badge("自动择优", theme::sys_teal(), theme::tint_teal())),
+                                .child(pill_badge(crate::i18n::t("自动择优"), theme::sys_teal(), theme::tint_teal())),
                         )
                         .child(
                             div()
@@ -649,8 +770,8 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(match auto_ms {
-                                            Some(ms) => format!("当前最快: {} ({}ms)", auto_fastest_tag, ms),
-                                            None => format!("当前最快: {}", auto_fastest_tag),
+                                            Some(ms) => crate::i18n::t2("当前最快: {0} ({1}ms)", &(auto_fastest_tag), &(ms)),
+                                            None => crate::i18n::t1("当前最快: {0}", &(auto_fastest_tag)),
                                         }),
                                 )
                                 .child(button_subtle(
@@ -715,12 +836,32 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .items_center()
                         .gap_2()
                         .child(div().w(px(210.0)).child(app.node_search_input.clone()))
+                        .children((!subs.is_empty()).then(|| {
+                            button_subtle(
+                                "btn-refresh-all-subs",
+                                crate::i18n::t("全部更新"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_all_subscriptions();
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .children((total_user_count > 0).then(|| {
+                            button_subtle(
+                                "btn-export-all-uris",
+                                crate::i18n::t("导出链接"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.export_all_nodes_uri_to_clipboard(cx);
+                                    cx.notify();
+                                }),
+                            )
+                        }))
                         .child(button_subtle(
                             "btn-node-sort",
                             match sort_mode {
-                                NodeSortMode::Default => "排序: 默认",
-                                NodeSortMode::LatencyAsc => "排序: 延迟升序",
-                                NodeSortMode::NameAsc => "排序: 名称",
+                                NodeSortMode::Default => crate::i18n::t("排序: 默认"),
+                                NodeSortMode::LatencyAsc => crate::i18n::t("排序: 延迟升序"),
+                                NodeSortMode::NameAsc => crate::i18n::t("排序: 名称"),
                             },
                             cx.listener(|this, _, _, cx| {
                                 this.node_sort_mode = match this.node_sort_mode {
@@ -733,7 +874,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-node-hide-timeout",
-                            if hide_timeout { "✓ 隐藏超时" } else { "隐藏超时" },
+                            if hide_timeout {
+                                crate::i18n::t("✓ 隐藏超时")
+                            } else {
+                                crate::i18n::t("隐藏超时")
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.node_hide_timeout = !this.node_hide_timeout;
                                 cx.notify();
@@ -741,7 +886,11 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         ))
                         .child(button_subtle(
                             "btn-node-group-toggle",
-                            if region_grouped { "按地区分组" } else { "平铺" },
+                            if region_grouped {
+                                crate::i18n::t("按地区分组")
+                            } else {
+                                crate::i18n::t("平铺")
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.node_region_grouped = !this.node_region_grouped;
                                 cx.notify();
@@ -751,19 +900,91 @@ pub fn render_nodes(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         )
         // 4. 3-Column Equal-Width Region-Grouped Node Grid
         .child(if grid_sections.is_empty() {
-            div()
-                .p_8()
-                .rounded_xl()
-                .bg(theme::bg_group())
-                .border_1()
-                .border_color(theme::border_hairline())
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(theme::text_tertiary())
-                .child("暂无可用节点，点击上方「+ 导入订阅」粘贴任意机场链接（仅提取节点，不覆盖本地规则）")
-                .into_any_element()
+            if total_user_count == 0 {
+                div()
+                    .p_8()
+                    .rounded_xl()
+                    .bg(theme::bg_group())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(icon(IconKind::Policy, 28.0, theme::sys_blue()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(crate::i18n::t("尚未添加任何代理节点")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_tertiary())
+                            .child(crate::i18n::t("支持拖拽或导入本地 Clash YAML / sing-box JSON / Surge .conf / 节点链接，不会覆盖内置分流规则")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(button_primary(
+                                "empty-import-local",
+                                crate::i18n::t("导入本地文件"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.import_local_subscription_file();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "empty-import-clip",
+                                crate::i18n::t("从剪贴板导入"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.import_subscription_from_clipboard(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "empty-add-remote",
+                                crate::i18n::t("添加远程订阅"),
+                                cx.listener(|this, _, window, cx| {
+                                    this.show_sub_import_bar = true;
+                                    let fh = this.sub_url_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button_subtle(
+                                "empty-add-manual",
+                                crate::i18n::t("手动添加节点"),
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_modal(ActiveModal::EditProxyNode(None), window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .p_8()
+                    .rounded_xl()
+                    .bg(theme::bg_group())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child(crate::i18n::t("当前筛选条件下没有匹配的节点"))
+                    .into_any_element()
+            }
         } else {
             div()
                 .flex()
@@ -816,6 +1037,7 @@ fn render_3col_node_grid(
             let tag_click = n.tag.clone();
             let nid_edit = n.id.clone();
             let nid_del = n.id.clone();
+            let node_ctx = n.clone();
             let region = infer_node_region(&n.tag);
             let display_name = if n.tag.starts_with(region.flag) {
                 n.tag.clone()
@@ -876,6 +1098,16 @@ fn render_3col_node_grid(
                     .flex()
                     .flex_col()
                     .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.open_context_menu(
+                                ev.position,
+                                ContextMenuTarget::ProxyNode(node_ctx.clone()),
+                            );
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(pid) = this
                             .config
@@ -988,7 +1220,7 @@ fn render_3col_node_grid(
                                                 s.bg(theme::tint_red())
                                                     .text_color(theme::sys_red())
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.delete_node(&nid_del);
                                                 cx.notify();

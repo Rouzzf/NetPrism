@@ -75,16 +75,28 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                     }),
                 )),
         )
-        // 1-click Game & Dev App Suite Presets
-        .child(inset_group(
-            crate::i18n::t("常用游戏与开发套件一键绑定"),
-            Some(crate::i18n::t("自动合并启动器 / Helper 多进程到同一策略出口").into()),
+        // Compact 1-click Game & Dev App Suite Presets Pill Strip
+        .child(
             div()
-                .p_3()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
                 .flex()
                 .flex_row()
                 .flex_wrap()
+                .items_center()
                 .gap_1p5()
+                .child(
+                    div()
+                        .pr_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_tertiary())
+                        .child(crate::i18n::t("常用套件:")),
+                )
                 .children(
                     [
                         ("ap-steam", crate::i18n::t("+ Steam 套件"), "Steam", "steam_osx", &["steamwebhelper", "Steam Helper"][..], "Proxy"),
@@ -106,7 +118,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                         )
                     }),
                 ),
-        ))
+        )
         // Configured App / Game Rules
         .child(inset_group(
             crate::i18n::t1("已绑定应用 / 游戏分流 ({0})", &(rules.len())),
@@ -182,6 +194,8 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                     .items_center()
                                     .gap_3()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .child(match icon_path {
                                         Some(p) => img(p)
                                             .w(px(24.0))
@@ -215,14 +229,18 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                             .flex_col()
                                             .gap_1()
                                             .flex_1()
+                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
                                                     .gap_2()
+                                                    .min_w_0()
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_sm()
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(theme::text_primary())
@@ -249,6 +267,8 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                     .gap_1p5()
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .font_family(mono_font())
                                                             .text_xs()
                                                             .text_color(theme::text_tertiary())
@@ -285,6 +305,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
+                                    .flex_shrink_0()
                                     .child(button_subtle(
                                         SharedString::from(format!("app-add-sub-{}", rule.id)),
                                         crate::i18n::t("+ 子进程"),
@@ -360,7 +381,17 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
         .child(inset_group(
             crate::i18n::t1("本机运行中的应用 ({0})", &(running.len())),
             Some(crate::i18n::t("macOS 自动按 .app 包聚合并提取原生图标 · Windows 按安装目录聚合").into()),
-            {
+            if running.is_empty() {
+                div()
+                    .p_6()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::i18n::t("未找到匹配的运行中应用"))
+                    .into_any_element()
+            } else {
                 let mut grid_rows = Vec::new();
                 for (row_idx, pair) in running.chunks(2).enumerate() {
                     let mut row = div()
@@ -441,14 +472,16 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                                                 ),
                                         ),
                                 )
-                                .child(button_subtle(
-                                    SharedString::from(format!("bind-app-{}-{}", item.pid, i)),
-                                    crate::i18n::t("+ 添加分流"),
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.bind_running_app_by_path(&app_clone);
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    div().flex_shrink_0().child(button_subtle(
+                                        SharedString::from(format!("bind-app-{}-{}", item.pid, i)),
+                                        crate::i18n::t("+ 添加分流"),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.bind_running_app_by_path(&app_clone);
+                                            cx.notify();
+                                        }),
+                                    )),
+                                ),
                         );
                     }
                     if pair.len() < 2 {
@@ -462,6 +495,7 @@ pub fn render_apps(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl Int
                     .flex_col()
                     .gap_2p5()
                     .children(grid_rows)
+                    .into_any_element()
             },
         ))
 }

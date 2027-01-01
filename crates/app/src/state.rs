@@ -48,7 +48,7 @@ use netprism_platform::{
     is_system_proxy_enabled_for, kill_process_by_pid, list_lan_devices, list_listening_ports,
     list_network_interfaces, list_running_apps, locate_sing_box, locate_wallpapers_dir,
     pick_directory_native, pick_image_file_native, pick_text_file_native,
-    run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
+    reveal_in_file_manager, run_network_diagnostics, run_traceroute, run_tun_conflict_audit,
     set_gateway_mode_interactive, set_launch_at_login,
 };
 use std::collections::HashMap;
@@ -237,6 +237,7 @@ pub enum ActiveModal {
     ImportSgModule,
     AddCronScript,
     AttachExtraMatcher(String),
+    EditSubscription(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +246,7 @@ pub enum PickerTarget {
     AppRule(String),
     RouteRule(String),
     NewRuleTarget,
+    PolicyGroup(String),
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +254,7 @@ pub enum ContextMenuTarget {
     CaptureFlow(CapturedExchange),
     ActiveConn(ActiveConnection),
     PacketRecord(PacketRecord),
+    ProxyNode(ProxyNode),
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +402,10 @@ pub struct NetPrismApp {
     pub node_ssh_key_input: Entity<TextField>,
     pub sub_include_input: Entity<TextField>,
     pub sub_exclude_input: Entity<TextField>,
+    pub sub_edit_name_input: Entity<TextField>,
+    pub sub_edit_url_input: Entity<TextField>,
+    pub sub_edit_interval_input: Entity<TextField>,
+    pub show_rule_quick_presets: bool,
     pub sub_filter_include: String,
     pub sub_filter_exclude: String,
     pub unlock_report: Option<UnlockReport>,
@@ -1087,6 +1094,9 @@ impl NetPrismApp {
         let node_ssh_key_input = cx.new(|cx| TextField::new("SSH 私钥 PEM (可选)", "", cx).multiline_paste(true));
         let sub_include_input = cx.new(|cx| TextField::new("订阅保留正则 (可选, 如 HK|JP|US)", "", cx));
         let sub_exclude_input = cx.new(|cx| TextField::new("订阅过滤正则 (如 剩余|流量|过期|官网)", "", cx));
+        let sub_edit_name_input = cx.new(|cx| TextField::new("订阅名称", "", cx));
+        let sub_edit_url_input = cx.new(|cx| TextField::new("订阅链接或本地文件路径", "", cx));
+        let sub_edit_interval_input = cx.new(|cx| TextField::new("自动更新间隔（小时，0 为手动）", "0", cx));
         let rw_req_hdr_input = cx.new(|cx| TextField::new("新增请求头 (K: V; K2: V2)", "", cx));
         let rw_resp_hdr_input = cx.new(|cx| TextField::new("新增响应头 (K: V; K2: V2)", "", cx));
         let rw_url_regex_input = cx.new(|cx| TextField::new("URL 正则匹配 (可选, 用于 302/拦截)", "", cx));
@@ -1316,6 +1326,10 @@ impl NetPrismApp {
             node_ssh_key_input,
             sub_include_input,
             sub_exclude_input,
+            sub_edit_name_input,
+            sub_edit_url_input,
+            sub_edit_interval_input,
+            show_rule_quick_presets: false,
             sub_filter_include: String::new(),
             sub_filter_exclude: String::new(),
             unlock_report: None,
@@ -2814,6 +2828,10 @@ impl NetPrismApp {
             PickerTarget::NewRuleTarget => {
                 self.new_rule_target = tag.to_string();
             }
+            PickerTarget::PolicyGroup(gid) => {
+                self.select_group_member(&gid, tag);
+                return;
+            }
         }
         self.recompile();
     }
@@ -3429,6 +3447,15 @@ impl NetPrismApp {
                 self.selected_app_rule_id = Some(id.clone());
                 self.app_extra_matcher_input.update(cx, |tf, cx| tf.clear(cx));
                 Some(self.app_extra_matcher_input.read(cx).focus_handle(cx))
+            }
+            ActiveModal::EditSubscription(sid) => {
+                if let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == *sid).cloned() {
+                    self.sub_edit_name_input.update(cx, |tf, cx| tf.set_value(sub.name, cx));
+                    self.sub_edit_url_input.update(cx, |tf, cx| tf.set_value(sub.url, cx));
+                    self.sub_edit_interval_input
+                        .update(cx, |tf, cx| tf.set_value(sub.update_interval_hours.to_string(), cx));
+                }
+                Some(self.sub_edit_name_input.read(cx).focus_handle(cx))
             }
         };
         if let Some(fh) = focus_target {
@@ -5519,13 +5546,23 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     fn refresh_subscription_inner(&mut self, sub_id: &str, proxy_only: bool) {
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            return;
+        };
+        if sub.is_local || (!sub.url.starts_with("http://") && !sub.url.starts_with("https://") && Path::new(&sub.url).exists()) {
+            let path = sub.url.clone();
+            let _ = self.import_subscription_from_path(Path::new(&path));
+            if !self.fetching_sub {
+                if let Some(next_id) = self.pending_sub_refresh_ids.pop_front() {
+                    self.refresh_subscription_inner(&next_id, false);
+                }
+            }
+            return;
+        }
         if self.fetching_sub {
             self.status_banner = crate::i18n::t("正在拉取其他订阅，请稍候...").into();
             return;
         }
-        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id) else {
-            return;
-        };
         let url_clone = sub.url.clone();
         let sub_name = sub.name.clone();
         let proxy_candidates = self.subscription_proxy_candidates();
@@ -5551,21 +5588,39 @@ hostname = %APPEND% api.example.com, -*.apple.com
     }
 
     pub fn refresh_all_subscriptions(&mut self) {
-        let ids: Vec<String> = self.config.subscriptions.iter().map(|s| s.id.clone()).collect();
-        if ids.is_empty() {
+        if self.config.subscriptions.is_empty() {
             self.status_banner = crate::i18n::t("当前没有可更新的订阅源").into();
             return;
         }
+        let mut local_paths = Vec::new();
+        let mut remote_ids = Vec::new();
+        for s in &self.config.subscriptions {
+            let is_local_src = s.is_local
+                || (!s.url.starts_with("http://")
+                    && !s.url.starts_with("https://")
+                    && Path::new(&s.url).exists());
+            if is_local_src {
+                local_paths.push(s.url.clone());
+            } else {
+                remote_ids.push(s.id.clone());
+            }
+        }
+        for path in local_paths {
+            let _ = self.import_subscription_from_path(Path::new(&path));
+        }
+        if remote_ids.is_empty() {
+            return;
+        }
         if self.fetching_sub {
-            for id in ids {
+            for id in remote_ids {
                 if !self.pending_sub_refresh_ids.contains(&id) {
                     self.pending_sub_refresh_ids.push_back(id);
                 }
             }
-            self.status_banner = crate::i18n::t("已将全部订阅加入更新队列").into();
+            self.status_banner = crate::i18n::t("已将全部远程订阅加入更新队列").into();
             return;
         }
-        let mut queue: std::collections::VecDeque<String> = ids.into_iter().collect();
+        let mut queue: std::collections::VecDeque<String> = remote_ids.into_iter().collect();
         if let Some(first) = queue.pop_front() {
             self.pending_sub_refresh_ids = queue;
             self.refresh_subscription_inner(&first, false);
@@ -5790,8 +5845,211 @@ hostname = %APPEND% api.example.com, -*.apple.com
             return;
         }
 
+        if let Some(local_path) = resolve_local_file_path(&raw) {
+            if self.import_subscription_from_path(&local_path) {
+                self.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+            }
+            return;
+        }
+
         if self.merge_subscription_payload(&raw, None) {
             self.sub_url_input.update(cx, |tf, cx| tf.clear(cx));
+        }
+    }
+
+    pub fn import_local_subscription_file(&mut self) {
+        if let Some(path) = pick_text_file_native(crate::i18n::t("选择本地节点或订阅配置文件 (.yaml/.json/.conf/.txt/.sgmodule)")) {
+            let _ = self.import_subscription_from_path(Path::new(&path));
+        }
+    }
+
+    pub fn import_subscription_from_path(&mut self, path: &Path) -> bool {
+        let lower_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower_ext == "sgmodule" {
+            return self.import_sgmodule_from_path(path);
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let content = match std::fs::read_to_string(&canonical) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = crate::i18n::t2("读取本地文件失败 ({0}): {1}", &(canonical.display()), &(e));
+                self.sub_last_feedback = Some((msg.clone(), true));
+                self.push_toast(ToastLevel::Error, msg.clone());
+                self.status_banner = msg;
+                return false;
+            }
+        };
+        let file_name = canonical
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| crate::i18n::t("本地配置").into());
+        let path_str = canonical.to_string_lossy().to_string();
+        let meta = FetchedSubscription {
+            body: String::new(),
+            filename: Some(file_name),
+            upload_bytes: None,
+            download_bytes: None,
+            total_bytes: None,
+            expire_unix: None,
+            update_interval_hours: None,
+            home_url: None,
+            provider_payloads: Vec::new(),
+        };
+        let ok = self.merge_subscription_payload_inner(&content, Some((path_str, meta)), true);
+        if ok {
+            self.push_toast(ToastLevel::Success, self.status_banner.clone());
+        }
+        ok
+    }
+
+    pub fn import_subscription_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("剪贴板为空，请先复制订阅链接或节点内容"));
+            return;
+        };
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("剪贴板为空，请先复制订阅链接或节点内容"));
+            return;
+        }
+        self.sub_url_input.update(cx, |tf, cx| tf.set_value(trimmed, cx));
+        self.import_subscription_input(cx);
+    }
+
+    pub fn reveal_subscription_file(&mut self, sub_id: &str) {
+        let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == sub_id) else {
+            return;
+        };
+        if let Err(e) = reveal_in_file_manager(&sub.url) {
+            self.push_toast(ToastLevel::Error, e);
+        }
+    }
+
+    pub fn save_edited_subscription(&mut self, sub_id: &str, cx: &mut Context<Self>) -> bool {
+        let name = self.sub_edit_name_input.read(cx).value().trim().to_string();
+        let url = self.sub_edit_url_input.read(cx).value().trim().to_string();
+        let interval = self
+            .sub_edit_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .min(720);
+        if url.is_empty() {
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("订阅链接或本地文件路径不能为空"));
+            return false;
+        }
+        if let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+            if !name.is_empty() {
+                sub.name = name;
+            }
+            sub.url = url.clone();
+            sub.update_interval_hours = interval;
+            sub.is_local = !url.starts_with("http://")
+                && !url.starts_with("https://")
+                && resolve_local_file_path(&url).is_some();
+        } else {
+            return false;
+        }
+        self.status_banner = crate::i18n::t("订阅信息已更新").into();
+        self.push_toast(ToastLevel::Success, crate::i18n::t("订阅信息已更新"));
+        self.recompile();
+        true
+    }
+
+    pub fn export_all_nodes_uri_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let uris: Vec<String> = self
+            .config
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.protocol, ProxyProtocol::Direct | ProxyProtocol::Block))
+            .map(format_node_uri)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if uris.is_empty() {
+            self.push_toast(ToastLevel::Warn, crate::i18n::t("当前没有可导出的节点"));
+            return;
+        }
+        let count = uris.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(uris.join("\n")));
+        let msg = crate::i18n::t1("已复制 {0} 个节点分享链接到剪贴板", &(count));
+        self.status_banner = msg.clone();
+        self.push_toast(ToastLevel::Success, msg);
+    }
+
+    pub fn import_local_sgmodule_file(&mut self) -> bool {
+        if let Some(path) = pick_text_file_native(crate::i18n::t("选择本地 Surge 模块 (.sgmodule)")) {
+            return self.import_sgmodule_from_path(Path::new(&path));
+        }
+        false
+    }
+
+    pub fn import_sgmodule_from_path(&mut self, path: &Path) -> bool {
+        let content = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = crate::i18n::t2("读取模块文件失败 ({0}): {1}", &(path.display()), &(e));
+                self.push_toast(ToastLevel::Error, msg.clone());
+                self.status_banner = msg;
+                return false;
+            }
+        };
+        let module = parse_sgmodule(&content);
+        let mname = module.name.clone();
+        let rc = module.rules.len();
+        let rwc = module.rewrite_rules.len();
+        let hc = module.mitm_hostnames.len();
+        self.config.modules.insert(0, module);
+        self.log_hub.push(
+            "System",
+            LogLevel::Info,
+            crate::i18n::tf(
+                "导入本地 .sgmodule [{0}] (规则 {1} / 改写 {2} / Hostname {3})",
+                &[&mname, &rc.to_string(), &rwc.to_string(), &hc.to_string()],
+            ),
+        );
+        let msg = crate::i18n::t1("已导入本地 Surge 模块: {0}", &(mname));
+        self.status_banner = msg.clone();
+        self.push_toast(ToastLevel::Success, msg);
+        self.recompile();
+        true
+    }
+
+    pub fn handle_dropped_files(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut imported = 0usize;
+        let mut imported_sg = 0usize;
+        for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "sgmodule" {
+                if self.import_sgmodule_from_path(path) {
+                    imported_sg += 1;
+                }
+            } else if matches!(ext.as_str(), "yaml" | "yml" | "json" | "conf" | "txt" | "list")
+                || path.is_file()
+            {
+                if self.import_subscription_from_path(path) {
+                    imported += 1;
+                }
+            }
+        }
+        if imported > 0 {
+            self.active_tab = ActiveTab::Nodes;
+        } else if imported_sg > 0 {
+            self.active_tab = ActiveTab::Modules;
         }
     }
 
@@ -5799,6 +6057,15 @@ hostname = %APPEND% api.example.com, -*.apple.com
         &mut self,
         payload: &str,
         source_meta: Option<(String, FetchedSubscription)>,
+    ) -> bool {
+        self.merge_subscription_payload_inner(payload, source_meta, false)
+    }
+
+    fn merge_subscription_payload_inner(
+        &mut self,
+        payload: &str,
+        source_meta: Option<(String, FetchedSubscription)>,
+        is_local: bool,
     ) -> bool {
         let mut parsed = parse_subscription_bundle(payload);
         if let Ok(ref mut bundle) = parsed {
@@ -5958,6 +6225,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                         existing.last_updated = now_ts;
                         existing.last_updated_unix = now_unix;
                         existing.node_count = total_parsed;
+                        existing.is_local = is_local;
                         if let Some(u) = meta.upload_bytes {
                             existing.upload_bytes = u;
                         }
@@ -5995,6 +6263,7 @@ hostname = %APPEND% api.example.com, -*.apple.com
                             rename_from: None,
                             rename_to: None,
                             enabled: true,
+                            is_local,
                         });
                     }
                 }
@@ -7931,4 +8200,40 @@ fn resolve_wp_path(wallpapers_dir: &Option<PathBuf>, config: &AppConfig) -> Opti
             .filter(|p| p.exists()),
         _ => None,
     }
+}
+
+/// Detects whether a pasted string refers to an existing local file path
+/// (`/path/to/file`, `~/file`, `file:///path`, or `C:\path\file`).
+fn resolve_local_file_path(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim().trim_matches('"').trim_matches('\'');
+    if s.is_empty() || s.contains('\n') || s.contains('\r') {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        let cleaned = rest.strip_prefix("localhost").unwrap_or(rest);
+        let p = PathBuf::from(cleaned);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home).join(rest);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let bytes = s.as_bytes();
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if s.starts_with('/') || is_win_abs {
+        let p = PathBuf::from(s);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }

@@ -621,13 +621,16 @@ pub fn pick_text_file_native(prompt: &str) -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let safe = prompt.replace('\'', "");
         let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; $d.Filter = 'Config Files (*.json;*.conf;*.yaml;*.txt)|*.json;*.conf;*.yaml;*.txt|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; $d.Filter = 'Proxy & Config Files (*.yaml;*.yml;*.json;*.conf;*.txt;*.sgmodule;*.list)|*.yaml;*.yml;*.json;*.conf;*.txt;*.sgmodule;*.list|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
             safe
         );
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         if !out.status.success() {
@@ -640,6 +643,43 @@ pub fn pick_text_file_native(prompt: &str) -> Option<String> {
     {
         let _ = prompt;
         None
+    }
+}
+
+/// Reveals a local file or directory in Finder (macOS) or Explorer (Windows).
+pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .args(["-R", trimmed])
+            .status()
+            .map_err(|e| format!("无法打开 Finder: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("无法定位文件: {}", trimmed))
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let normalized = trimmed.replace('/', "\\");
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", normalized))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = trimmed;
+        Err("当前平台暂不支持定位文件".into())
     }
 }
 

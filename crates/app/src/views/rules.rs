@@ -39,18 +39,19 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
         .collect();
 
     let eval = app.rule_eval_result.clone();
+    let show_presets = app.show_rule_quick_presets;
 
     div()
         .flex()
         .flex_col()
-        .gap_4()
-        // Scenario Preset & GitHub Open-Source SRS Rule-Set Sync Bar
+        .gap_3()
+        // Unified Top Control Card: Scenario Presets + Sync SRS + Add Rule
         .child(inset_group(
             crate::i18n::t("内置开源分流方案 (GitHub SagerNet SRS)"),
             Some(
                 match &app.config.ruleset_last_synced {
-                    Some(ts) => format!("GitHub 规则库已同步 · {}", ts),
-                    None => "当前使用内置离线兜底 · 点击右侧可同步 GitHub 最新 .srs".into(),
+                    Some(ts) => crate::i18n::t1("GitHub 规则库已同步 · {0}", &(ts)),
+                    None => crate::i18n::t("当前使用内置离线兜底 · 点击右侧可同步 GitHub 最新 .srs").into(),
                 }
                 .into(),
             ),
@@ -101,11 +102,23 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         .items_center()
                         .gap_2()
                         .child(button_subtle(
+                            "btn-toggle-quick-presets",
+                            if show_presets {
+                                crate::i18n::t("收起快捷预设")
+                            } else {
+                                crate::i18n::t("快捷预设")
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.show_rule_quick_presets = !this.show_rule_quick_presets;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
                             "btn-sync-github-srs",
                             if app.ruleset_syncing {
-                                "同步中..."
+                                crate::i18n::t("同步中...")
                             } else {
-                                "更新 GitHub 规则库"
+                                crate::i18n::t("更新 GitHub 规则库")
                             },
                             cx.listener(|this, _, _, cx| {
                                 this.sync_github_rulesets_now();
@@ -122,142 +135,117 @@ pub fn render_rules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl In
                         )),
                 ),
         ))
-        // Surge-style Rule Tester
-        .child(inset_group(
-            crate::i18n::t("规则实时测试器 (Surge Rule Tester)"),
-            Some(crate::i18n::t("输入域名、IPv4 或进程名，立即验证命中的模块/规则与完整策略链").into()),
+        // Compact 1-Row Inline Rule Tester
+        .child(
             div()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(app.rule_test_input.clone()))
-                        .child(button_primary(
-                            "btn-rule-test",
-                            crate::i18n::t("测试匹配"),
-                            cx.listener(|this, _, _, cx| {
-                                this.run_rule_test(cx);
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(match eval {
-                    Some(res) => div()
-                        .p_2p5()
-                        .rounded_lg()
-                        .bg(theme::bg_input())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(pill_badge(
-                                    match res.rule_index {
-                                        Some(idx) => {
-                                            crate::i18n::t2("命中 #{0} · {1}", &(idx), &(res.matched_kind))
-                                        }
-                                        None => crate::i18n::t1("命中 {0}", &(res.matched_kind)),
-                                    },
-                                    theme::sys_teal(),
-                                    theme::tint_teal(),
-                                ))
-                                .child(
-                                    div()
-                                        .font_family(mono_font())
-                                        .text_xs()
-                                        .text_color(theme::text_primary())
-                                        .child(res.matched_pattern),
-                                )
-                                .child(if res.mitm_intercepted {
-                                    pill_badge(crate::i18n::t("MITM 解密"), theme::sys_amber(), theme::tint_amber())
-                                        .into_any_element()
-                                } else {
-                                    pill_badge(crate::i18n::t("直通无抓包"), theme::sys_green(), theme::tint_green())
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font())
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::sys_blue())
-                                .child(crate::i18n::t1("出站链路: {0}", &(res.resolved_chain.join(" → ")))),
-                        )
-                        .into_any_element(),
-                    None => div().into_any_element(),
-                }),
-        ))
-        // Built-in practical rule presets (1-click add YouTube / Google / OpenAI / GitHub / etc.)
-        .child(inset_group(
-            crate::i18n::t("常用规则一键添加（Built-in Presets）"),
-            Some(crate::i18n::t("点击即加入上方列表并自动去重，基于 sing-box 官方 GeoSite / Port 规则库").into()),
-            div()
-                .p_3()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .bg(theme::bg_group())
+                .border_1()
+                .border_color(theme::border_hairline())
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap_2()
-                .child(
+                .child(div().flex_1().min_w(gpui::px(220.0)).child(app.rule_test_input.clone()))
+                .child(button_primary(
+                    "btn-rule-test",
+                    crate::i18n::t("测试匹配"),
+                    cx.listener(|this, _, _, cx| {
+                        this.run_rule_test(cx);
+                        cx.notify();
+                    }),
+                ))
+                .children(eval.map(|res| {
                     div()
                         .flex()
                         .flex_row()
                         .flex_wrap()
+                        .items_center()
                         .gap_1p5()
-                        .children(
-                            [
-                                ("p-tt", "+ TikTok", RuleKind::GeoSite, "tiktok", "Proxy", "TikTok 浏览器与视频分流"),
-                                ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", crate::i18n::t("YouTube 视频与流媒体")),
-                                ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", crate::i18n::t("Google 搜索 / Gmail / Drive")),
-                                ("p-oai", "+ OpenAI", RuleKind::GeoSite, "openai", "Proxy", "OpenAI / ChatGPT"),
-                                ("p-ant", "+ Claude", RuleKind::GeoSite, "anthropic", "Proxy", "Claude / Anthropic"),
-                                ("p-gh", "+ GitHub", RuleKind::GeoSite, "github", "Proxy", crate::i18n::t("GitHub 代码与 Release")),
-                                ("p-tg", "+ Telegram", RuleKind::GeoSite, "telegram", "Proxy", crate::i18n::t("Telegram 即时通讯")),
-                                ("p-nf", "+ Netflix", RuleKind::GeoSite, "netflix", "Proxy", crate::i18n::t("Netflix 流媒体")),
-                                ("p-x", "+ X/Twitter", RuleKind::GeoSite, "twitter", "Proxy", "X / Twitter"),
-                                ("p-apple", crate::i18n::t("+ Apple 直连"), RuleKind::GeoSite, "apple", "DIRECT", crate::i18n::t("Apple 服务直连")),
-                                ("p-ads", crate::i18n::t("+ 广告拦截"), RuleKind::GeoSite, "category-ads-all", "BLOCK", crate::i18n::t("广告与跟踪拦截")),
-                                ("p-ssh", "+ SSH :22", RuleKind::Port, "22", "DIRECT", crate::i18n::t("SSH 默认直连")),
-                            ]
-                            .into_iter()
-                            .map(|(id, label, kind, pat, out, note)| {
-                                button_subtle(
-                                    id,
-                                    label,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.add_preset_rule(kind, pat, out, note);
-                                        cx.notify();
-                                    }),
-                                )
-                            }),
-                        ),
-                )
-                .child(button_primary(
-                    "btn-import-all-builtins",
-                    crate::i18n::t("一键补齐全部内置规则"),
-                    cx.listener(|this, _, _, cx| {
-                        this.import_all_builtin_rules();
-                        cx.notify();
-                    }),
-                )),
-        ))
+                        .child(pill_badge(
+                            match res.rule_index {
+                                Some(idx) => {
+                                    crate::i18n::t2("命中 #{0} · {1}", &(idx), &(res.matched_kind))
+                                }
+                                None => crate::i18n::t1("命中 {0}", &(res.matched_kind)),
+                            },
+                            theme::sys_teal(),
+                            theme::tint_teal(),
+                        ))
+                        .child(pill_badge(
+                            res.resolved_chain.join(" → "),
+                            theme::sys_blue(),
+                            theme::tint_blue(),
+                        ))
+                        .child(if res.mitm_intercepted {
+                            pill_badge(crate::i18n::t("MITM 解密"), theme::sys_amber(), theme::tint_amber())
+                                .into_any_element()
+                        } else {
+                            pill_badge(crate::i18n::t("直通无抓包"), theme::sys_green(), theme::tint_green())
+                                .into_any_element()
+                        })
+                })),
+        )
+        // Collapsible Quick Presets (hidden by default so actual rules sit above the fold)
+        .children(show_presets.then(|| {
+            inset_group(
+                crate::i18n::t("常用规则一键添加（Built-in Presets）"),
+                Some(crate::i18n::t("点击即加入上方列表并自动去重，基于 sing-box 官方 GeoSite / Port 规则库").into()),
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(
+                                [
+                                    ("p-tt", "+ TikTok", RuleKind::GeoSite, "tiktok", "Proxy", crate::i18n::t("TikTok 浏览器与视频分流")),
+                                    ("p-yt", "+ YouTube", RuleKind::GeoSite, "youtube", "Proxy", crate::i18n::t("YouTube 视频与流媒体")),
+                                    ("p-gg", "+ Google", RuleKind::GeoSite, "google", "Proxy", crate::i18n::t("Google 搜索 / Gmail / Drive")),
+                                    ("p-oai", "+ OpenAI", RuleKind::GeoSite, "openai", "Proxy", "OpenAI / ChatGPT"),
+                                    ("p-ant", "+ Claude", RuleKind::GeoSite, "anthropic", "Proxy", "Claude / Anthropic"),
+                                    ("p-gh", "+ GitHub", RuleKind::GeoSite, "github", "Proxy", crate::i18n::t("GitHub 代码与 Release")),
+                                    ("p-tg", "+ Telegram", RuleKind::GeoSite, "telegram", "Proxy", crate::i18n::t("Telegram 即时通讯")),
+                                    ("p-nf", "+ Netflix", RuleKind::GeoSite, "netflix", "Proxy", crate::i18n::t("Netflix 流媒体")),
+                                    ("p-x", "+ X/Twitter", RuleKind::GeoSite, "twitter", "Proxy", "X / Twitter"),
+                                    ("p-apple", crate::i18n::t("+ Apple 直连"), RuleKind::GeoSite, "apple", "DIRECT", crate::i18n::t("Apple 服务直连")),
+                                    ("p-ads", crate::i18n::t("+ 广告拦截"), RuleKind::GeoSite, "category-ads-all", "BLOCK", crate::i18n::t("广告与跟踪拦截")),
+                                    ("p-ssh", "+ SSH :22", RuleKind::Port, "22", "DIRECT", crate::i18n::t("SSH 默认直连")),
+                                ]
+                                .into_iter()
+                                .map(|(id, label, kind, pat, out, note)| {
+                                    button_subtle(
+                                        id,
+                                        label,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.add_preset_rule(kind, pat, out, note);
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                            ),
+                    )
+                    .child(button_primary(
+                        "btn-import-all-builtins",
+                        crate::i18n::t("一键补齐全部内置规则"),
+                        cx.listener(|this, _, _, cx| {
+                            this.import_all_builtin_rules();
+                            cx.notify();
+                        }),
+                    )),
+            )
+        }))
         // Clean toolbar: Search + source filter + deduplicate + "+ 新增规则" modal trigger
         .child(
             div()

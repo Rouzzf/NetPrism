@@ -164,6 +164,14 @@ pub fn render_modules(app: &NetPrismApp, cx: &mut Context<NetPrismApp>) -> impl 
                         .items_center()
                         .gap_2()
                         .child(button_subtle(
+                            "btn-import-local-sgm",
+                            crate::i18n::t("导入本地 .sgmodule"),
+                            cx.listener(|this, _, _, cx| {
+                                this.import_local_sgmodule_file();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button_subtle(
                             "btn-open-import-sgm-modal",
                             crate::i18n::t("导入 .sgmodule"),
                             cx.listener(|this, _, window, cx| {

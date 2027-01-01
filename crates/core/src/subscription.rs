@@ -152,8 +152,14 @@ fn parse_subscription_inner(input: &str, depth: usize) -> Result<ParsedSubscript
         }
     }
 
-    // 2. sing-box JSON (`{"outbounds": [...]}`)
-    if trimmed.starts_with('{') && trimmed.contains("\"outbounds\"") {
+    // 2. sing-box JSON (`{"outbounds": [...]}` / `{"endpoints": [...]}` / `[...]` / single outbound object)
+    if (trimmed.starts_with('{')
+        && (trimmed.contains("\"outbounds\"")
+            || trimmed.contains("\"endpoints\"")
+            || (trimmed.contains("\"type\"")
+                && (trimmed.contains("\"server\"") || trimmed.contains("\"peers\"")))))
+        || (trimmed.starts_with('[') && trimmed.contains("\"type\""))
+    {
         if let Ok(nodes) = parse_singbox_json(trimmed) {
             if !nodes.is_empty() {
                 return Ok(ParsedSubscription {
@@ -443,11 +449,24 @@ fn parse_surge_conf(input: &str) -> Vec<ProxyNode> {
 
 fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
     let val: JsonValue = serde_json::from_str(input)?;
-    let Some(outbounds) = val.get("outbounds").and_then(|v| v.as_array()) else {
-        return Ok(Vec::new());
-    };
+    let mut items: Vec<&JsonValue> = Vec::new();
+    match &val {
+        JsonValue::Array(arr) => items.extend(arr.iter()),
+        JsonValue::Object(map) => {
+            if let Some(arr) = map.get("outbounds").and_then(|v| v.as_array()) {
+                items.extend(arr.iter());
+            }
+            if let Some(arr) = map.get("endpoints").and_then(|v| v.as_array()) {
+                items.extend(arr.iter());
+            }
+            if items.is_empty() && map.get("type").and_then(|v| v.as_str()).is_some() {
+                items.push(&val);
+            }
+        }
+        _ => return Ok(Vec::new()),
+    }
     let mut nodes = Vec::new();
-    for ob in outbounds {
+    for ob in items {
         let Some(typ) = ob.get("type").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -460,15 +479,45 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
             "tuic" => ProxyProtocol::Tuic,
             "socks" | "socks5" => ProxyProtocol::Socks5,
             "http" => ProxyProtocol::Http,
+            "ssh" => ProxyProtocol::Ssh,
+            "wireguard" | "wg" => ProxyProtocol::WireGuard,
             _ => continue,
         };
-        let Some(server) = json_str(ob.get("server")) else {
-            continue;
+        let (server, port, peer_pubkey) = if protocol == ProxyProtocol::WireGuard {
+            if let Some(first_peer) = ob
+                .get("peers")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+            {
+                let srv = json_str(first_peer.get("address"))
+                    .or_else(|| json_str(first_peer.get("server")))
+                    .or_else(|| json_str(ob.get("server")));
+                let prt = json_u16(first_peer.get("port"))
+                    .or_else(|| json_u16(ob.get("server_port")));
+                let pk = json_str(first_peer.get("public_key"))
+                    .or_else(|| json_str(ob.get("peer_public_key")));
+                let (Some(srv), Some(prt)) = (srv, prt) else {
+                    continue;
+                };
+                (srv, prt, pk)
+            } else {
+                let (Some(srv), Some(prt)) =
+                    (json_str(ob.get("server")), json_u16(ob.get("server_port")))
+                else {
+                    continue;
+                };
+                (srv, prt, json_str(ob.get("peer_public_key")))
+            }
+        } else {
+            let (Some(srv), Some(prt)) =
+                (json_str(ob.get("server")), json_u16(ob.get("server_port")))
+            else {
+                continue;
+            };
+            (srv, prt, None)
         };
-        let Some(port) = json_u16(ob.get("server_port")) else {
-            continue;
-        };
-        let tag = json_str(ob.get("tag")).unwrap_or_else(|| format!("{}-{}", protocol.short_label(), server));
+        let tag = json_str(ob.get("tag"))
+            .unwrap_or_else(|| format!("{}-{}", protocol.short_label(), server));
         let mut node = empty_node(tag, protocol, server, port);
         node.password_or_uuid = json_str(ob.get("password"))
             .or_else(|| json_str(ob.get("uuid")))
@@ -477,6 +526,7 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
             .or_else(|| json_str(ob.get("security")))
             .or_else(|| json_str(ob.get("flow")))
             .unwrap_or_default();
+        node.detour = json_str(ob.get("detour"));
         if protocol == ProxyProtocol::Tuic {
             node.password_or_uuid = json_str(ob.get("uuid")).unwrap_or_default();
             node.method_or_flow = json_str(ob.get("password")).unwrap_or_default();
@@ -487,6 +537,30 @@ fn parse_singbox_json(input: &str) -> Result<Vec<ProxyNode>> {
             if let Some(p) = json_str(ob.get("password")) {
                 node.password_or_uuid = p;
             }
+        } else if protocol == ProxyProtocol::Ssh {
+            if let Some(u) = json_str(ob.get("user")).or_else(|| json_str(ob.get("username"))) {
+                node.method_or_flow = u;
+            }
+            if let Some(p) = json_str(ob.get("password")) {
+                node.password_or_uuid = p;
+            }
+            node.ssh_private_key = json_str(ob.get("private_key"));
+        } else if protocol == ProxyProtocol::WireGuard {
+            node.password_or_uuid = json_str(ob.get("private_key")).unwrap_or_default();
+            node.wg_peer_public_key = peer_pubkey;
+            node.wg_local_address = json_str(ob.get("local_address"))
+                .or_else(|| {
+                    ob.get("local_address")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| json_str(a.first()))
+                })
+                .or_else(|| json_str(ob.get("address")))
+                .or_else(|| {
+                    ob.get("address")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| json_str(a.first()))
+                });
+            node.wg_mtu = json_u16(ob.get("mtu"));
         }
         node.alter_id = ob
             .get("alter_id")
@@ -2271,5 +2345,60 @@ proxies:
         // Transit/CDN nodes sharing server:port with distinct credentials are preserved!
         let piped = apply_subscription_pipeline(bundle.nodes, None, None, None, None);
         assert_eq!(piped.len(), 2);
+    }
+
+    #[test]
+    fn parses_local_singbox_json_endpoints_ssh_and_single_object() {
+        let full_cfg = r#"{
+  "outbounds": [
+    {
+      "type": "ssh",
+      "tag": "Bastion-SSH",
+      "server": "bastion.example.com",
+      "server_port": 2222,
+      "user": "ops",
+      "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO"
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "Home-WG",
+      "mtu": 1408,
+      "address": ["10.7.0.2/32"],
+      "private_key": "PRIVKEY",
+      "peers": [
+        {
+          "address": "wg.example.com",
+          "port": 51820,
+          "public_key": "PEERPUBKEY"
+        }
+      ]
+    }
+  ]
+}"#;
+        let nodes = parse_subscription(full_cfg).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].protocol, ProxyProtocol::Ssh);
+        assert_eq!(nodes[0].method_or_flow, "ops");
+        assert!(nodes[0].ssh_private_key.as_deref().unwrap_or("").contains("OPENSSH"));
+        assert_eq!(nodes[1].protocol, ProxyProtocol::WireGuard);
+        assert_eq!(nodes[1].server, "wg.example.com");
+        assert_eq!(nodes[1].port, 51820);
+        assert_eq!(nodes[1].wg_peer_public_key.as_deref(), Some("PEERPUBKEY"));
+        assert_eq!(nodes[1].wg_local_address.as_deref(), Some("10.7.0.2/32"));
+        assert_eq!(nodes[1].wg_mtu, Some(1408));
+
+        let single = r#"{"type":"vless","tag":"Single-VLESS","server":"v.example.com","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":{"enabled":true,"server_name":"v.example.com"}}"#;
+        let one = parse_subscription(single).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].tag, "Single-VLESS");
+        assert_eq!(one[0].protocol, ProxyProtocol::Vless);
+
+        let arr = r#"[{"type":"socks","tag":"Local-Socks","server":"127.0.0.1","server_port":1080}]"#;
+        let list = parse_subscription(arr).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tag, "Local-Socks");
+        assert_eq!(list[0].protocol, ProxyProtocol::Socks5);
     }
 }

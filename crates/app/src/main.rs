@@ -230,6 +230,10 @@ impl Render for NetPrismApp {
             .flex_row()
             .bg(theme::bg_window())
             .text_color(theme::text_primary())
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                this.handle_dropped_files(paths.paths());
+                cx.notify();
+            }))
             // Optional full-bleed custom / anime / comic wallpaper backdrop + readable scrim
             .children(wp_path.into_iter().map(|p| {
                 div()
@@ -2067,6 +2071,54 @@ fn render_modal_sheet(
                 ActiveModal::AttachExtraMatcher(rule_id),
             )
         }
+        ActiveModal::EditSubscription(sub_id) => {
+            let is_local = app
+                .config
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .map(|s| s.is_local)
+                .unwrap_or(false);
+            (
+                if is_local {
+                    crate::i18n::t("编辑本地配置文件源")
+                } else {
+                    crate::i18n::t("编辑远程订阅源")
+                },
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(crate::i18n::t("显示名称")),
+                    )
+                    .child(app.sub_edit_name_input.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(if is_local {
+                                crate::i18n::t("本地文件路径")
+                            } else {
+                                crate::i18n::t("订阅 URL 地址")
+                            }),
+                    )
+                    .child(app.sub_edit_url_input.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(crate::i18n::t("自动更新间隔（小时，0 表示仅手动）")),
+                    )
+                    .child(app.sub_edit_interval_input.clone())
+                    .into_any_element(),
+                crate::i18n::t("保存订阅"),
+                ActiveModal::EditSubscription(sub_id),
+            )
+        }
     };
 
     div()
@@ -2170,6 +2222,9 @@ fn render_modal_sheet(
                                     ActiveModal::AttachExtraMatcher(id) => {
                                         this.selected_app_rule_id = Some(id.clone());
                                         this.attach_extra_matcher_to_selected(cx)
+                                    }
+                                    ActiveModal::EditSubscription(id) => {
+                                        this.save_edited_subscription(id, cx)
                                     }
                                 };
                                 if should_close {
@@ -2372,10 +2427,10 @@ fn render_policy_picker_modal(
             .child(lbl)
     };
 
-    let row_item = |tag: String, badge: String, badge_color: gpui::Rgba, ico: IconKind, ico_color: gpui::Rgba, cx: &mut Context<NetPrismApp>| {
+    let row_item = |id_key: String, tag: String, badge: String, badge_color: gpui::Rgba, ico: IconKind, ico_color: gpui::Rgba, cx: &mut Context<NetPrismApp>| {
         let tag_pick = tag.clone();
         div()
-            .id(SharedString::from(format!("pick-opt-{}", tag)))
+            .id(SharedString::from(id_key))
             .px_2p5()
             .py_1p5()
             .rounded_md()
@@ -2418,31 +2473,46 @@ fn render_policy_picker_modal(
             )
     };
 
+    let self_group_tag = match &app.active_picker {
+        Some(PickerTarget::PolicyGroup(gid)) => app
+            .config
+            .policy_groups
+            .iter()
+            .find(|g| g.id == *gid)
+            .map(|g| g.tag.clone()),
+        _ => None,
+    };
     let mut list_els: Vec<gpui::AnyElement> = Vec::new();
     if !core_groups.is_empty() {
-        list_els.push(sec_hdr(crate::i18n::t("核心策略")).into_any_element());
-        for t in core_groups {
-            list_els.push(row_item(t, crate::i18n::t("策略组").into(), theme::sys_teal(), IconKind::Policy, theme::sys_teal(), cx).into_any_element());
+        let visible_core: Vec<String> = core_groups
+            .into_iter()
+            .filter(|t| self_group_tag.as_deref() != Some(t.as_str()))
+            .collect();
+        if !visible_core.is_empty() {
+            list_els.push(sec_hdr(crate::i18n::t("核心策略")).into_any_element());
+            for (idx, t) in visible_core.into_iter().enumerate() {
+                list_els.push(row_item(format!("pick-opt-core-{}", idx), t, crate::i18n::t("策略组").into(), theme::sys_teal(), IconKind::Policy, theme::sys_teal(), cx).into_any_element());
+            }
         }
     }
     if !region_groups.is_empty() {
         list_els.push(sec_hdr(crate::i18n::t("按地区自动最快")).into_any_element());
-        for (t, ms) in region_groups {
+        for (idx, (t, ms)) in region_groups.into_iter().enumerate() {
             let b = ms.map(|m| format!("{}ms", m)).unwrap_or_else(|| "URL-Test".into());
             let bc = ms.map(|m| if m < 120 { theme::sys_green() } else { theme::sys_amber() }).unwrap_or_else(theme::text_tertiary);
-            list_els.push(row_item(t, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
+            list_els.push(row_item(format!("pick-opt-reg-{}", idx), t, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
         }
     }
     if !basics.is_empty() {
         list_els.push(sec_hdr(crate::i18n::t("基础出口")).into_any_element());
-        for t in basics {
+        for (idx, t) in basics.into_iter().enumerate() {
             let c = if t == "BLOCK" { theme::sys_red() } else { theme::sys_green() };
-            list_els.push(row_item(t.into(), if t == "BLOCK" { "REJECT".into() } else { "DIRECT".into() }, c, IconKind::Shield, c, cx).into_any_element());
+            list_els.push(row_item(format!("pick-opt-base-{}", idx), t.into(), if t == "BLOCK" { "REJECT".into() } else { "DIRECT".into() }, c, IconKind::Shield, c, cx).into_any_element());
         }
     }
     if !nodes.is_empty() {
         list_els.push(sec_hdr(crate::i18n::t("单个节点")).into_any_element());
-        for n in nodes {
+        for (idx, n) in nodes.into_iter().enumerate() {
             let type_part = match (n.ip_type.as_deref(), n.isp_org.as_deref()) {
                 (Some(t), Some(o)) => format!("{}·{}", t, o),
                 (Some(t), None) => t.to_string(),
@@ -2456,7 +2526,7 @@ fn render_policy_picker_modal(
             } else {
                 theme::text_tertiary()
             };
-            list_els.push(row_item(n.tag, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
+            list_els.push(row_item(format!("pick-opt-node-{}", idx), n.tag, b, bc, IconKind::Zap, theme::sys_blue(), cx).into_any_element());
         }
     }
 
@@ -2794,6 +2864,107 @@ fn render_context_menu(
                 ));
                 conn_items
             }
+            ContextMenuTarget::ProxyNode(node) => {
+                let nid_lat = node.id.clone();
+                let nid_copy = node.id.clone();
+                let nid_edit = node.id.clone();
+                let nid_del = node.id.clone();
+                let tag_sel = node.tag.clone();
+                let tag_intel = node.tag.clone();
+                let node_edit = node.clone();
+                vec![
+                    (
+                        "cm-node-select",
+                        crate::i18n::t("设为当前出站节点").into(),
+                        Box::new(move |app, _| {
+                            if let Some(pg) = app
+                                .config
+                                .policy_groups
+                                .iter()
+                                .find(|g| g.tag == "Proxy")
+                                .map(|g| g.id.clone())
+                            {
+                                app.select_group_member(&pg, &tag_sel);
+                            } else {
+                                app.config.default_outbound = tag_sel.clone();
+                                app.recompile();
+                            }
+                        }),
+                    ),
+                    (
+                        "cm-node-ping",
+                        crate::i18n::t("测速此节点").into(),
+                        Box::new(move |app, _| app.test_single_node_latency(&nid_lat)),
+                    ),
+                    (
+                        "cm-node-intel",
+                        crate::i18n::t("检测家宽 / IDC 出口 IP").into(),
+                        Box::new(move |app, _| app.probe_node_ip_intel(tag_intel.clone())),
+                    ),
+                    (
+                        "cm-node-copy",
+                        crate::i18n::t("复制节点分享链接").into(),
+                        Box::new(move |app, cx| app.copy_node_uri(&nid_copy, cx)),
+                    ),
+                    (
+                        "cm-node-edit",
+                        crate::i18n::t("编辑节点").into(),
+                        Box::new(move |app, cx| {
+                            let n = node_edit.clone();
+                            app.node_edit_proto = n.protocol;
+                            app.node_edit_tls = n.tls;
+                            app.node_edit_skip_cert = n.skip_cert_verify;
+                            app.node_tag_input.update(cx, |tf, cx| tf.set_value(n.tag, cx));
+                            app.node_server_input.update(cx, |tf, cx| tf.set_value(n.server, cx));
+                            app.node_port_input
+                                .update(cx, |tf, cx| tf.set_value(n.port.to_string(), cx));
+                            app.node_secret_input
+                                .update(cx, |tf, cx| tf.set_value(n.password_or_uuid, cx));
+                            app.node_method_input
+                                .update(cx, |tf, cx| tf.set_value(n.method_or_flow, cx));
+                            app.node_sni_input
+                                .update(cx, |tf, cx| tf.set_value(n.sni.unwrap_or_default(), cx));
+                            app.node_ws_path_input
+                                .update(cx, |tf, cx| tf.set_value(n.ws_path.unwrap_or_default(), cx));
+                            app.node_detour_input
+                                .update(cx, |tf, cx| tf.set_value(n.detour.unwrap_or_default(), cx));
+                            app.node_reality_pk_input.update(cx, |tf, cx| {
+                                tf.set_value(n.reality_public_key.unwrap_or_default(), cx)
+                            });
+                            app.node_reality_sid_input.update(cx, |tf, cx| {
+                                tf.set_value(n.reality_short_id.unwrap_or_default(), cx)
+                            });
+                            app.node_ws_host_input
+                                .update(cx, |tf, cx| tf.set_value(n.ws_host.unwrap_or_default(), cx));
+                            app.node_grpc_svc_input.update(cx, |tf, cx| {
+                                tf.set_value(n.grpc_service_name.unwrap_or_default(), cx)
+                            });
+                            app.node_alpn_input
+                                .update(cx, |tf, cx| tf.set_value(n.alpn.join(","), cx));
+                            app.node_obfs_input
+                                .update(cx, |tf, cx| tf.set_value(n.obfs.unwrap_or_default(), cx));
+                            app.node_obfs_pw_input.update(cx, |tf, cx| {
+                                tf.set_value(n.obfs_password.unwrap_or_default(), cx)
+                            });
+                            app.node_wg_addr_input.update(cx, |tf, cx| {
+                                tf.set_value(n.wg_local_address.unwrap_or_default(), cx)
+                            });
+                            app.node_wg_peer_pk_input.update(cx, |tf, cx| {
+                                tf.set_value(n.wg_peer_public_key.unwrap_or_default(), cx)
+                            });
+                            app.node_ssh_key_input.update(cx, |tf, cx| {
+                                tf.set_value(n.ssh_private_key.unwrap_or_default(), cx)
+                            });
+                            app.active_modal = Some(ActiveModal::EditProxyNode(Some(nid_edit.clone())));
+                        }),
+                    ),
+                    (
+                        "cm-node-delete",
+                        crate::i18n::t("删除节点").into(),
+                        Box::new(move |app, _| app.delete_node(&nid_del)),
+                    ),
+                ]
+            }
         };
 
     let est_h = (items.len() as f32 * 28.0) + 16.0;
@@ -2831,6 +3002,7 @@ fn render_context_menu(
                 .text_color(theme::text_primary())
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
                     action(this, cx);
                     cx.notify();
                 }))
